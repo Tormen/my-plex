@@ -20337,6 +20337,34 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
         self.assertNotIn('Movie_ID:5', mp.PLEX_Media.OBJ_BY_ID)
 
+    def test_a_duplicate_lists_the_alternatives_of_the_given_path(self):
+        """add_media_obj_via_PLEX_API() compares the caller's filepath with the
+        cached file; the old code then wrote Plex's raw part.file in the
+        DUPLICATE_FILE's file line and listed that path's alternatives, so a
+        path given under another root showed none."""
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'FORCE_CACHE_UPDATE', 'ALTERNATIVE_ROOTPATHS', 'DUPLICATE_FILE')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID')
+        mp.FORCE_CACHE_UPDATE = False
+        mp.ALTERNATIVE_ROOTPATHS = [('/vol', '/alt')]
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        mp.DUPLICATE_FILE = os.path.join(tmp, 'duplicates')
+        mp.PLEX_Media.OBJ_BY_ID = {'Movie:5': {
+            'id': 5, 'type': 'Movie', 'title': 'Film', 'library': 'library1',
+            'item_id': 9, 'media_id': 90, 'part_id': 900, 'file': '/vol/old.mkv'}}
+        movie = NS(type='movie', ratingKey=5, title='Film', originalTitle='')
+        with mock.patch.object(mp, 'plex_rate_limit_delay'):
+            mp.add_media_obj_via_PLEX_API(movie, NS(title='library1'), movie, 0, 1, NS(id=50),
+                                          0, 1, NS(id=500, file='/plex/film.mkv'),
+                                          filepath='/vol/film.mkv')
+        with open(mp.DUPLICATE_FILE) as f:
+            written = f.read()
+        self.assertIn('file:\t/vol/film.mkv | /vol/old.mkv', written)
+        self.assertIn('alternative filename #0:\t/alt/film.mkv | /alt/old.mkv', written)
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,

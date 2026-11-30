@@ -21990,9 +21990,7 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
                 # Fall through to multi-version handling
             else:
                 # Different item_id = GENUINE DUPLICATE (same ratingKey, different content)
-                if filepath is None: filepath = os.path.normpath( part.file )
-                else:                filepath = part.file
-                tmpstr = reduce(lambda s,e: s+f"alternative filename #{e[0]}:\t{e[1][0]} | {e[1][1]}\n", enumerate(get_alternative_paths(filepath, path_2nd=val['file'])), "") # e = (i, (x,y))  i from enumerate() and (x,y) = alternative-path-tuple  # pyright: ignore[reportArgumentType]  -- BUG (open): filepath is None when the caller gives no path; get_alternative_paths(None) then raises
+                tmpstr = reduce(lambda s,e: s+f"alternative filename #{e[0]}:\t{e[1][0]} | {e[1][1]}\n", enumerate(get_alternative_paths(current_file, path_2nd=val['file'])), "") # e = (i, (x,y))  i from enumerate() and (x,y) = alternative-path-tuple
 
                 uuid = f"{val['library']}:{val['item_id']}:{val['media_id']}:{val['part_id']}"
                 pattern = rf"^DUPLICATE FOUND WITH key:\t'{key}'\tuuid:\t'{uuid}'" # avoid DUPLICATE entries in DUPLICATE_FILE :D
@@ -22006,9 +22004,9 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
                     with open(DUPLICATE_FILE, 'a') as file:
                         # DEBUG: Show detailed comparison for debugging
                         debug_info = f"\n  Cached: title='{val.get('title')}', item_id={val['item_id']}, media_id={val['media_id']}, part_id={val['part_id']}, file='{val['file']}'"
-                        debug_info += f"\n  Current: title='{obj_title}', item_id={item_ratingKey}, media_id={media.id}, part_id={part.id}, file='{part.file}'"
+                        debug_info += f"\n  Current: title='{obj_title}', item_id={item_ratingKey}, media_id={media.id}, part_id={part.id}, file='{current_file}'"
                         if VRB: print(f"{VRBPFX}DUPLICATE FOUND: '{obj_title}' (key: '{key}'){debug_info}")
-                        file.write( f"DUPLICATE FOUND WITH key:\t'{key}'\tuuid:\t'{uuid}'\nlibrary:\t{library} | {val['library']}\nitem_id:\t{item_ratingKey} | {val['item_id']}\nmedia_idi:\t{media.id} | {val['media_id']}\npart_id:\t{part.id} | {val['part_id']}\ntitle:\t{obj_title} | {val['title']}\nfile:\t{part.file} | {val['file']})\ntype:{obj_type} | {val['type']}\n{tmpstr}============================================================================\n" )
+                        file.write( f"DUPLICATE FOUND WITH key:\t'{key}'\tuuid:\t'{uuid}'\nlibrary:\t{library} | {val['library']}\nitem_id:\t{item_ratingKey} | {val['item_id']}\nmedia_idi:\t{media.id} | {val['media_id']}\npart_id:\t{part.id} | {val['part_id']}\ntitle:\t{obj_title} | {val['title']}\nfile:\t{current_file} | {val['file']})\ntype:{obj_type} | {val['type']}\n{tmpstr}============================================================================\n" )
                         if DBG: print(f"{DBGPFX}Wrote DUPLICATE with uuid:'{uuid}' to '{DUPLICATE_FILE}'")
                         return
                 except OSError as e:
