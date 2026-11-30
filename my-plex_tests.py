@@ -20030,6 +20030,133 @@ class TestReencodeDaemonInstall(_RootInstallCase):
         self.assertEqual(os.listdir(d), [])
 
 
+class TestStrictTypingBugs(unittest.TestCase):
+    """The bugs strict typing found: each test is the input that made the old
+    code answer wrongly, and fails on it."""
+
+    def setUp(self) -> None:
+        self.mp = _main_module()
+
+    def _keep(self, owner: object, *names: str) -> None:
+        saved = {n: getattr(owner, n) for n in names}
+        self.addCleanup(lambda: [setattr(owner, n, v) for n, v in saved.items()])
+
+    def test_library_diff_survives_a_season_without_parent(self):
+        """A Season row whose parent_id is NULL ('' from sqlite3) made
+        get_library_differences raise ValueError, which its own handler took
+        for 'no differences': the library's whole diff came back empty."""
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp.PLEX_Library, 'OBJ_DICT')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID')
+        mp.PLEX_Library.OBJ_DICT = {'library1': object()}
+        mp.PLEX_Media.OBJ_BY_ID = {
+            'Series:10': {'id': 10, 'type': 'Series', 'title': 'Show', 'library': 'library1'},
+            'Season:11': {'id': 11, 'type': 'Season', 'series': 'Show', 'library': 'library1'},
+        }
+
+        def _query(sql: str, mode: str = 'rows') -> list[tuple[str, ...]]:
+            if 'metadata_type = 2' in sql:
+                return [('10', 'Show')]
+            if 'metadata_type = 3' in sql:
+                return [('11', '10'), ('99', ''), ('12', '10')]
+            return []
+
+        with mock.patch.object(mp, 'query_plex_database', side_effect=_query):
+            diff = mp.get_library_differences('library1', 'Series')
+        self.assertEqual(diff['missing_seasons'], 1, diff)
+
+    def test_tsv_failure_without_directory_reaches_the_update_log(self):
+        """A series with no directory was recorded as a 2-tuple (title,
+        'no directory'); _write_cache_update_log unpacks 4 fields per failure
+        and died on it, so the cache-updates log was never written."""
+        import json
+        import tempfile
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID')
+        self._keep(mp, '_TSV_FAILED_SHOWS', '_TSV_STATS', 'CACHE_UPDATES_FILE')
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        mp.CACHE_UPDATES_FILE = os.path.join(d, 'cache-updates.json')
+        mp._TSV_FAILED_SHOWS = []
+        mp._TSV_STATS = dict(mp._TSV_STATS)
+        mp.PLEX_Media.OBJ_BY_ID = {
+            'Series:10': {'id': 10, 'type': 'Series', 'title': 'Show', 'file': '', 'library': 'library1'},
+        }
+        mp._ensure_tsv_and_normalize_episodes({'10': {}}, 'library1')
+        mp._write_cache_update_log('update', 'complete', 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        with open(mp.CACHE_UPDATES_FILE) as f:
+            log = json.load(f)
+        self.assertEqual([(e['show'], e['library']) for e in log['tsv_errors']],
+                         [('Show', 'library1')], log.get('tsv_errors'))
+
+    def _info(self, key: str, records: dict[str, Any], fields: dict[str, Any],
+              episodes: dict[str, Any] | None = None) -> str:
+        """show_item_info(key) over RECORDS with INFO_FIELDS = FIELDS: its stdout."""
+        import contextlib
+        import io
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES')
+        mp.PLEX_Media.OBJ_BY_ID = records
+        mp.PLEX_Media.OBJ_BY_SERIES = {}
+        mp.PLEX_Media.OBJ_BY_SERIES_EPISODES = episodes or {}
+        out = io.StringIO()
+        with mock.patch.object(mp, 'INFO_FIELDS', fields), \
+             mock.patch.object(mp, 'resolve_cache_items', return_value=[(key, records[key])]), \
+             contextlib.redirect_stdout(out):
+            mp.show_item_info(key)
+        return out.getvalue()
+
+    def test_info_shows_added_and_updated(self):
+        """Records store addedAt / updatedAt; show_item_info looked for
+        added_at / updated_at, so 'Added' and 'Updated' never printed."""
+        import datetime
+        ts = 1767268800
+        rec = {'id': 5, 'type': 'Movie', 'title': 'Film', 'addedAt': ts, 'updatedAt': ts + 60}
+        out = self._info('Movie:5', {'Movie:5': rec}, {'movie': ['Added', 'Updated']})
+        day = datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
+        self.assertIn(f"Added:\t{day}", out)
+        self.assertIn(f"Updated:\t{day}", out)
+
+    def test_info_episode_with_no_E_str(self):
+        """An episode whose E_str is None: the fallback S_str + E_str was
+        built even when S0XE0X was there, and raised TypeError."""
+        rec = {'id': 7, 'type': 'Episode', 'title': 'Ep', 'S0XE0X': 'S01E02',
+               'S_str': 'S01', 'E_str': None}
+        out = self._info('Episode:7', {'Episode:7': rec}, {'episode': ['Episode']})
+        self.assertIn("Episode:\tS01E02", out)
+
+    def test_info_episode_table_with_no_S0XE0X(self):
+        """An episode whose S0XE0X is None in a series' episode table:
+        len(None) raised TypeError instead of showing S_str + E_str."""
+        records = {
+            'Series:1': {'id': 1, 'type': 'Series', 'title': 'Show'},
+            'Episode:2': {'id': 2, 'type': 'Episode', 'title': 'Ep', 'S0XE0X': None},
+        }
+        episodes = {'Series:1': {'S01': {'E03': {'v1': ['Episode:2']}}}}
+        out = self._info('Series:1', records, {'series': ['EpisodeTable']}, episodes)
+        self.assertRegex(out, r"S01E03 +Episode:2 +Ep")
+
+    def test_list_clubs_a_series_whose_every_episode_matched(self):
+        """The count of a series' episodes took each {version: [keys]} map
+        for a list, found none, and so never clubbed a fully matched series."""
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_SERIES_EPISODES')
+        mp.PLEX_Media.OBJ_BY_ID = {
+            'Episode:2': {'id': 2, 'type': 'Episode', 'series_key': 'Series:1'},
+            'Episode:3': {'id': 3, 'type': 'Episode', 'series_key': 'Series:1'},
+            'Movie:9':   {'id': 9, 'type': 'Movie'},
+        }
+        mp.PLEX_Media.OBJ_BY_SERIES_EPISODES = {'Series:1': {'S01': {
+            'E01': {'v1': ['Episode:2']}, 'E02': {'v1': ['Episode:3']}}}}
+        with mock.patch.object(mp, 'VRB', False):
+            self.assertEqual(mp.PLEX_Media._club_fully_matched_series(['Movie:9', 'Episode:2', 'Episode:3']),
+                             ['Movie:9', 'Series:1'])
+            self.assertEqual(mp.PLEX_Media._club_fully_matched_series(['Episode:2']), ['Episode:2'])
+
+
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
@@ -20097,6 +20224,7 @@ _UNITTEST_SCOPES = {
     'launcher':           [TestLauncherAndModules],
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
+    'typing-bugs':        [TestStrictTypingBugs],
 }
 
 # List of all unittest classes for run_regression_tests()

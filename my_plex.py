@@ -23659,7 +23659,8 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
     return True
 
 # Accumulates TSV errors across all libraries during --update-cache for cache-updates.json
-_TSV_FAILED_SHOWS: list[tuple[str, ...]] = []   # (title, error_type, message, library) -- or (title, 'no directory')
+TsvFailure = tuple[str, str, str, str]   # (title, error_type, message, library)
+_TSV_FAILED_SHOWS: list[TsvFailure] = []
 # Accumulates TSV stats across all libraries during --update-cache for summary
 _TSV_STATS: dict[str, int] = {'cached': 0, 'scraped': 0, 'fallback': 0, 'failed': 0, 'numbering_issues': 0, 'titles_filled': 0}
 
@@ -23722,7 +23723,7 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
     scraped_count = 0
     fallback_count = 0
     existing_count = 0
-    failed_shows: list[tuple[str, ...]] = []  # (title, error_type, reason, library_name)
+    failed_shows: list[TsvFailure] = []
     titles_total = 0
     numbering_issues_total = 0
 
@@ -23737,7 +23738,7 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
         series_title = series_dict.get('title', '?')
         series_dir_server = series_dict.get('file', '')
         if not series_dir_server:
-            failed_shows.append((series_title, 'no directory'))
+            failed_shows.append((series_title, 'no_directory', 'no directory path in the cache', library_name))
             continue
 
         series_dir = get_local_path(series_dir_server)
@@ -28490,12 +28491,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         clubbed_series: dict[str, int] = {}  # series_key -> first_position (for ordering)
         kept_eps: list[tuple[int, str]] = []        # episode keys that were NOT clubbed
         for sk, ep_set in matched_eps_per_series.items():
-            total = 0
-            for _s_str, vmap in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(sk, {}).items():
-                for _eklist in vmap.values():
-                    if isinstance(_eklist, list):   # suspected bug: _eklist is a {version: [keys]} dict, never a list -- see the report
-                        total += len(_eklist)
-            if total > 0 and len(ep_set) == total:
+            all_eps = {ek for e_map in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(sk, {}).values()
+                          for version_map in e_map.values()
+                          for ek_list in version_map.values()
+                          for ek in ek_list}
+            if all_eps and ep_set == all_eps:
                 clubbed_series[sk] = positions[sk]
             else:
                 # Not fully matched — keep individual eps as before.
@@ -43369,9 +43369,13 @@ def get_library_differences(lib_name: str, lib_type: str, deep_episode_check: bo
                 f"WHERE ls.name = '{safe_name}' AND s.metadata_type = 3 "
                 f"AND s.deleted_at IS NULL",
                 mode='rows') or []
+            # A row whose parent_id is NULL (sqlite3 prints '') belongs to no
+            # series: it is skipped, never allowed to end the whole diff.
             for row in season_rows:
                 season_id = int(row[0])
-                series_id = int(row[1])
+                series_id = _rk(row[1])
+                if series_id is None:
+                    continue
                 season_to_series[season_id] = series_id
                 if series_id in server_series:
                     server_series[series_id]['season_ids'].add(season_id)
@@ -43385,8 +43389,7 @@ def get_library_differences(lib_name: str, lib_type: str, deep_episode_check: bo
                     mode='rows') or []
                 for row in episode_rows:
                     ep_id = int(row[0])
-                    season_id = int(row[1])
-                    series_id = season_to_series.get(season_id)
+                    series_id = season_to_series.get(_rk(row[1]))
                     if series_id in server_series:
                         server_series[series_id]['episode_ids'].add(ep_id)
 
@@ -45231,7 +45234,7 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
                     sib_title = sib.get('title', '')
                     print(f"  {sk:<16}  {sib_s0xe0x:<10}  {sib_title}{marker}")
             else:
-                plex_s0xe0x = obj.get('S0XE0X', obj.get('S_str', 'S??') + obj.get('E_str', 'E??'))
+                plex_s0xe0x = obj.get('S0XE0X') or f"{obj.get('S_str') or 'S??'}{obj.get('E_str') or 'E??'}"
                 print(f"Episode:\t{plex_s0xe0x}")
             if DBG:
                 scraped_e = obj.get('scraped_E_str', '')
@@ -45379,7 +45382,7 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
         if 'EpisodeTable' in visible:
             series_episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(key, {})
             if series_episodes:
-                all_eps: list[tuple[str | None, str, str, str]] = []
+                all_eps: list[tuple[str, str, str, str]] = []
                 _seen_sibling_keys: set[str] = set()
                 for S_str in sorted(series_episodes.keys()):
                     for E_str in sorted(series_episodes[S_str].keys()):
@@ -45400,12 +45403,12 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
                                     ]
                                     title = ' / '.join(t for t in titles if t)
                                 else:
-                                    ep_range = ep.get('S0XE0X', f"{S_str}{E_str}")
+                                    ep_range = ep.get('S0XE0X')
                                     title = ep.get('title', '')
                                 ep_file = ep.get('file', '')
-                                all_eps.append((ep_range, ep_key, title, ep_file))
+                                all_eps.append((ep_range or f"{S_str}{E_str}", ep_key, title, ep_file))
                 if all_eps:
-                    col_ep    = max(max(len(e[0]) for e in all_eps), 7)  # pyright: ignore[reportArgumentType]  # an episode whose S0XE0X is None raises TypeError here (suspected bug, left as it is)
+                    col_ep    = max(max(len(e[0]) for e in all_eps), 7)
                     col_key   = max(max(len(e[1]) for e in all_eps), 3)
                     col_title = max(max((len(e[2]) for e in all_eps), default=5), 5)
                     show_ep_file = 'EpisodeFile' in visible
@@ -45523,10 +45526,12 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
         print(f"Labels:\t{', '.join(obj['labels'])}")
 
     # Added / Updated
-    if 'Added' in visible and 'added_at' in obj:
-        print(f"Added:\t{obj['added_at']}")
-    if 'Updated' in visible and 'updated_at' in obj:
-        print(f"Updated:\t{obj['updated_at']}")
+    from datetime import datetime as _dt
+    added_at, updated_at = obj.get('addedAt'), obj.get('updatedAt')
+    if 'Added' in visible and added_at:
+        print(f"Added:\t{_dt.fromtimestamp(added_at).strftime('%Y-%m-%d %H:%M:%S')}")
+    if 'Updated' in visible and updated_at:
+        print(f"Updated:\t{_dt.fromtimestamp(updated_at).strftime('%Y-%m-%d %H:%M:%S')}")
 
 ###########################################################################################
 #### GLOBAL PLEX COMMANDS:
