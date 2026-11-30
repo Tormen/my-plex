@@ -15549,19 +15549,22 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
         for (key, obj, _src, _dst, _yr, _tmdb), outcome in zip(rename_queue, outcomes):
             if outcome.strip() != 'MOVED':
                 continue
+            if obj is None:
+                # A pair typed in the editor has no cache record to drop.
+                continue
             _moved_keys.append(key)
-            obj_type_str = obj.get('type', '')  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
+            obj_type_str = obj.get('type', '')
             # Per-version filepath entries
-            for _v, _fi in (obj.get('files', {}) or {}).items():  # pyright: ignore[reportOptionalMemberAccess]
+            for _v, _fi in (obj.get('files', {}) or {}).items():
                 fp = _fi.get('filepath')
                 if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
                     del PLEX_Media.OBJ_BY_FILEPATH[fp]
             # Top-level path (Series/Season point at the dir)
-            obj_fp = obj.get('file', '')  # pyright: ignore[reportOptionalMemberAccess]
+            obj_fp = obj.get('file', '')
             if obj_fp and obj_fp in PLEX_Media.OBJ_BY_FILEPATH:
                 del PLEX_Media.OBJ_BY_FILEPATH[obj_fp]
             # Library-type index
-            lib = obj.get('library', '')  # pyright: ignore[reportOptionalMemberAccess]
+            lib = obj.get('library', '')
             if lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[lib]:
                 try: PLEX_Media.OBJ_BY_LIBRARY[lib][obj_type_str].remove(key)
                 except ValueError: pass
@@ -15580,8 +15583,14 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
 
     # libs_affected: from both rename_queue and refresh_only — both need
     # scan + refresh to actually update Plex state.
-    for _key, obj, src, dst, _yr, _tmdb in rename_queue:
-        libs_affected.add(obj.get('library', ''))  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
+    # A pair typed in the editor has no record: its library is the one whose
+    # root holds its source.
+    for _key, obj, src, _dst, _yr, _tmdb in rename_queue:
+        lib = obj.get('library', '') if obj is not None else library_of_path(src)
+        if lib:
+            libs_affected.add(lib)
+        else:
+            print(f"  ⚠ {src}: under no library root -- no library scanned for it")
     for _key, obj in refresh_only:
         libs_affected.add((obj or {}).get('library', ''))
     return libs_affected

@@ -20296,6 +20296,18 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertEqual(mp.PLEX_Media.OBJ_BY_LIBRARY['library1']['Movie'], [])
         self.assertNotIn('Movie:5', mp.PLEX_Media.OBJ_BY_MOVIE)
 
+    def test_unmatched_renames_take_a_pair_typed_in_the_editor(self):
+        """A SRC line edited in the 'e' editor becomes ('?', None, ...): the
+        old code ran obj.get on None after mv had moved it, so no library was
+        scanned and the cache was never saved."""
+        mp = self.mp
+        libs, out = self._run_renames([('?', None, '/lib/library1/Other',
+                                        '/lib/library1/Other (1999)', None, None),
+                                       ('?', None, '/elsewhere/X', '/elsewhere/X (1999)', None, None)])
+        self.assertEqual(libs, {'library1'}, out)
+        self.assertIn('/elsewhere/X: under no library root', out)
+        self.assertIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,
