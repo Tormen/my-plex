@@ -2153,7 +2153,7 @@ class TestMediaApiActionConsolidation(unittest.TestCase):
     def test_all_wrappers_use_media_api_action(self):
         """All setter/getter methods must delegate to _media_api_action."""
         content = self._read_script()
-        for method in ['set_watched', 'set_unwatched', 'set_watched_date', 'set_view_offset',
+        for method in ['set_watched', 'set_unwatched', 'set_view_offset',
                        'get_view_offset', 'get_user_rating', 'set_user_rating', 'clear_user_rating',
                        'get_watched_status']:
             import re
@@ -21202,6 +21202,13 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         return stack
+
+    def test_no_action_claims_a_watched_date(self):
+        """plexapi has no call that sets lastViewedAt, and its items have no
+        save(): an action that marks the item watched, assigns lastViewedAt
+        and saves dies on AttributeError, outside PLEX_ERRORS."""
+        self.assertFalse(hasattr(self.mp.PLEX_Media, 'set_watched_date'))
+        self.assertFalse(hasattr(self.movie, 'save'))
 
     def test_each_cache_stage_hands_back_the_item(self):
         """By cache key, by 'ID:<n>', by file path, by title."""
