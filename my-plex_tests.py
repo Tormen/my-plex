@@ -20745,7 +20745,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00082 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00083 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
