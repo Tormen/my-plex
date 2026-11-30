@@ -23920,7 +23920,7 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
             # Match by position: plex_eps[i] ↔ tsv_ep_nums[i]
             for i, ep_dict in enumerate(plex_eps):
                 plex_e_idx = _E_idx(ep_dict)
-                plex_e_str = ep_dict.get('E_str', f"E{plex_e_idx:02d}")
+                plex_e_str = ep_dict.get('E_str') or f"E{plex_e_idx:02d}"
 
                 scraped_e_num = tsv_ep_nums[i] if i < len(tsv_ep_nums) else None
                 scraped_e_str = f"E{scraped_e_num:02d}" if scraped_e_num is not None else None
@@ -23954,7 +23954,7 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
                     if not (plex_e_idx > scraped_e_num and not has_lower):
                         numbering_issues.append({
                             'season': s_str,
-                            'episode_plex': plex_e_str,  # pyright: ignore[reportArgumentType] -- E_str, which MediaRecord allows to be None while NumberingIssue says str: see the report
+                            'episode_plex': plex_e_str,
                             'episode_scraped': scraped_e_str,
                             'plex_idx': plex_e_idx,
                             'scraped_idx': scraped_e_num,
