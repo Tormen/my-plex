@@ -20093,8 +20093,7 @@ class TestPlexErrorsAreReported(unittest.TestCase):
 
     def setUp(self) -> None:
         self.mp = _main_module()
-        import plexapi.exceptions
-        self.fail_with = plexapi.exceptions.NotFound('gone')
+        self.fail_with: Exception = self.mp.plexapi.exceptions.NotFound('gone')
 
     def _stderr_of(self, fn: Any) -> tuple[Any, str]:
         import contextlib
