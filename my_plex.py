@@ -19411,6 +19411,17 @@ def _index_filepath(filepath: str, cache_key: str) -> None:
     if cache_key not in keys:
         keys.append(cache_key)
 
+def _unindex_filepath(filepath: str, cache_key: str) -> None:
+    """Drop cache_key from filepath's list in PLEX_Media.OBJ_BY_FILEPATH, and
+    the entry once no key is left: the other libraries' keys of that file stay."""
+    keys = PLEX_Media.OBJ_BY_FILEPATH.get(filepath)
+    if keys is None:
+        return
+    if cache_key in keys:
+        keys.remove(cache_key)
+    if not keys:
+        del PLEX_Media.OBJ_BY_FILEPATH[filepath]
+
 
 def undo_resolution_action(undo_info: dict[str, Any], remote_host: str | None) -> bool:  # Any: an undo record, as JSON holds it
     """Undo a previously performed resolution action
@@ -19532,8 +19543,8 @@ def undo_resolution_action(undo_info: dict[str, Any], remote_host: str | None) -
             new_file = old_obj_state.get('file')
 
             # Update OBJ_BY_FILEPATH
-            if old_file and old_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[old_file]
+            if old_file:
+                _unindex_filepath(old_file, updated_key)
             if new_file:
                 _index_filepath(new_file, updated_key)
 
@@ -20200,8 +20211,8 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
                         PLEX_Media.OBJ_BY_ID[cache_key] = cache_entry
 
                         # Update OBJ_BY_FILEPATH
-                        if old_file and old_file in PLEX_Media.OBJ_BY_FILEPATH:
-                            del PLEX_Media.OBJ_BY_FILEPATH[old_file]
+                        if old_file:
+                            _unindex_filepath(old_file, cache_key)
                         if new_file:
                             _index_filepath(new_file, cache_key)
 

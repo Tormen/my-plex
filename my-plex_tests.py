@@ -20454,6 +20454,28 @@ class TestStrictTypingBugs(unittest.TestCase):
         needs.assert_called_once()
         self.assertIs(mp.PLEX_Media.OBJ_BY_ID['Movie:5'], cached)
 
+    def test_an_undone_move_keeps_the_other_keys_of_the_file(self):
+        """OBJ_BY_FILEPATH holds a LIST of keys per file; undo_resolution_action()
+        re-pointed a restored item by deleting its old file's whole entry, so
+        the other library's key of that same file was dropped with it."""
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY')
+        mp.PLEX_Media.OBJ_BY_ID = dict[str, object]({
+            'Movie:1': {'type': 'Movie', 'library': 'library1', 'file': '/lib/a.mkv'},
+            'Movie:2': {'type': 'Movie', 'library': 'library2', 'file': '/lib/a.mkv'}})
+        mp.PLEX_Media.OBJ_BY_FILEPATH = dict[str, list[str]]({'/lib/a.mkv': ['Movie:1', 'Movie:2']})
+        mp.PLEX_Media.OBJ_BY_LIBRARY = dict[str, object]()
+        undo = {'action': 'move_and_trash', 'moved_from': '/lib/b.mkv', 'moved_to': '/lib/a.mkv',
+                'trashed_path': '/trash/a.mkv', 'trashed_original': '/lib/a.mkv',
+                'updated_key': 'Movie:1', 'new_library': 'library1',
+                'old_obj_state': {'type': 'Movie', 'library': 'library1', 'file': '/lib/b.mkv'}}
+        with mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, None)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(mp.undo_resolution_action(undo, None))
+        self.assertEqual(mp.PLEX_Media.OBJ_BY_FILEPATH,
+                         {'/lib/a.mkv': ['Movie:2'], '/lib/b.mkv': ['Movie:1']})
+
     def test_a_multi_version_item_is_named_by_its_part(self):
         """get_media_list_from_PLEX_OBJ_list() matched obj['type'] against
         'Movie*' and 'Episode*', which it never is: the star is only in
