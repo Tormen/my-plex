@@ -9852,8 +9852,8 @@ def _get_active_scan_section_ids(plex: PlexServer) -> set[str]:
                     if sid: active.add(sid)
                 else:
                     active.add('*')  # Unknown section — treat all as active
-    except PLEX_ERRORS:
-        pass
+    except PLEX_ERRORS as e:
+        print(f"WARNING: Plex's activities could not be read ({e}) -- no scan is counted as running", file=sys.stderr)
     return active
 
 def wait_for_plex_scans_complete(plex: PlexServer, libraries: list[tuple[str, plexapi.library.LibrarySection]],
@@ -14604,8 +14604,8 @@ def _detect_plex_auto_scan_enabled():
         v = plex.settings.get('FSEventLibraryUpdatesEnabled')
         if v is not None and bool(getattr(v, 'value', v)):
             return True
-    except PLEX_ERRORS:
-        pass
+    except PLEX_ERRORS as e:
+        print(f"WARNING: Plex's setting FSEventLibraryUpdatesEnabled could not be read ({e}) -- a scan is requested", file=sys.stderr)
     return False
 
 
@@ -20265,8 +20265,8 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
                             try:
                                 media.rate(0)
                                 print(f"  ✓ Cleared rating")
-                            except PLEX_ERRORS:
-                                pass
+                            except PLEX_ERRORS as e:
+                                print(f"  ⚠ Could not clear rating: {e}")
                 else:
                     print(f"  ⚠ Could not find Plex media object with ID {plex_id}")
 
@@ -22066,8 +22066,8 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
                     ctx = f"{key} '{obj_title}' reload()"
                 plex_retry_operation(lambda: obj.reload(), context=ctx, library=lib_title)
                 PLEX_Media._reloaded_objects.add(key)  # Mark as reloaded
-            except PLEX_ERRORS:
-                pass  # obj doesn't support reload(), will fetch properties lazily
+            except PLEX_ERRORS as e:
+                print(f"WARNING: {key} reload() failed ({e}) -- cached from the object as Plex listed it", file=sys.stderr)
 
         # Media and Part objects often don't support reload() (they're not built from URLs)
         # We skip reload for them and let properties be fetched lazily if needed
@@ -25235,8 +25235,8 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                     'platform': plex.platform,
                     'myPlexUsername': getattr(plex, 'myPlexUsername', ''),
                 }
-            except PLEX_ERRORS:
-                pass  # Keep existing server_info from cache
+            except PLEX_ERRORS as e:
+                print(f"WARNING: Plex's server info could not be read ({e}) -- the cache keeps the earlier one", file=sys.stderr)
 
         # Persist the per-library audio-language index built above
         current_library_stats['language_distribution'] = _lang_distribution
@@ -40270,8 +40270,8 @@ def _build_playlist_membership_map(plex: PlexServer | None) -> dict[int, list[st
     """Return {ratingKey: [playlist_title, ...]} for every audio/video Playlist.
 
     Single sweep of plex.playlists() — cheap unless the user has dozens
-    of huge playlists.  Errors degrade gracefully to an empty map (any
-    unsnapshotted playlist memberships will simply be lost).
+    of huge playlists.  A playlist Plex cannot read is left out with a
+    WARNING: a move then restores no membership in it.
     """
     out: dict[int, list[str]] = {}
     if plex is None:
@@ -40289,10 +40289,10 @@ def _build_playlist_membership_map(plex: PlexServer | None) -> dict[int, list[st
                             out.setdefault(rk, []).append(title)  # pyright: ignore[reportUnknownArgumentType]  -- a plexapi playlist's title
                     except (ValueError, TypeError):
                         continue
-            except PLEX_ERRORS:
-                continue
+            except PLEX_ERRORS as e:
+                print(f"WARNING: a playlist could not be read ({e}) -- a move does not restore its items' membership", file=sys.stderr)
     except PLEX_ERRORS as e:
-        if DBG: print(f"{DBGPFX}_build_playlist_membership_map: {e}")
+        print(f"WARNING: Plex's playlists could not be listed ({e}) -- a move restores no playlist membership", file=sys.stderr)
     return out
 
 
@@ -40373,14 +40373,14 @@ def _snapshot_plex_item_state(plex: PlexServer | None, obj: ScopeRecord,
             # raises here, as it did
             try:
                 snap['labels'] = sorted({lab.tag for lab in (item.labels or ())})
-            except PLEX_ERRORS:
-                pass
+            except PLEX_ERRORS as e:
+                print(f"WARNING: {rk}: Plex's labels could not be read ({e}) -- the cache's {snap['labels']} are kept", file=sys.stderr)
             try:
                 snap['collections'] = sorted({c.tag for c in (item.collections or ())})
-            except PLEX_ERRORS:
-                pass
+            except PLEX_ERRORS as e:
+                print(f"WARNING: {rk}: Plex's collections could not be read ({e}) -- the cache's {snap['collections']} are kept", file=sys.stderr)
         except PLEX_ERRORS as e:
-            if DBG: print(f"{DBGPFX}_snapshot_plex_item_state rk={rk}: {e}")
+            print(f"WARNING: {rk}: Plex's state could not be read ({e}) -- the cache's labels, collections and view state are kept", file=sys.stderr)
     return snap
 
 
@@ -40446,7 +40446,8 @@ def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, 
             section: plexapi.library.LibrarySection | None
             try:
                 section = cast('plexapi.library.LibrarySection', plex.library.section(dest_library))  # pyright: ignore[reportUnknownMemberType]  # plexapi leaves its parameters unannotated
-            except PLEX_ERRORS:
+            except PLEX_ERRORS as e:
+                errors.append(f'library.section({dest_library!r}): {e}')
                 section = None
             existing: Collection | None = None
             if section is not None:
@@ -40455,8 +40456,8 @@ def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, 
                     for c in section_collections:
                         if c.title == coll_title:  # pyright: ignore[reportUnknownMemberType]  # plexapi sets .title untyped
                             existing = c; break
-                except PLEX_ERRORS:
-                    pass
+                except PLEX_ERRORS as e:
+                    errors.append(f'section({dest_library!r}).collections: {e}')
             if existing is not None:
                 existing.addItems([item])  # pyright: ignore[reportUnknownMemberType]  # plexapi leaves its parameters unannotated
             else:

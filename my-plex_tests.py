@@ -20086,6 +20086,106 @@ class TestReencodeDaemonInstall(_RootInstallCase):
         self.assertEqual(os.listdir(d), [])
 
 
+class TestPlexErrorsAreReported(unittest.TestCase):
+    """A Plex API call that fails says so: each test makes the call fail and
+    reads stderr or the returned errors. Before, these handlers passed and the
+    run went on with the cache's values (or none) without a line about it."""
+
+    def setUp(self) -> None:
+        self.mp = _main_module()
+        import plexapi.exceptions
+        self.fail_with = plexapi.exceptions.NotFound('gone')
+
+    def _stderr_of(self, fn: Any) -> tuple[Any, str]:
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            result = fn()
+        return result, buf.getvalue()
+
+    def test_snapshot_reports_unread_labels_and_collections(self):
+        """A move snapshots the item's labels and collections from Plex; when
+        Plex cannot give them, the cache's are kept and a WARNING names both."""
+        err = self.fail_with
+
+        class Item:
+            @property
+            def labels(self) -> Any:
+                raise err
+
+            @property
+            def collections(self) -> Any:
+                raise err
+
+        class Plex:
+            def fetchItem(self, rk: int) -> Item:
+                return Item()
+
+        obj: dict[str, object] = {'id': 42, 'labels': ['keep'], 'collections': ['Saga']}
+        snap, stderr = self._stderr_of(
+            lambda: self.mp._snapshot_plex_item_state(plex=Plex(), obj=obj, playlist_map={}))
+        self.assertEqual((snap['labels'], snap['collections']), (['keep'], ['Saga']))
+        self.assertIn("WARNING: 42: Plex's labels could not be read (gone) -- the cache's ['keep'] are kept", stderr)
+        self.assertIn("WARNING: 42: Plex's collections could not be read (gone) -- the cache's ['Saga'] are kept", stderr)
+
+    def test_snapshot_reports_an_item_plex_cannot_fetch(self):
+        err = self.fail_with
+
+        class Plex:
+            def fetchItem(self, rk: int) -> Any:
+                raise err
+
+        _, stderr = self._stderr_of(
+            lambda: self.mp._snapshot_plex_item_state(plex=Plex(), obj={'id': 42}, playlist_map={}))
+        self.assertIn("WARNING: 42: Plex's state could not be read (gone)", stderr)
+
+    def test_playlist_map_reports_playlists_it_cannot_list(self):
+        err = self.fail_with
+
+        class Plex:
+            def playlists(self) -> Any:
+                raise err
+
+        out, stderr = self._stderr_of(lambda: self.mp._build_playlist_membership_map(Plex()))
+        self.assertEqual(out, {})
+        self.assertIn("WARNING: Plex's playlists could not be listed (gone) -- a move restores no playlist membership", stderr)
+
+    def test_scan_wait_reports_activities_it_cannot_read(self):
+        err = self.fail_with
+
+        class Plex:
+            @property
+            def activities(self) -> Any:
+                raise err
+
+        active, stderr = self._stderr_of(lambda: self.mp._get_active_scan_section_ids(Plex()))
+        self.assertEqual(active, set())
+        self.assertIn("WARNING: Plex's activities could not be read (gone) -- no scan is counted as running", stderr)
+
+    def test_restore_reports_a_destination_section_it_cannot_read(self):
+        """Restoring a collection looks for it in the destination library;
+        a library Plex cannot read made restore create a new collection
+        without a word -- now the failure is among the returned errors."""
+        from unittest import mock
+        err = self.fail_with
+
+        class Library:
+            def section(self, name: str) -> Any:
+                raise err
+
+        class Plex:
+            library = Library()
+
+            def fetchItem(self, rk: int) -> object:
+                return object()
+
+        with mock.patch('plexapi.collection.Collection.create') as create:
+            errors = self.mp._restore_plex_item_state(Plex(), 7, {'collections': ['Saga']}, 'library2')
+        self.assertIn("library.section('library2'): gone", errors)
+        create.assert_called_once()
+
+
 class TestStrictTypingBugs(unittest.TestCase):
     """The bugs strict typing found: each test is the input that made the old
     code answer wrongly, and fails on it."""
@@ -20606,6 +20706,7 @@ _UNITTEST_SCOPES = {
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
     'typing-bugs':        [TestStrictTypingBugs],
+    'plex-errors':        [TestPlexErrorsAreReported],
 }
 
 # List of all unittest classes for run_regression_tests()
