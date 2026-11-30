@@ -3309,7 +3309,7 @@ class TestRemoveCommand(unittest.TestCase):
         body = match.group(1)
         self.assertIn("removed_versions", body, "Must track removed versions")
         self.assertIn("del files_dict[version]", body, "Must remove trashed versions from files dict")
-        self.assertIn("OBJ_BY_FILEPATH", body, "Must clean up OBJ_BY_FILEPATH")
+        self.assertIn("_unindex_filepath(filepath, key)", body, "Must unlist the item from OBJ_BY_FILEPATH")
         self.assertIn("update_and_save_cache(", body, "Must save updated cache to disk")
 
     def test_remove_does_not_blank_obj_by_library(self):
@@ -13265,6 +13265,241 @@ class TestFilepathIndexIsAList(unittest.TestCase):
                           if k in media.OBJ_BY_ID], ['Both'])
 
 
+class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
+    """OBJ_BY_FILEPATH lists key k under path p exactly while k's record names
+    p.  When one item leaves a file -- moved, renamed, trashed, dropped from
+    the cache -- only its own key leaves the file's list: the other keys'
+    records still name the path.  Each test indexes a bystander key beside
+    the item under its path; the sites dropped or moved the whole list."""
+
+    def setUp(self):
+        self.mp = _main_module()
+        media = self.mp.PLEX_Media
+        self._saved = (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_LIBRARY, media.OBJ_BY_MOVIE)
+        media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_LIBRARY, media.OBJ_BY_MOVIE = {}, {}, {}, {}
+
+    def tearDown(self):
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_LIBRARY, media.OBJ_BY_MOVIE = self._saved
+
+    def _add(self, key: str, obj: object, *paths: str) -> None:
+        """Record KEY as OBJ, listed under each of PATHS."""
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID[key] = obj
+        for p in paths:
+            media.OBJ_BY_FILEPATH.setdefault(p, []).append(key)
+
+    def _index(self) -> dict[str, list[str]]:
+        return self.mp.PLEX_Media.OBJ_BY_FILEPATH
+
+    def _resolve(self, choice: str, keys: list[str], file1: str, file2: str,
+                 renamed: list[str] | None = None) -> None:
+        """update_cache_after_resolution() with Plex and the cache file out of reach."""
+        from unittest import mock
+        mp = self.mp
+        with mock.patch.object(mp, 'OFFLINE', True), \
+             mock.patch.object(mp, 'update_and_save_cache'), \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             mock.patch.object(mp, 'refresh_cache_metadata'), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            mp.update_cache_after_resolution(choice, keys, file1, file2, None, renamed)
+
+    # ---- --duplicates --resolve: update_cache_after_resolution() ----------
+
+    def test_resolution_3_trashing_file_1_keeps_its_other_key(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/m/library1/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._resolve('3', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertNotIn('Movie:1', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_resolution_3_trashing_one_version_unlists_it(self):
+        """A multi-version item keeps its record; the trashed version's path
+        no longer lists it (the code before left it listed)."""
+        f1, f1b, f2 = '/m/library1/A/a.mkv', '/m/library1/A/a.2160p.mkv', '/m/library1/B/b.mkv'
+        movie = _make_movie(1, 'A', f1)
+        movie['files']['2160p'] = {'filepath': f1b, 'filesize': 5}   # pyright: ignore[reportArgumentType]  -- a partial version: see _make_movie
+        self._add('Movie:1', movie, f1, f1b)
+        self._add('Movie:2', _make_movie(2, 'B', f2), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._resolve('3', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertEqual(self._index().get(f1b), ['Movie:1'])
+
+    def test_resolution_4_trashing_file_2_keeps_its_other_key(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/m/library1/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2), f2)
+        self._add('Movie:8', _make_movie(8, 'B', f2, library='library8'), f2)
+        self._resolve('4', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f2), ['Movie:8'])
+        self.assertNotIn('Movie:2', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_resolution_4_trashing_one_version_unlists_it(self):
+        f1, f2, f2b = '/m/library1/A/a.mkv', '/m/library1/B/b.mkv', '/m/library1/B/b.2160p.mkv'
+        movie = _make_movie(2, 'B', f2)
+        movie['files']['2160p'] = {'filepath': f2b, 'filesize': 5}   # pyright: ignore[reportArgumentType]  -- a partial version: see _make_movie
+        self._add('Movie:1', _make_movie(1, 'A', f1), f1)
+        self._add('Movie:2', movie, f2, f2b)
+        self._add('Movie:8', _make_movie(8, 'B', f2, library='library8'), f2)
+        self._resolve('4', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f2), ['Movie:8'])
+        self.assertEqual(self._index().get(f2b), ['Movie:2'])
+
+    def test_resolution_5_moving_file_2_in_its_library_keeps_both_other_keys(self):
+        """Trash [1], move [2]'s folder beside where [1] was: [1]'s path keeps
+        its other key, [2]'s old path its other key, the new path lists [2]."""
+        f1, f2 = '/m/library1/A/a.mkv', '/n/library1/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1, library='library1'), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2, library='library1'), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._add('Movie:8', _make_movie(8, 'B', f2, library='library8'), f2)
+        self._resolve('5', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertEqual(self._index().get(f2), ['Movie:8'])
+        self.assertEqual(self._index().get('/m/library1/B/b.mkv'), ['Movie:2'])
+
+    def test_resolution_5_moving_file_2_to_another_library_keeps_its_other_key(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/n/library2/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1, library='library1'), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2, library='library2'), f2)
+        self._add('Movie:8', _make_movie(8, 'B', f2, library='library8'), f2)
+        self._resolve('5', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f2), ['Movie:8'])
+        self.assertNotIn('Movie:2', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_resolution_6_moving_file_1_in_its_library_keeps_both_other_keys(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/n/library1/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1, library='library1'), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2, library='library1'), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._add('Movie:8', _make_movie(8, 'B', f2, library='library8'), f2)
+        self._resolve('6', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f2), ['Movie:8'])
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertEqual(self._index().get('/n/library1/A/a.mkv'), ['Movie:1'])
+
+    def test_resolution_6_moving_file_1_to_another_library_keeps_its_other_key(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/n/library2/B/b.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1, library='library1'), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2, library='library2'), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._resolve('6', ['Movie:1', 'Movie:2'], f1, f2)
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertNotIn('Movie:1', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_resolution_7_renaming_keeps_the_other_key_on_the_old_name(self):
+        f1, f2 = '/m/library1/A/a.mkv', '/m/library1/B/b.mkv'
+        r1, r2 = '/m/library1/A/a (1).mkv', '/m/library1/B/b (2).mkv'
+        self._add('Movie:1', _make_movie(1, 'A', f1), f1)
+        self._add('Movie:2', _make_movie(2, 'B', f2), f2)
+        self._add('Movie:9', _make_movie(9, 'A', f1, library='library9'), f1)
+        self._resolve('7', ['Movie:1', 'Movie:2'], f1, f2, [r1, r2])
+        self.assertEqual(self._index().get(f1), ['Movie:9'])
+        self.assertEqual(self._index().get(r1), ['Movie:1'])
+        self.assertEqual(self._index().get(r2), ['Movie:2'])
+
+    def test_undoing_a_resolution_rename_keeps_the_other_key_on_the_new_name(self):
+        from unittest import mock
+        mp = self.mp
+        old, new = '/m/library1/A/a.mkv', '/m/library1/A/a (1).mkv'
+        self._add('Movie:1', _make_movie(1, 'A', new), new)
+        self._add('Movie:9', _make_movie(9, 'A', new, library='library9'), new)
+        with mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, None)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            ok = mp.undo_resolution_action({'action': 'rename', 'renamed_files': [new],
+                                            'original_files': [old], 'updated_keys': ['Movie:1']}, None)
+        self.assertTrue(ok)
+        self.assertEqual(self._index().get(new), ['Movie:9'])
+        self.assertEqual(self._index().get(old), ['Movie:1'])
+
+    # ---- the other sites ---------------------------------------------------
+
+    def test_a_deleted_plex_entry_leaves_the_other_key_on_its_file(self):
+        """PLEX_Media.delete() drops the deleted item through _remove_from_cache_by_id()."""
+        from unittest import mock
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', fp), fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        with mock.patch.object(mp, 'update_and_save_cache'), \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.PLEX_Media._remove_from_cache_by_id(1)
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    def test_rm_of_one_item_leaves_the_other_key_on_its_file(self):
+        """--rm ID:1 on a file already gone from disk drops Movie:1 only."""
+        from unittest import mock
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', fp), fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        gone = subprocess.CompletedProcess([], 0, stdout='GONE\n', stderr='')
+        with mock.patch.object(mp, '_ssh_args', return_value=['ssh', 'plexhost']), \
+             mock.patch.object(mp.subprocess, 'run', return_value=gone), \
+             mock.patch.object(mp, 'update_and_save_cache'), \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.PLEX_Media.remove('ID:1')
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    def test_unmatched_resolve_moving_one_item_leaves_the_other_key(self):
+        from unittest import mock
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        movie = _make_movie(1, 'A', fp, library='library1')
+        self._add('Movie:1', movie, fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        moved = subprocess.CompletedProcess([], 0, stdout='MOVED\n', stderr='')
+        with mock.patch.object(mp, '_ssh_args', return_value=['ssh', 'plexhost']), \
+             mock.patch.object(mp.subprocess, 'run', return_value=moved), \
+             mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp._run_unmatched_renames([('Movie:1', movie, '/m/library1/A', '/m/library1/A (2001)', 2001, None)], [])
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+        self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_renaming_an_episode_file_leaves_the_other_key_on_the_old_name(self):
+        from unittest import mock
+        mp = self.mp
+        old, new = '/s/Show/Season 1/ep.mkv', '/s/Show/Season 1/S01E01 - Pilot.mkv'
+        episode = _make_episode(1, 'Pilot', old, 'Series:5', 'Show', 1, 1)
+        self._add('Episode:1', episode, old)
+        self._add('Episode:9', _make_episode(9, 'Pilot', old, 'Series:6', 'Show', 1, 1, library='lib9'), old)
+        with mock.patch.object(mp, 'rename_file', return_value=(True, new)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = mp.PLEX_Media._rename_episode_file(episode, 'Episode:1', os.path.basename(new),
+                                                        dry_run=False, rename_siblings=False)
+        self.assertEqual(result, 'renamed')
+        self.assertEqual(self._index().get(old), ['Episode:9'])
+        self.assertEqual(self._index().get(new), ['Episode:1'])
+
+    def test_remuxing_one_item_s_file_leaves_the_other_key_on_the_original(self):
+        from unittest import mock
+        import types
+        mp = self.mp
+        src, new = '/m/library1/A/a.mp4', '/m/library1/A/a.mkv'
+        movie = _make_movie(1, 'A', src)
+        version = next(iter(movie['files']))
+        self._add('Movie:1', movie, src)
+        self._add('Movie:9', _make_movie(9, 'A', src, library='library9'), src)
+        ffmpeg = types.SimpleNamespace(returncode=0, stderr='')
+        with mock.patch.object(mp, 'determine_remote_host', return_value=('plexhost', True, src)), \
+             mock.patch.object(mp, 'run_tool_on_PLEX_server', return_value=ffmpeg), \
+             mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, None)), \
+             mock.patch.object(mp, 'rename_file', return_value=(True, new)), \
+             mock.patch.object(mp, 'REMUX_TARGET_CONTAINER', 'mkv'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            ok = mp._remux_one_file('Movie:1', movie, version, {'filepath': src, 'lang': 'de'},   # pyright: ignore[reportArgumentType]  -- the two keys the remux reads
+                                    movie['files'][version])
+        self.assertTrue(ok)
+        self.assertEqual(self._index().get(src), ['Movie:9'])
+        self.assertEqual(self._index().get(new), ['Movie:1'])
+
+
 class TestListPrinters(unittest.TestCase):
     """-f pretty -V and -f details print a cached record.  They read keys no
     builder writes -- 'members' on a Movie, 'E_str_full' on an Episode,
@@ -20790,7 +21025,7 @@ _UNITTEST_SCOPES = {
                    TestCacheStructureParity, TestVerifyCacheSplit,
                    TestUpdateCacheSplit, TestCacheUpdateLog,
                    TestObjByLibraryDedup, TestFilepathIndexIsAList,
-                   TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
+                   TestFilepathIndexKeepsTheOtherKeys, TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,

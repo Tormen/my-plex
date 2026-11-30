@@ -15636,12 +15636,12 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
             # Per-version filepath entries
             for _v, _fi in (obj.get('files', {}) or {}).items():
                 fp = _fi.get('filepath')
-                if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
-                    del PLEX_Media.OBJ_BY_FILEPATH[fp]
+                if fp:
+                    _unindex_filepath(fp, key)
             # Top-level path (Series/Season point at the dir)
             obj_fp = obj.get('file', '')
-            if obj_fp and obj_fp in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[obj_fp]
+            if obj_fp:
+                _unindex_filepath(obj_fp, key)
             # Library-type index
             lib = obj.get('library', '')
             if lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[lib]:
@@ -18648,6 +18648,7 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
 
                 if version_to_remove:
                     del files_dict[version_to_remove]
+                    _unindex_filepath(removed_file, key_to_remove)
                     # Format file size for display
                     if removed_filesize:
                         size_mb = removed_filesize / (1024 * 1024)
@@ -18691,8 +18692,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 del PLEX_Media.OBJ_BY_ID[key_to_remove]
 
             # Remove from OBJ_BY_FILEPATH
-            if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+            if removed_file:
+                _unindex_filepath(removed_file, key_to_remove)
 
             # Remove from OBJ_BY_LIBRARY
             if library and obj_type and library in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18746,6 +18747,7 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
 
                 if version_to_remove:
                     del files_dict[version_to_remove]
+                    _unindex_filepath(removed_file, key_to_remove)
                     # Format file size for display
                     if removed_filesize:
                         size_mb = removed_filesize / (1024 * 1024)
@@ -18789,8 +18791,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 del PLEX_Media.OBJ_BY_ID[key_to_remove]
 
             # Remove from OBJ_BY_FILEPATH
-            if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+            if removed_file:
+                _unindex_filepath(removed_file, key_to_remove)
 
             # Remove from OBJ_BY_LIBRARY
             if library and obj_type and library in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18829,8 +18831,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
             del PLEX_Media.OBJ_BY_ID[key_to_remove]
 
             # Remove from OBJ_BY_FILEPATH
-            if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+            if removed_file:
+                _unindex_filepath(removed_file, key_to_remove)
 
             # Remove from OBJ_BY_LIBRARY
             if library and obj_type and library in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18867,8 +18869,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 del PLEX_Media.OBJ_BY_ID[key_to_update]
 
                 # Remove from OBJ_BY_FILEPATH
-                if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                    del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+                if removed_file:
+                    _unindex_filepath(removed_file, key_to_update)
 
                 # Remove from OBJ_BY_LIBRARY
                 if old_lib and obj_type and old_lib in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18893,9 +18895,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 new_path = file2.replace(movie_dir2, new_movie_dir, 1)
 
                 # Update OBJ_BY_FILEPATH
-                if file2 in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[new_path] = PLEX_Media.OBJ_BY_FILEPATH[file2]
-                    del PLEX_Media.OBJ_BY_FILEPATH[file2]
+                _unindex_filepath(file2, key_to_update)
+                _index_filepath(new_path, key_to_update)
 
                 # Update file path in OBJ_BY_ID
                 obj['file'] = new_path
@@ -18921,8 +18922,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
             del PLEX_Media.OBJ_BY_ID[key_to_remove]
 
             # Remove from OBJ_BY_FILEPATH
-            if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+            if removed_file:
+                _unindex_filepath(removed_file, key_to_remove)
 
             # Remove from OBJ_BY_LIBRARY
             if library and obj_type and library in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18958,8 +18959,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 del PLEX_Media.OBJ_BY_ID[key_to_update]
 
                 # Remove from OBJ_BY_FILEPATH
-                if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                    del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+                if removed_file:
+                    _unindex_filepath(removed_file, key_to_update)
 
                 # Remove from OBJ_BY_LIBRARY
                 if old_lib and obj_type and old_lib in PLEX_Media.OBJ_BY_LIBRARY:
@@ -18984,9 +18985,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                 new_path = file1.replace(movie_dir1, new_movie_dir, 1)
 
                 # Update OBJ_BY_FILEPATH
-                if file1 in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[new_path] = PLEX_Media.OBJ_BY_FILEPATH[file1]
-                    del PLEX_Media.OBJ_BY_FILEPATH[file1]
+                _unindex_filepath(file1, key_to_update)
+                _index_filepath(new_path, key_to_update)
 
                 # Update file path in OBJ_BY_ID
                 obj['file'] = new_path
@@ -19005,9 +19005,8 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
             key_to_update = keys[idx] if idx < len(keys) else None
             if key_to_update and (obj := media_record(key_to_update)) is not None:
                 # Update OBJ_BY_FILEPATH
-                if old_path in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[new_path] = PLEX_Media.OBJ_BY_FILEPATH[old_path]
-                    del PLEX_Media.OBJ_BY_FILEPATH[old_path]
+                _unindex_filepath(old_path, key_to_update)
+                _index_filepath(new_path, key_to_update)
 
                 # Update file path in OBJ_BY_ID
                 obj['file'] = new_path
@@ -19695,9 +19694,8 @@ def undo_resolution_action(undo_info: dict[str, Any], remote_host: str | None) -
                 new_file = original_files[idx]
 
                 # Update OBJ_BY_FILEPATH
-                if old_file in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[new_file] = PLEX_Media.OBJ_BY_FILEPATH[old_file]
-                    del PLEX_Media.OBJ_BY_FILEPATH[old_file]
+                _unindex_filepath(old_file, key)
+                _index_filepath(new_file, key)
 
                 # Update file path in OBJ_BY_ID
                 obj['file'] = new_file
@@ -25054,8 +25052,8 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                             # Remove from OBJ_BY_ID
                             del PLEX_Media.OBJ_BY_ID[key]
                             # Remove from OBJ_BY_FILEPATH
-                            if removed_file and removed_file in PLEX_Media.OBJ_BY_FILEPATH:
-                                del PLEX_Media.OBJ_BY_FILEPATH[removed_file]
+                            if removed_file:
+                                _unindex_filepath(removed_file, key)
                             # Remove from OBJ_BY_LIBRARY
                             if title in PLEX_Media.OBJ_BY_LIBRARY:
                                 if obj_type in PLEX_Media.OBJ_BY_LIBRARY[title]:
@@ -28126,8 +28124,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         new_actual = actual_new_path if actual_new_path else new_filepath
 
         # Update OBJ_BY_FILEPATH
-        if filepath in PLEX_Media.OBJ_BY_FILEPATH:
-            del PLEX_Media.OBJ_BY_FILEPATH[filepath]
+        _unindex_filepath(filepath, ep_key)
         _index_filepath(new_actual, ep_key)
 
         # Update files dict
@@ -30512,8 +30509,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 obj = PLEX_Media.OBJ_BY_ID.get(entry['key'])
                 if obj is not None:
                     _update_cache_filepath(obj, old_path, new_path)
-                if old_path in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[new_path] = PLEX_Media.OBJ_BY_FILEPATH.pop(old_path)
+                _unindex_filepath(old_path, entry['key'])
+                _index_filepath(new_path, entry['key'])
                 rename_file_siblings(old_path, new_path,
                                      remote_host=PLEX_DB_REMOTE_HOST,
                                      log_prefix='    ')
@@ -34698,12 +34695,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             # Remove from OBJ_BY_FILEPATH (all file paths for this entry)
             for file_info in obj.get('files', {}).values():
                 fp = file_info.get('filepath', '')
-                if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
-                    del PLEX_Media.OBJ_BY_FILEPATH[fp]
+                if fp:
+                    _unindex_filepath(fp, key)
             # Also check legacy single 'file' key
             single_file = obj.get('file')
-            if single_file and single_file in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[single_file]
+            if single_file:
+                _unindex_filepath(single_file, key)
 
             # Remove from OBJ_BY_LIBRARY
             if library and library in PLEX_Media.OBJ_BY_LIBRARY:
@@ -34849,8 +34846,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 for version, filepath in removed_versions:
                     if version in files_dict:
                         del files_dict[version]
-                    if filepath and filepath in PLEX_Media.OBJ_BY_FILEPATH:
-                        del PLEX_Media.OBJ_BY_FILEPATH[filepath]
+                    if filepath:
+                        _unindex_filepath(filepath, key)
 
                 # If ALL files removed, update the primary filepath reference too
                 if not files_dict and obj['type'] != 'Collection':  # a collection has no files: never got here
@@ -39206,12 +39203,9 @@ def _remux_one_file(cache_key: str, obj: MediaRecord, version: str, classificati
         obj['audio_languages'] = union
 
     # OBJ_BY_FILEPATH bookkeeping
-    if src_path in PLEX_Media.OBJ_BY_FILEPATH:
-        keys = PLEX_Media.OBJ_BY_FILEPATH.pop(src_path)
-        PLEX_Media.OBJ_BY_FILEPATH.setdefault(new_path, []).extend(keys)
-    if resolved != src_path and resolved in PLEX_Media.OBJ_BY_FILEPATH:
-        keys = PLEX_Media.OBJ_BY_FILEPATH.pop(resolved)
-        PLEX_Media.OBJ_BY_FILEPATH.setdefault(new_path, []).extend(keys)
+    _unindex_filepath(src_path, cache_key)
+    _unindex_filepath(resolved, cache_key)
+    _index_filepath(new_path, cache_key)
 
     print(f"    OK")
     return True
@@ -41284,8 +41278,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
         # Mirrors the existing precedent at line ~6017 for cross-library moves.
         obj_type_str = type_str
         for old_fp, _new_fp in moved_filepaths:
-            if old_fp in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[old_fp]
+            _unindex_filepath(old_fp, cache_key)
         if src_lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[src_lib]:
             try:
                 PLEX_Media.OBJ_BY_LIBRARY[src_lib][obj_type_str].remove(cache_key)
@@ -41673,8 +41666,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         _files: dict[str, FileEntry] | dict[str, _FolderFileEntry] = obj.get('files') or {}
         for _v, _fi in _files.items():
             fp = _fi.get('filepath')
-            if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[fp]
+            if fp:
+                _unindex_filepath(fp, key)
         if key in PLEX_Media.OBJ_BY_MOVIE: del PLEX_Media.OBJ_BY_MOVIE[key]
         if key in PLEX_Media.OBJ_BY_ID:    del PLEX_Media.OBJ_BY_ID[key]
     if moved_keys and not READ_ONLY_MODE:
