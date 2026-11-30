@@ -20520,6 +20520,39 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('file:\t/vol/film.mkv | /vol/old.mkv', written)
         self.assertIn('alternative filename #0:\t/alt/film.mkv | /alt/old.mkv', written)
 
+    def test_a_duplicate_entry_names_the_library_and_each_field(self):
+        """The DUPLICATE_FILE entry printed the plexapi section object for
+        its library, 'media_idi', a stray ')' after the file and no tab after
+        'type:'; each line is now 'field:\\tcurrent | cached'."""
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'FORCE_CACHE_UPDATE', 'ALTERNATIVE_ROOTPATHS', 'DUPLICATE_FILE')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID')
+        mp.FORCE_CACHE_UPDATE = False
+        mp.ALTERNATIVE_ROOTPATHS = list[tuple[str, str]]()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        mp.DUPLICATE_FILE = os.path.join(tmp, 'duplicates')
+        mp.PLEX_Media.OBJ_BY_ID = {'Movie:5': {
+            'id': 5, 'type': 'Movie', 'title': 'Film', 'library': 'library1',
+            'item_id': 9, 'media_id': 90, 'part_id': 900, 'file': '/lib/old.mkv'}}
+        movie = NS(type='movie', ratingKey=5, title='Film', originalTitle='')
+        with mock.patch.object(mp, 'plex_rate_limit_delay'):
+            mp.add_media_obj_via_PLEX_API(movie, NS(title='library2'), movie, 0, 1, NS(id=50),
+                                          0, 1, NS(id=500, file='/lib/film.mkv'))
+        with open(mp.DUPLICATE_FILE) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[:8], [
+            "DUPLICATE FOUND WITH key:\t'Movie:5'\tuuid:\t'library1:9:90:900'",
+            'library:\tlibrary2 | library1',
+            'item_id:\t5 | 9',
+            'media_id:\t50 | 90',
+            'part_id:\t500 | 900',
+            'title:\tFilm | Film',
+            'file:\t/lib/film.mkv | /lib/old.mkv',
+            'type:\tMovie | Movie'])
+
     def test_a_cached_item_with_the_same_ids_is_kept(self):
         """--update-cache caches the ids as the database's strings, plexapi
         hands out ints: add_media_obj_via_PLEX_API() compared them as they

@@ -22022,7 +22022,7 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
                         debug_info = f"\n  Cached: title='{val.get('title')}', item_id={val['item_id']}, media_id={val['media_id']}, part_id={val['part_id']}, file='{val['file']}'"
                         debug_info += f"\n  Current: title='{obj_title}', item_id={item_ratingKey}, media_id={media.id}, part_id={part.id}, file='{current_file}'"
                         if VRB: print(f"{VRBPFX}DUPLICATE FOUND: '{obj_title}' (key: '{key}'){debug_info}")
-                        file.write( f"DUPLICATE FOUND WITH key:\t'{key}'\tuuid:\t'{uuid}'\nlibrary:\t{library} | {val['library']}\nitem_id:\t{item_ratingKey} | {val['item_id']}\nmedia_idi:\t{media.id} | {val['media_id']}\npart_id:\t{part.id} | {val['part_id']}\ntitle:\t{obj_title} | {val['title']}\nfile:\t{current_file} | {val['file']})\ntype:{obj_type} | {val['type']}\n{tmpstr}============================================================================\n" )
+                        file.write( f"DUPLICATE FOUND WITH key:\t'{key}'\tuuid:\t'{uuid}'\nlibrary:\t{lib_title} | {val['library']}\nitem_id:\t{item_ratingKey} | {val['item_id']}\nmedia_id:\t{media.id} | {val['media_id']}\npart_id:\t{part.id} | {val['part_id']}\ntitle:\t{obj_title} | {val['title']}\nfile:\t{current_file} | {val['file']}\ntype:\t{obj_type} | {val['type']}\n{tmpstr}============================================================================\n" )
                         if DBG: print(f"{DBGPFX}Wrote DUPLICATE with uuid:'{uuid}' to '{DUPLICATE_FILE}'")
                         return
                 except OSError as e:
