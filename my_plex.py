@@ -45118,6 +45118,25 @@ def _print_item_ratings(obj: MediaRecord | CollectionRecord, visible: set[str]) 
             print(f"Summary:\t{summary}")
 
 
+def library_of_path(path: str) -> str | None:
+    """The library whose root holds PATH (any ALTERNATIVE_ROOTPATHS form of
+    either side), the deepest root winning; None when no root holds it."""
+    cand_norms = [str(p).rstrip('/') for p in get_alternative_paths(os.path.normpath(path), including_path=True)]
+    matched_lib: str | None = None
+    matched_root: str | None = None
+    library_stats: dict[str, Any] = CACHE.get('library_stats', {}) or {}
+    locations_by_lib: dict[str, list[str]] = library_stats.get('locations', {}) or {}
+    for lib_name, roots in locations_by_lib.items():
+        for rp in roots:
+            for rp_alt in get_alternative_paths(rp.rstrip('/'), including_path=True):
+                rp_norm = str(rp_alt).rstrip('/')
+                if any(c == rp_norm or c.startswith(rp_norm + '/') for c in cand_norms):
+                    if matched_root is None or len(rp_norm) > len(matched_root):
+                        matched_lib = lib_name
+                        matched_root = rp_norm
+    return matched_lib
+
+
 def _report_uncatalogued_filepath(identifier: str) -> None:
     """Explain clearly (without raising an error) when an explicit filepath
     is not in Plex's DB / cache, with library, parent, and next-step hints."""
@@ -45132,18 +45151,7 @@ def _report_uncatalogued_filepath(identifier: str) -> None:
                 for c in cand_norms)
     )
 
-    matched_lib: str | None = None
-    matched_root: str | None = None
-    library_stats: dict[str, Any] = CACHE.get('library_stats', {}) or {}
-    locations_by_lib: dict[str, list[str]] = library_stats.get('locations', {}) or {}
-    for lib_name, roots in locations_by_lib.items():
-        for rp in roots:
-            for rp_alt in get_alternative_paths(rp.rstrip('/'), including_path=True):
-                rp_norm = str(rp_alt).rstrip('/')
-                if any(c == rp_norm or c.startswith(rp_norm + '/') for c in cand_norms):
-                    if matched_root is None or len(rp_norm) > len(matched_root):
-                        matched_lib = lib_name
-                        matched_root = rp_norm
+    matched_lib = library_of_path(norm_path)
 
     parent_key: str | None = None
     parent_obj: MediaRecord | CollectionRecord | None = None
