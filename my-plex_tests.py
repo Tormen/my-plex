@@ -14482,6 +14482,62 @@ class TestAtomicPickleWrites(unittest.TestCase):
                 self.assertEqual(f.read(), b'old', "the target was touched")
 
 
+class TestForcePlexAsksBeforeItWrites(unittest.TestCase):
+    """`my-plex --update-cache --force-plex` asks before it drops the cache,
+    and writes nothing while the question is open.  On 2026-11-14 such a run,
+    sitting at its prompt, found ~/.my-plex/cache.pkl rewritten (mtime
+    17:31:04, bytes unchanged).  No save ahead of the prompt was found in that
+    day's main(); the same minute a test run still saved into HOME's cache
+    (fixed by 'a test run keeps its files in a home of its own', 17:31) --
+    so the likely writer was another process.  This pins the half that is
+    this command's: from start to answer, the cache directory is untouched."""
+
+    _QUESTION = 'Are you sure you want to continue? (yes/no): '
+
+    @staticmethod
+    def _state(d: str) -> dict[str, tuple[int, int, bytes]]:
+        """Every file of D as (inode, mtime_ns, bytes): a rewrite by rename
+        changes the inode even when bytes and the clock's second do not."""
+        out: dict[str, tuple[int, int, bytes]] = {}
+        for name in sorted(os.listdir(d)):
+            p = os.path.join(d, name)
+            st = os.stat(p)
+            with open(p, 'rb') as f:
+                out[name] = (st.st_ino, st.st_mtime_ns, f.read())
+        return out
+
+    def test_the_cache_is_untouched_until_the_prompt_is_answered(self):
+        import select
+        d = tempfile.mkdtemp(prefix='my-plex-forceplex-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        before = self._state(d)
+        self.assertIn('cache.pkl', before, "control: the fixture wrote no cache")
+        p = subprocess.Popen([sys.executable, MAIN_SCRIPT, '--config', conf, '--update-cache', '--force-plex'],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONUNBUFFERED='1'))
+        self.addCleanup(p.kill)
+        assert p.stdout is not None and p.stdin is not None
+        seen = b''
+        deadline = time.monotonic() + 90
+        while self._QUESTION.encode() not in seen and time.monotonic() < deadline:
+            ready, _, _ = select.select([p.stdout], [], [], 1)
+            if ready:
+                chunk = os.read(p.stdout.fileno(), 4096)
+                if not chunk:
+                    break       # it ended without asking
+                seen += chunk
+        text = seen.decode(errors='replace')
+        self.assertIn(self._QUESTION, text, "it never asked:\n" + text[-800:])
+        self.assertIsNone(p.poll(), "it asked, and went on without the answer")
+        self.assertEqual(self._state(d), before, "the cache directory changed before the answer")
+        out, _ = p.communicate(b'no\n', timeout=60)
+        text += out.decode(errors='replace')
+        self.assertEqual(p.returncode, 0, text[-800:])
+        self.assertIn('Operation cancelled.', text)
+        self.assertEqual(self._state(d), before, "a 'no' still changed the cache directory")
+
+
 class TestTopLevelHandlers(unittest.TestCase):
     """No stack trace on the user's screen, ever -- and Ctrl-C is an answer.
 
@@ -20367,7 +20423,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
-    'cache':      [TestAtomicPickleWrites,
+    'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,
