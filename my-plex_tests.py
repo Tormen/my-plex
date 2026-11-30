@@ -20602,6 +20602,28 @@ class TestStrictTypingBugs(unittest.TestCase):
             mp.PLEX_Media.clear_user_rating('Movie:5')
         self.assertEqual(calls, [('updateProgress', 60000), ('rate', 7.0), ('rate', None)])
 
+    def test_an_undone_rating_of_an_unrated_item_is_cleared(self):
+        """A rating copied onto an item that had none is undone with
+        "Cleared rating", but undo_operation() called rate(0), which sets a
+        rating of 0; plexapi's rate() without a rating is the reset."""
+        from unittest import mock
+        mp = self.mp
+        calls = list[object]()
+
+        class Video:
+            """plexapi's video, reduced to rate()."""
+            def rate(self, rating: float | None = None) -> None:
+                calls.append(rating)
+
+        log = {'undo_instructions': [{
+            'step': 1, 'action': 'restore_metadata', 'description': 'restore metadata',
+            'plex_id': 5, 'metadata_before': {'rating': {
+                'action': 'rating_updated', 'target_rating_before': 0}}}]}
+        with mock.patch.object(mp, 'resolve_plex_media_obj', return_value=[Video()]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.undo_operation(log)
+        self.assertEqual(calls, [None])
+
     def test_a_multi_version_item_is_named_by_its_part(self):
         """get_media_list_from_PLEX_OBJ_list() matched obj['type'] against
         'Movie*' and 'Episode*', which it never is: the star is only in

@@ -20261,9 +20261,9 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
                             media.rate(rating_before)
                             print(f"  ✓ Restored rating to {rating_before}")
                         else:
-                            # Clear rating
+                            # Clear rating: rate() without a rating resets it; rate(0) would set 0
                             try:
-                                media.rate(0)
+                                media.rate(None)
                                 print(f"  ✓ Cleared rating")
                             except PLEX_ERRORS as e:
                                 print(f"  ⚠ Could not clear rating: {e}")
