@@ -21925,10 +21925,13 @@ def add_series_info(val: MediaRecord, obj: PlexObject, obj_type: str, key: str, 
         case _: err("00084", f"obj_type = '{obj_type}', obj = {obj}")
 
     (val['series'], val['series_key']) = (item.title, series_key)
+    # As --update-cache records them: an Episode's season and episode are their
+    # numbers, a Season's season is its title.
     if season is not None:
-        (val['season'],val['S_str'],val['S_idx']) = (season.title, S_str, season.index)
+        season_value = season.title if episode is None else season.index
+        (val['season'],val['S_str'],val['S_idx']) = (season_value, S_str, season.index)
     if episode is not None:
-        (val['episode'],val['E_str'],val['E_idx'],val['S0XE0X']) = (episode.title, E_str, episode.index, E_str_full)
+        (val['episode'],val['E_str'],val['E_idx'],val['S0XE0X']) = (episode.index, E_str, episode.index, E_str_full)
 
     return val
 

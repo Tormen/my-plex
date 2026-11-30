@@ -20718,6 +20718,24 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertEqual((val['E_str'], val['S0XE0X']), ('E05', 'S02E05'))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES_EPISODES, {'Series:10': {'S02': {'E05': {'v1': ['Episode:125']}}}})
 
+    def test_a_restored_episode_is_numbered_as_update_cache_numbers_it(self):
+        """--update-cache records an Episode's season and episode as numbers;
+        add_series_info() wrote their titles, so --bad-structure --resolve's
+        int(season) raised ValueError on an episode an undo had re-added."""
+        from types import SimpleNamespace as NS
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_SERIES')
+        mp.PLEX_Media.OBJ_BY_SERIES_EPISODES = dict[str, dict[str, dict[str, dict[str, list[str]]]]]()
+        mp.PLEX_Media.OBJ_BY_SERIES = dict[str, dict[str, str]]()
+        series = NS(type='show', ratingKey=10, title='Tagesschau')
+        season = NS(type='season', ratingKey=12, title='Season 2', index=2)
+        episode = NS(type='episode', ratingKey=125, title='Folge 5', index=5,
+                     actors=[], directors=[], writers=[], contentRating=None)
+        val = mp.add_series_info({}, episode, 'Episode', 'Episode:125', series, season, episode, 'v1')
+        self.assertEqual((val['season'], val['episode']), (2, 5))
+        val = mp.add_series_info({}, season, 'Season', 'Season:12', series, season, None, 'Season')
+        self.assertEqual(val['season'], 'Season 2')
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
