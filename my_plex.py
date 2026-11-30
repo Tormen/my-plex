@@ -21963,7 +21963,9 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
         current_file = os.path.normpath(part.file) if filepath is None else filepath
         cached_file = os.path.normpath(val['file'])
         same_file = (current_file == cached_file)
-        same_ids = (val['item_id'] == item_ratingKey and val['media_id'] == media.id and val['part_id'] == part.id and val['type'] == obj_type)
+        # --update-cache stores the ids as the database's strings, plexapi hands out ints
+        same_item_id = (str(val['item_id']) == str(item_ratingKey))
+        same_ids = (same_item_id and str(val['media_id']) == str(media.id) and str(val['part_id']) == str(part.id) and val['type'] == obj_type)
 
         # CASE 1: Same file + Same IDs → Same item, just check if needs updating
         if same_file and same_ids:
@@ -21986,7 +21988,6 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
         # CASE 4: Different file + Different IDs → Could be multi-version OR genuine duplicate
         else:
             # Check if this is a multi-version scenario (same item_id, different media/part)
-            same_item_id = (val['item_id'] == item_ratingKey)
             if same_item_id:
                 # Same item_id with different media/part IDs = multi-version episode
                 # Skip duplicate detection and let multi-version handling at line 6540 process it

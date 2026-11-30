@@ -20421,6 +20421,39 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('file:\t/vol/film.mkv | /vol/old.mkv', written)
         self.assertIn('alternative filename #0:\t/alt/film.mkv | /alt/old.mkv', written)
 
+    def test_a_cached_item_with_the_same_ids_is_kept(self):
+        """--update-cache caches the ids as the database's strings, plexapi
+        hands out ints: add_media_obj_via_PLEX_API() compared them as they
+        came, so a restored item never matched its own cached record and was
+        rebuilt (and with another file, written as a duplicate of itself)."""
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'FORCE_CACHE_UPDATE')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE')
+        cached = {'id': '5', 'type': 'Movie', 'title': 'Film', 'library': 'library1',
+                  'item_id': '5', 'media_id': '50', 'part_id': '500', 'file': '/lib/film.mkv'}
+        mp.PLEX_Media.OBJ_BY_ID = dict[str, object]({'Movie:5': cached})
+        mp.PLEX_Media.OBJ_BY_FILEPATH = dict[str, object]()
+        mp.PLEX_Media.OBJ_BY_LIBRARY = dict[str, object]()
+        mp.PLEX_Media.OBJ_BY_MOVIE = dict[str, object]()
+        mp.FORCE_CACHE_UPDATE = False
+        movie = NS(type='movie', ratingKey=5, title='Film', originalTitle='', updatedAt=None,
+                   addedAt=None, lastViewedAt=None, viewCount=0, userRating=None, rating=None,
+                   audienceRating=None, summary='', year=2020, collections=[], labels=[],
+                   actors=[], countries=[], directors=[], writers=[], genres=[],
+                   contentRating=None, studio=None, reload=lambda: None)
+        media = NS(id=50, duration=5400000, videoResolution='1080', videoCodec='h264',
+                   audioCodec='aac', width=1920, height=1080)
+        part = NS(id=500, file='/lib/film.mkv', size=1000,
+                  audioStreams=lambda: list[object](), subtitleStreams=lambda: list[object]())
+        with mock.patch.object(mp, 'plex_rate_limit_delay'), \
+             mock.patch.object(mp, 'obj_needs_updating', return_value=False) as needs, \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.add_media_obj_via_PLEX_API(movie, NS(title='library1'), movie, 0, 1, media, 0, 1, part)
+        needs.assert_called_once()
+        self.assertIs(mp.PLEX_Media.OBJ_BY_ID['Movie:5'], cached)
+
     def test_a_multi_version_item_is_named_by_its_part(self):
         """get_media_list_from_PLEX_OBJ_list() matched obj['type'] against
         'Movie*' and 'Episode*', which it never is: the star is only in
