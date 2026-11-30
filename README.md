@@ -420,6 +420,15 @@ to nothing:
   the alias resolves from somewhere my-plex does not edit (another
   `Include`, `/etc/ssh/ssh_config`, a `Match` block).
 
+On the Plex server itself, `PLEX_DB_REMOTE` names one of the machine's own
+addresses, where nobody ever logged in by hand: known_hosts has no key for
+it, and a BatchMode login ends in `Host key verification failed`. There
+`--install` adds the machine's own public host keys, read from
+`/etc/ssh/ssh_host_*_key.pub`, to the known_hosts file ssh uses for the
+alias, under the name ssh looks up (`[host]:port` off port 22). Nothing comes
+from the network, so no key is taken on trust. For an address of any other
+machine nothing is recorded: its key comes from a login.
+
 It ends with one real login, `ssh <alias> true` in BatchMode, and prints its
 exit code: resolving proves nothing about a key. A failed login is an ERROR.
 
@@ -529,6 +538,15 @@ output, since this machine has no venv yet:
 A second run writes nothing: root's verdict reads `0 rule(s) written, 14
 already there`, the ssh half prints the values it compared with `[nothing
 written]`, and the summary ends `ssh Host entry unchanged`.
+
+On the Plex server, between `ssh -G` and the login, the host keys follow:
+
+```
+    > host key  192.0.2.10 is this machine: 3 key(s) in /etc/ssh, 0 already in /Users/plexuser/.ssh/known_hosts
+    > 192.0.2.10 ecdsa-sha2-nistp256          [recorded in /Users/plexuser/.ssh/known_hosts]
+    > 192.0.2.10 ssh-ed25519                  [recorded in /Users/plexuser/.ssh/known_hosts]
+    > 192.0.2.10 ssh-rsa                      [recorded in /Users/plexuser/.ssh/known_hosts]
+```
 
 ### Requirements
 - Python 3.10+ (uses `match/case`): under an older `python3` every command,

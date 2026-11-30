@@ -7647,6 +7647,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("ERROR too, and nothing is moved or written: my-plex edits its own")
             print("file, the Include line and that one block of yours, nothing else.")
             print()
+            print("On the Plex server itself, PLEX_DB_REMOTE names one of the")
+            print("machine's own addresses, which known_hosts has no key for. There")
+            print("--install adds the machine's own public host keys, from")
+            print("/etc/ssh/ssh_host_*_key.pub, to the known_hosts file ssh uses for")
+            print("the alias. Nothing comes from the network; for another machine's")
+            print("address nothing is recorded.")
+            print()
             print("It ends with one real login, `ssh <alias> true` in BatchMode, and")
             print('its exit code: resolving proves nothing about a key. A failed')
             print('login is an ERROR.')
@@ -8210,9 +8217,11 @@ def _ssh_value(line: str) -> str:
 
 
 def _ssh_effective(alias: str) -> dict[str, str] | None:
-    """What ssh would use for ALIAS -- {hostname, user, port, identityfile}
-    -- from `ssh -G`, which reads the config and connects to nothing.  None
-    when ssh cannot be asked."""
+    """What ssh would use for ALIAS -- {hostname, user, port, identityfile,
+    userknownhostsfile, hostkeyalias} -- from `ssh -G`, which reads the
+    config and connects to nothing.  A list-valued option is its FIRST word:
+    the key ssh offers first, the known_hosts file it records in.
+    hostkeyalias is there only when set.  None when ssh cannot be asked."""
     import subprocess
     cmd = ['ssh', '-G'] + (['-F', os.path.expanduser(SSH_CONFIG_FILE)] if SSH_CONFIG_FILE else []) + [alias]
     try:
@@ -8222,8 +8231,10 @@ def _ssh_effective(alias: str) -> dict[str, str] | None:
     eff: dict[str, str] = {}
     for line in out.splitlines():
         k, _sep, v = line.partition(' ')
-        if k in ('hostname', 'user', 'port') or (k == 'identityfile' and k not in eff):
+        if k in ('hostname', 'user', 'port', 'hostkeyalias') or (k == 'identityfile' and k not in eff):
             eff[k] = v.strip()   # identityfile: the FIRST, the key ssh offers first
+        elif k == 'userknownhostsfile' and v.split():
+            eff[k] = v.split()[0]
     return eff or None
 
 
@@ -8737,6 +8748,71 @@ def _ssh_blocks(lines: list[str]) -> list[tuple[int, int, list[str] | None]]:
     return out
 
 
+# Where this machine's sshd keeps its public host keys.  A test run reads the
+# folder it names, never the machine's.
+SSH_HOST_KEYS_DIR = (os.environ.get('MY_PLEX_TEST_SSH_HOST_KEYS_DIR', '/nonexistent/ssh')
+                     if _TEST_RUN else '/etc/ssh')
+
+
+def _is_this_machine(host: str) -> bool:
+    """True when HOST -- a name or an address -- is one of this machine's
+    own addresses: a socket binds only to an address of an interface here.
+    Connects to nothing; a name that does not resolve is not this machine."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return False
+    for family, _type, _proto, _canon, addr in infos:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.bind((addr[0], 0))
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _record_own_host_key(alias: str, host: str, port: int) -> int:
+    """On the Plex server itself, PLEX_DB_REMOTE names this very machine,
+    and a known_hosts that never logged in there holds no key for it: the
+    login in BatchMode ends in "Host key verification failed" (ada,
+    2026-11-14).  This machine's own public host keys, read from
+    SSH_HOST_KEYS_DIR, ARE the keys that login meets, so each one missing
+    is added to the known_hosts file ssh uses for ALIAS, under the name ssh
+    looks it up by (HostKeyAlias, else HOST, `[HOST]:PORT` off port 22).
+    Nothing is taken from the network.  Returns how many were added; 0 --
+    and nothing printed -- when HOST is another machine."""
+    import glob
+    import subprocess
+    if not _is_this_machine(host):
+        return 0
+    eff = _ssh_effective(alias) or {}
+    name = eff.get('hostkeyalias') or (host if port == 22 else f"[{host}]:{port}")
+    known = eff.get('userknownhostsfile') or os.path.join(_home(), '.ssh', 'known_hosts')
+    pubs = sorted(glob.glob(os.path.join(SSH_HOST_KEYS_DIR, 'ssh_host_*_key.pub')))
+    keys = [w[:2] for w in (open(p).read().split() for p in pubs) if len(w) >= 2]
+    if not keys:
+        err("00223", f"{host} is this machine, and no host key of its own is readable in"
+                     f" {SSH_HOST_KEYS_DIR} (ssh_host_*_key.pub) -- nothing was recorded in {known}.\n"
+                     f"Possible reasons:\n"
+                     f"  - Remote Login (sshd) was never enabled here: it creates the keys\n"
+                     f"  - this system keeps them elsewhere")
+    found = subprocess.run(['ssh-keygen', '-F', name, '-f', known], capture_output=True, text=True).stdout
+    there = {tuple(ln.split()[1:3]) for ln in found.splitlines() if ln.strip() and not ln.startswith('#')}
+    missing = [k for k in keys if tuple(k) not in there]
+    print(f"    > host key  {name} is this machine: {len(keys)} key(s) in {SSH_HOST_KEYS_DIR},"
+          f" {len(keys) - len(missing)} already in {known}")
+    if missing:
+        old = open(known).read() if os.path.exists(known) else ''
+        lines = [f"{name} {kind} {blob}" for kind, blob in missing]
+        _write_atomically(known, old + ('' if not old or old.endswith('\n') else '\n') + '\n'.join(lines) + '\n',
+                          mode=0o644)
+        for kind, _blob in missing:
+            print(f"    > {name} {kind:28s} [recorded in {known}]")
+    return len(missing)
+
+
 def _install_ssh_entry(remote: tuple[str, str, int]) -> Literal['written', 'migrated', 'unchanged']:
     """The ssh half of --install: make PLEX_DB_REMOTE_HOST resolve to
     PLEX_DB_REMOTE, through a Host block in my-plex's own ~/.ssh/my-plex.conf
@@ -8889,6 +8965,8 @@ def _install_ssh_entry(remote: tuple[str, str, int]) -> Literal['written', 'migr
     print(f"    > ssh -G {alias}: {got['user']}@{got['hostname']} port {got['port']}"
           + (f", key {offered}" if ident else "")
           + ("   [nothing written]" if outcome == 'unchanged' else ""))
+    if _record_own_host_key(alias, host, port) and outcome == 'unchanged':
+        outcome = 'written'
 
     import subprocess
     r = subprocess.run(_ssh_args(alias, multiplex=False) + ['true'],

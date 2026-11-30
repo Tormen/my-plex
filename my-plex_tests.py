@@ -18873,7 +18873,8 @@ class TestInstallSshEntry(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
 
-    def install(self, remote: str | None = 'me@192.0.2.10', login_rc: int = 0, extra: str = ''):
+    def install(self, remote: str | None = 'me@192.0.2.10', login_rc: int = 0, extra: str = '',
+                host_keys: str | None = None):
         c = os.path.join(self.d, 'my-plex.conf')
         with open(c, 'w') as f:
             f.write(f"LITTLE_SNITCH_CLI = '/nonexistent/my-little-snitch'\n")
@@ -18884,8 +18885,11 @@ class TestInstallSshEntry(unittest.TestCase):
             else:
                 f.write(f"SSH_CONFIG_FILE = {self.ssh_conf!r}\n")
             f.write(extra)
+        env = _fake_ssh_env(login_rc)
+        if host_keys is not None:
+            env['MY_PLEX_TEST_SSH_HOST_KEYS_DIR'] = host_keys
         return subprocess.run([MAIN_SCRIPT, '--config', c, '--install'], capture_output=True,
-                              text=True, timeout=120, env=_fake_ssh_env(login_rc))
+                              text=True, timeout=120, env=env)
 
     def read(self, path: str) -> str:
         with open(path) as f:
@@ -19080,6 +19084,47 @@ class TestInstallSshEntry(unittest.TestCase):
         r = self.install(remote='me@192.0.2.42')
         self.assertEqual(r.returncode, 0, r.stderr[-500:])
         self.assertIn('192.0.2.42', r.stdout)
+
+    def server(self) -> tuple[str, str, str]:
+        """The Plex server's side: a host key of 'this machine' in a folder
+        standing in for /etc/ssh, and an ssh config naming the test's own
+        known_hosts.  Returns (keys folder, known_hosts, the key's 'type blob')."""
+        keys = os.path.join(self.d, 'etc-ssh')
+        os.makedirs(keys)
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '',
+                        '-f', os.path.join(keys, 'ssh_host_ed25519_key')], check=True)
+        known = os.path.join(self.d, 'known_hosts')
+        with open(self.ssh_conf, 'w') as f:
+            f.write(f"UserKnownHostsFile {known}\n")
+        pub = " ".join(self.read(os.path.join(keys, 'ssh_host_ed25519_key.pub')).split()[:2])
+        return keys, known, pub
+
+    def test_the_server_records_its_own_host_key(self):
+        """ada, 2026-11-14: on the Plex server PLEX_DB_REMOTE is the machine's
+        own address, the user's known_hosts had no key for it, and the
+        BatchMode login ended in "Host key verification failed".  The keys of
+        /etc/ssh are that machine's own: --install records them under the
+        name ssh looks up -- `[address]:port` off port 22 -- and a second run
+        adds nothing."""
+        keys, known, pub = self.server()
+        r = self.install(remote='me@127.0.0.1:2222', host_keys=keys)
+        self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+        found = subprocess.run(['ssh-keygen', '-F', '[127.0.0.1]:2222', '-f', known],
+                               capture_output=True, text=True).stdout
+        self.assertIn(pub, found, f"no host key recorded for [127.0.0.1]:2222:\n{r.stdout[-800:]}")
+        before = self.read(known)
+        r2 = self.install(remote='me@127.0.0.1:2222', host_keys=keys)
+        self.assertEqual(r2.returncode, 0, r2.stderr[-500:])
+        self.assertEqual(self.read(known), before, "a second run changed known_hosts")
+        self.assertIn('ssh Host entry unchanged', r2.stdout)
+
+    def test_another_machine_gets_no_key_of_this_one(self):
+        """192.0.2.10 is no address of this machine: its key can only come
+        from a login, never from this machine's /etc/ssh."""
+        keys, known, _pub = self.server()
+        r = self.install(host_keys=keys)
+        self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+        self.assertFalse(os.path.exists(known), "this machine's key was recorded for another host")
 
 
 class TestInstallPlexRule(_RootInstallCase):
