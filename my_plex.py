@@ -24291,13 +24291,14 @@ def get_media_list_from_PLEX_OBJ_list( obj_list: list[MediaRecord | CollectionRe
     for obj in obj_list:
         media,_part = PLEX_Media.retrieve_media_and_part(obj, must_exist=True)  # pyright: ignore[reportArgumentType]  -- a collection here raises KeyError in retrieve_media_and_part, as before
         assert media is not None  # must_exist=True guarantees this
+        versions = obj["type_str"].endswith("*")   # only type_str carries the '*' of a multi-version item; type never does
         match obj["type"]:
+            case "Movie" if versions: print(f"File '{obj['file']}' found as part {obj['part_id']} of media {obj['media_id']} of movie '{media.title}' ({media.year})")
             case "Movie":    print(f"File '{obj['file']}' found as movie '{media.title}' ({media.year})")
-            case "Movie*":   print(f"File '{obj['file']}' found as part {obj['part_id']} of media {obj['media_id']} of movie '{media.title}' ({media.year})")  # pyright: ignore[reportUnnecessaryComparison] -- 'Movie*' is a type_str, never a type: suspected bug, see the report
             case "Series":     print(f"File '{obj['file']}' found as series '{obj['title']}' ({obj['year']})")
             case "Season":   print(f"File '{obj['file']}' found as season {obj['S_str']} as part of series '{obj['series']}' ({obj['year']})")  # pyright: ignore[reportTypedDictNotRequiredAccess] -- every Season builder writes 'series'
-            case "Episode":  print(f"File '{obj['file']}' found as episode {obj['S_str']}{obj['E_str']} as part of series '{obj['series']}' ({obj['year']})")  # pyright: ignore[reportTypedDictNotRequiredAccess] -- every Episode builder writes 'series'
-            case "Episode*": print(f"File '{obj['file']}' found as part {obj['part_id']} of media {obj['media_id']} of episode {obj['S_str']}{obj['E_str']} as part of series '{obj['series']}' ({obj['year']})")  # pyright: ignore[reportUnnecessaryComparison] -- 'Episode*' is a type_str, never a type: suspected bug, see the report
+            case "Episode" if not versions: print(f"File '{obj['file']}' found as episode {obj['S_str']}{obj['E_str']} as part of series '{obj['series']}' ({obj['year']})")  # pyright: ignore[reportTypedDictNotRequiredAccess] -- every Episode builder writes 'series'
+            case "Episode":  print(f"File '{obj['file']}' found as part {obj['part_id']} of media {obj['media_id']} of episode {obj['S_str']}{obj['E_str']} as part of series '{obj['series']}' ({obj['year']})")  # pyright: ignore[reportTypedDictNotRequiredAccess] -- every Episode builder writes 'series'
             case _:
                 err( "00094", "Unknown obj['type'] '{obj['type']}'.")
         mediae.append( media )

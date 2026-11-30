@@ -20421,6 +20421,29 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('file:\t/vol/film.mkv | /vol/old.mkv', written)
         self.assertIn('alternative filename #0:\t/alt/film.mkv | /alt/old.mkv', written)
 
+    def test_a_multi_version_item_is_named_by_its_part(self):
+        """get_media_list_from_PLEX_OBJ_list() matched obj['type'] against
+        'Movie*' and 'Episode*', which it never is: the star is only in
+        type_str, so a movie or episode with two versions was reported as a
+        plain one, without its part and media."""
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        import io, contextlib
+        mp = self.mp
+        movie = {'type': 'Movie', 'type_str': 'Movie*', 'file': '/vol/film.mkv',
+                 'part_id': 900, 'media_id': 90}
+        episode = {'type': 'Episode', 'type_str': 'Episode*', 'file': '/vol/s01e02.mkv',
+                   'part_id': 901, 'media_id': 91, 'S_str': 'S01', 'E_str': 'E02',
+                   'series': 'Tagesschau', 'year': 2002}
+        media = NS(title='Film', year=2001)
+        out = io.StringIO()
+        with mock.patch.object(mp.PLEX_Media, 'retrieve_media_and_part', return_value=(media, None)):
+            with contextlib.redirect_stdout(out):
+                got = mp.get_media_list_from_PLEX_OBJ_list([movie, episode])
+        self.assertEqual(got, [media, media])
+        self.assertIn("File '/vol/film.mkv' found as part 900 of media 90 of movie 'Film' (2001)", out.getvalue())
+        self.assertIn("File '/vol/s01e02.mkv' found as part 901 of media 91 of episode S01E02 as part of series 'Tagesschau' (2002)", out.getvalue())
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
