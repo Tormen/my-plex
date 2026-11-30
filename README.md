@@ -877,6 +877,16 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 - A tagged version number is never reused: once HEAD has moved past the tag
   for `SCRIPT_VERSION`, bump it (`my-plex --run-tests version` enforces this).
 
+## Learned
+
+### 2026-11-30 13:28  #FROM:plexapi 4.18.3 (my-plex's venv, plexapi/base.py, plexapi/mixins/rating.py, plexapi/mixins/played_unplayed.py, plexapi/media.py)
+
+- `updateProgress(time, state='stopped')` sets a video's progress in milliseconds; 0 does not work (`markPlayed` / `markUnplayed` instead).
+- `rate(rating=None)` sets the user rating, 0 to 10; no argument clears it.
+- A Plex object has no `save()`; attribute writes stay local. `edit()` / `saveEdits()` send edits.
+- No call sets `lastViewedAt`: `markPlayed()` scrobbles with no date.
+- A `Media` (one version of an item) has `delete()` (that version only) but no `title`, `rate()`, `updateProgress()` or `markWatched()`: those are the item's.
+
 ## Contributing
 
 Open Source — contributions are welcome.

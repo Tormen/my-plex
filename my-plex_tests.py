@@ -20575,6 +20575,33 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertEqual(mp.PLEX_Media.OBJ_BY_FILEPATH,
                          {'/lib/a.mkv': ['Movie:2'], '/lib/b.mkv': ['Movie:1']})
 
+    def test_the_offset_and_rating_setters_call_plexapi_as_it_is(self):
+        """--set-view-offset passed updateProgress() keywords plexapi 4.18 has
+        not (viewOffset=, viewCount=; it takes time), and --set-user-rating /
+        --clear-user-rating set userRating and called save(), which plexapi
+        objects lack (rate() is the call): each died on TypeError or
+        AttributeError, outside the PLEX_ERRORS the setters catch."""
+        from unittest import mock
+        mp = self.mp
+        calls = list[tuple[str, object]]()
+
+        class Video:
+            """plexapi's video, reduced to the signatures these setters use."""
+            title = 'Film'
+            viewCount = 0
+            userRating = None
+            def updateProgress(self, time: int, state: str = 'stopped') -> None:
+                calls.append(('updateProgress', time))
+            def rate(self, rating: float | None = None) -> None:
+                calls.append(('rate', rating))
+
+        with mock.patch.object(mp, 'resolve_plex_media_obj', return_value=[Video()]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.PLEX_Media.set_view_offset('Movie:5', 60000)
+            mp.PLEX_Media.set_user_rating('Movie:5', 7.0)
+            mp.PLEX_Media.clear_user_rating('Movie:5')
+        self.assertEqual(calls, [('updateProgress', 60000), ('rate', 7.0), ('rate', None)])
+
     def test_a_multi_version_item_is_named_by_its_part(self):
         """get_media_list_from_PLEX_OBJ_list() matched obj['type'] against
         'Movie*' and 'Episode*', which it never is: the star is only in

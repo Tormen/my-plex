@@ -34825,7 +34825,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def set_view_offset(media_identifier: str, offset: int, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.updateProgress(viewOffset=offset, viewCount=media.viewCount); print(f"View offset set to {offset} milliseconds for '{media.title}'.")
+        def action(media: Any) -> None: media.updateProgress(offset); print(f"View offset set to {offset} milliseconds for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00134", "Error setting view offset", library_name)
 
     @staticmethod
@@ -34840,12 +34840,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def set_user_rating(media_identifier: str, rating: float, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.userRating = rating; media.save(); print(f"User rating set to {rating} for '{media.title}'.")
+        def action(media: Any) -> None: media.rate(rating); print(f"User rating set to {rating} for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00137", "Error setting user rating", library_name)
 
     @staticmethod
     def clear_user_rating(media_identifier: str, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.userRating = None; media.save(); print(f"User rating cleared for '{media.title}'.")
+        def action(media: Any) -> None: media.rate(None); print(f"User rating cleared for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00138", "Error clearing user rating", library_name)
 
     @staticmethod
