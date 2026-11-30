@@ -20953,7 +20953,7 @@ class TestStrictTypingBugs(unittest.TestCase):
                    'series': 'Tagesschau', 'year': 2002}
         media = NS(title='Film', year=2001)
         out = io.StringIO()
-        with mock.patch.object(mp.PLEX_Media, 'retrieve_media_and_part', return_value=(media, None)):
+        with mock.patch.object(mp.PLEX_Media, 'retrieve_plex_item', return_value=media):
             with contextlib.redirect_stdout(out):
                 got = mp.get_media_list_from_PLEX_OBJ_list([movie, episode])
         self.assertEqual(got, [media, media])
@@ -21015,6 +21015,132 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertEqual((val['season'], val['episode']), (2, 5))
         val = mp.add_series_info({}, season, 'Season', 'Season:12', series, season, None, 'Season')
         self.assertEqual(val['season'], 'Season 2')
+
+
+class TestResolverHandsBackTheItem(unittest.TestCase):
+    """resolve_plex_media_obj() hands back the plexapi item (Movie, Episode)
+    from its cache stages as from its API stages: its callers rate, mark,
+    refresh, delete and collect the ITEM.  The cache stages handed back one
+    Media version of it -- no title, no rate(), and a delete() that removes
+    that version only; and callers holding a record's Plex id passed it as a
+    bare number, which the resolver reads as a title, not as an id.
+
+    The fake Plex below is plexapi reduced to what the callers use: a movie
+    of two versions, whose versions have neither title nor rate()."""
+
+    def setUp(self):
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        self.mp = mp = _main_module()
+        media = mp.PLEX_Media
+        self._saved = (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH)
+        self.calls = calls = list[tuple[object, ...]]()
+
+        class Version:
+            """plexapi's Media: one version of an item."""
+            def __init__(self, media_id: int, part_id: int) -> None:
+                self.id, self.parts = media_id, [NS(id=part_id)]
+            def delete(self) -> None:
+                calls.append(('version.delete', self.id))
+
+        class Movie:
+            """plexapi's Movie."""
+            title, year, type, ratingKey = 'Film', 2001, 'movie', 1
+            viewCount, lastViewedAt, labels, userRating, isWatched = 3, None, [], 8.0, True
+            media = [Version(90, 900), Version(91, 901)]
+            def refresh(self) -> None: calls.append(('refresh',))
+            def delete(self) -> None: calls.append(('delete',))
+            def rate(self, rating: float | None = None) -> None: calls.append(('rate', rating))
+            def updateProgress(self, time: int, state: str = 'stopped') -> None: calls.append(('updateProgress', time))
+            def markWatched(self) -> None: calls.append(('markWatched',))
+            def addCollection(self, name: str) -> None: calls.append(('addCollection', name))
+
+        self.movie = movie = Movie()
+        def fetch_item(item_id: int) -> Movie: return movie
+        section = NS(type='movie', fetchItem=fetch_item)
+        def library_section(name: str) -> NS: return section
+        def library_search(query: str) -> list[Movie]: return []
+        def library_collection(name: str) -> NS: return NS(title=name)
+        plex = NS(library=NS(section=library_section, search=library_search, collection=library_collection))
+        def ensure_plex_api(*args: object, **kwargs: object) -> NS: return plex
+        media.OBJ_BY_ID = {'Movie:1': {'type': 'Movie', 'type_str': 'Movie*', 'title': 'Film', 'year': 2001,
+                                       'id': 1, 'item_id': 1, 'media_id': 91, 'part_id': 901,
+                                       'library': 'library1', 'file': '/vol/b.mkv'}}
+        media.OBJ_BY_FILEPATH = {'/vol/b.mkv': ['Movie:1']}
+        self._patches: list[Any] = [mock.patch.object(mp, 'ensure_plex_api', ensure_plex_api),
+                                    mock.patch.object(mp, 'OFFLINE', False)]
+        for patch in self._patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self._patches:
+            patch.stop()
+        self.mp.PLEX_Media.OBJ_BY_ID, self.mp.PLEX_Media.OBJ_BY_FILEPATH = self._saved
+
+    def _quiet(self):
+        import contextlib, io
+        stack = contextlib.ExitStack()
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        return stack
+
+    def test_each_cache_stage_hands_back_the_item(self):
+        """By cache key, by 'ID:<n>', by file path, by title."""
+        with self._quiet():
+            got = [self.mp.resolve_plex_media_obj(ident) for ident in ('Movie:1', 'ID:1', '/vol/b.mkv', 'Film')]
+        self.assertEqual(got, [[self.movie]] * 4)
+
+    def test_the_id_actions_act_on_the_item(self):
+        """--set-user-rating, --clear-user-rating, --set-watched, --set-view-offset."""
+        media = self.mp.PLEX_Media
+        with self._quiet():
+            media.set_user_rating('Movie:1', 7.0)
+            media.clear_user_rating('Movie:1')
+            media.set_watched('Movie:1')
+            media.set_view_offset('Movie:1', 60000)
+        self.assertEqual(self.calls, [('rate', 7.0), ('rate', None), ('markWatched',), ('updateProgress', 60000)])
+
+    def test_refresh_refreshes_the_item(self):
+        with self._quiet():
+            self.mp.PLEX_Media.refresh('Movie:1')
+        self.assertEqual(self.calls, [('refresh',)])
+
+    def test_delete_deletes_the_item_not_one_of_its_versions(self):
+        from unittest import mock
+        with mock.patch.object(self.mp.PLEX_Media, '_remove_from_cache_by_id'), self._quiet():
+            self.mp.PLEX_Media.delete('Movie:1')
+        self.assertEqual(self.calls, [('delete',)])
+
+    def test_a_collection_takes_the_item(self):
+        with self._quiet():
+            self.mp.PLEX_Collection.add_to('Best', ['Movie:1'])
+        self.assertEqual(self.calls, [('addCollection', 'Best')])
+
+    def test_a_playlist_takes_the_item(self):
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        created = list[object]()
+        def create(server: object, title: str, items: list[object]) -> None: created.extend(items)
+        with mock.patch.object(self.mp, 'Playlist', NS(create=create)), self._quiet():
+            self.mp.PLEX_Playlist.create('Evening', ['Movie:1'])
+        self.assertEqual(created, [self.movie])
+
+    def test_an_undo_restores_the_rating_of_the_item_by_its_plex_id(self):
+        """The log names the item by its Plex id; undo_operation() passed it bare."""
+        log = {'undo_instructions': [{
+            'step': 1, 'action': 'restore_metadata', 'description': 'restore metadata',
+            'plex_id': 1, 'metadata_before': {'rating': {
+                'action': 'rating_updated', 'target_rating_before': 0}}}]}
+        with self._quiet():
+            self.mp.undo_operation(log)
+        self.assertEqual(self.calls, [('rate', None)])
+
+    def test_a_resolution_reads_the_item_by_its_plex_id(self):
+        """refresh_cache_metadata(), as a duplicate resolution calls it after a merge."""
+        record = self.mp.PLEX_Media.OBJ_BY_ID['Movie:1']
+        with self._quiet():
+            self.assertTrue(self.mp.refresh_cache_metadata('Movie:1'))
+        self.assertEqual((record.get('viewCount'), record.get('userRating')), (3, 8.0))
 
 
 _UNITTEST_SCOPES = {
@@ -21086,6 +21212,7 @@ _UNITTEST_SCOPES = {
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
     'typing-bugs':        [TestStrictTypingBugs],
     'plex-errors':        [TestPlexErrorsAreReported],
+    'resolver':           [TestResolverHandsBackTheItem],
 }
 
 # List of all unittest classes for run_regression_tests()

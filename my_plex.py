@@ -18675,7 +18675,7 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                     if plex_id and not OFFLINE:
                         try:
                             print(f"  Refreshing Plex item ID {plex_id} to detect removed file version...")
-                            for media in resolve_plex_media_obj(str(plex_id)):
+                            for media in resolve_plex_media_obj(f"ID:{plex_id}"):
                                 media.refresh()
                                 print(f"  ✓ Plex item refreshed")
                                 break
@@ -18774,7 +18774,7 @@ def update_cache_after_resolution(choice: str, keys: list[str] | None, file1: st
                     if plex_id and not OFFLINE:
                         try:
                             print(f"  Refreshing Plex item ID {plex_id} to detect removed file version...")
-                            for media in resolve_plex_media_obj(str(plex_id)):
+                            for media in resolve_plex_media_obj(f"ID:{plex_id}"):
                                 media.refresh()
                                 print(f"  ✓ Plex item refreshed")
                                 break
@@ -19063,7 +19063,7 @@ def refresh_cache_metadata(cache_key: str) -> bool:
 
         # Get the actual Plex media object
         media = None
-        for m in resolve_plex_media_obj(str(plex_id)):
+        for m in resolve_plex_media_obj(f"ID:{plex_id}"):
             media = m
             break
 
@@ -19147,11 +19147,11 @@ def merge_metadata_from_duplicates(source_key: str, target_key: str) -> Metadata
         source_media = None
         target_media = None
 
-        for media in resolve_plex_media_obj(str(source_id)):
+        for media in resolve_plex_media_obj(f"ID:{source_id}"):
             source_media = media
             break
 
-        for media in resolve_plex_media_obj(str(target_id)):
+        for media in resolve_plex_media_obj(f"ID:{target_id}"):
             target_media = media
             break
 
@@ -20305,7 +20305,7 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
 
                 # Get the Plex media object
                 media = None
-                for m in resolve_plex_media_obj(str(plex_id)):
+                for m in resolve_plex_media_obj(f"ID:{plex_id}"):
                     media = m
                     break
 
@@ -21226,7 +21226,7 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
             plex_id = PLEX_Media.OBJ_BY_ID[keys[0]].get('id') if keys else None
             if plex_id:
                 try:
-                    for media in resolve_plex_media_obj(str(plex_id)):
+                    for media in resolve_plex_media_obj(f"ID:{plex_id}"):
                         media.delete()
                         print(f"  ✓ Deleted Plex entry ID {plex_id} from Plex database")
                         break
@@ -21375,7 +21375,7 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
             plex_id = PLEX_Media.OBJ_BY_ID[cache_key].get('id') if cache_key and cache_key in PLEX_Media.OBJ_BY_ID else None
             if plex_id:
                 try:
-                    for media in resolve_plex_media_obj(str(plex_id)):
+                    for media in resolve_plex_media_obj(f"ID:{plex_id}"):
                         media.delete()
                         print(f"  ✓ Deleted Plex entry ID {plex_id} from Plex database")
                         break
@@ -24380,11 +24380,11 @@ def init_plex(args: argparse.Namespace | None = None, all: bool = True, server: 
 
 def get_media_list_from_PLEX_OBJ_list( obj_list: list[MediaRecord | CollectionRecord] ) -> list[Any]:
     """ Helperf unction used by resolve_plex_media_obj() !
-        RETURNS: list of actual PLEX-API objects
+        RETURNS: the plexapi item (Movie or Episode) of each record -- see retrieve_plex_item
     """
-    mediae: list[Any] = []   # plexapi objects (Media) -- see retrieve_media_and_part
+    mediae: list[Any] = []   # plexapi items (Movie, Episode)
     for obj in obj_list:
-        media,_part = PLEX_Media.retrieve_media_and_part(obj, must_exist=True)  # pyright: ignore[reportArgumentType]  -- a collection here raises KeyError in retrieve_media_and_part, as before
+        media = PLEX_Media.retrieve_plex_item(obj, must_exist=True)  # pyright: ignore[reportArgumentType]  -- a collection here raises KeyError in retrieve_plex_item, as before
         assert media is not None  # must_exist=True guarantees this
         versions = obj["type_str"].endswith("*")   # only type_str carries the '*' of a multi-version item; type never does
         match obj["type"]:
@@ -24419,7 +24419,7 @@ def resolve_plex_media_obj(media_identifier: str, library_name: str | None = Non
     """
 
     global PLEX_SERVER
-    mediae: list[Any] = []   # plexapi objects of several classes (Media, Movie, Episode, ...)
+    mediae: list[Any] = []   # plexapi items (Movie, Episode, Show, ...): never one Media version of one
 
     if DBG: print(f"{DBGPFX}resolve_plex_media_obj( media_identifier='{media_identifier}', library='{library_name}')")
     if media_identifier is None: err("00096", "This should never be. Please contact maintainer.")  # pyright: ignore[reportUnnecessaryComparison] -- dead since the parameter is a str; stays until the err codes are renumbered (they run without gaps)
@@ -24450,8 +24450,8 @@ def resolve_plex_media_obj(media_identifier: str, library_name: str | None = Non
     stage = "2nd"
     normalized_filepath = os.path.normpath(media_identifier)
     if DBG: print(f"{DBGPFX}resolve_plex_media_obj(): {stage} : Checking for FILE/PATH '{normalized_filepath}'")
-    # to search media_identifier in PLEX_Media.OBJ_BY_FILEPATH, first collect ALTERNATIVE versions of normalized_filepath
-    for filepath in get_alternative_paths( normalized_filepath ):
+    # search PLEX_Media.OBJ_BY_FILEPATH for normalized_filepath itself, then for its ALTERNATIVE versions
+    for filepath in get_alternative_paths( normalized_filepath, including_path=True ):
         if filepath in PLEX_Media.OBJ_BY_FILEPATH:
             if DBG: print(f"{DBGPFX}resolve_plex_media_obj(): {stage} --> FOUND '{filepath}' in PLEX_Media.OBJ_BY_FILEPATH")
             obj_list = [ PLEX_Media.OBJ_BY_ID[ key ] for key in PLEX_Media.OBJ_BY_FILEPATH[filepath] ]
@@ -34870,8 +34870,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def _media_api_action(media_identifier: str, action_fn: Callable[[Any], None], err_code: str,
                           err_msg: str, library_name: str | None = None) -> None:
         """Run action_fn on every plexapi object media_identifier resolves to.  Those are
-        typed Any: resolve_plex_media_obj hands back plexapi Media objects (from the cache)
-        or plexapi videos (from a title search)."""
+        typed Any: resolve_plex_media_obj hands back plexapi items (Movie, Episode, ...)."""
         try:
             for media in resolve_plex_media_obj(media_identifier, library_name):
                 action_fn(media)
@@ -34955,16 +34954,16 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return plex_labels_index
 
     @staticmethod
-    def retrieve_media_and_part(obj: MediaRecord, must_exist: bool = True):
-        """ API REQUIRED: Returns plexapi objects needed for write operations (delete, markWatched,
-            addLabel, rate, etc.). Cannot use DB — callers need live plexapi objects to mutate state.
-            Searches for media + part in PLEX_SERVER using IDs from obj; see PLEX_Media.load_cache().
-            RETURNS tuple (media, part)
+    def retrieve_plex_item(obj: MediaRecord, must_exist: bool = True) -> Any:   # Any: a plexapi Movie or Episode
+        """ API REQUIRED: Returns the plexapi item (Movie or Episode) of a cache record -- the object
+            write operations act on (delete, markWatched, addLabel, rate, addCollection, ...); never one
+            of its Media versions, whose delete() removes that version only and which has no title.
+            Found by the record's item_id, and confirmed by its media_id and part_id.
             If must_exist == True: Assums that obj MUST exist in PLEX_SERVER and FAILS if we can't find it.
-            Else: RETURNS tuple (None, None) if not found! """
+            Else: RETURNS None if not found! """
 
         global PLEX_SERVER
-        if DBG: print( f"{DBGPFX}retrieve_media_and_part() OBJ = {obj}" )
+        if DBG: print( f"{DBGPFX}retrieve_plex_item() OBJ = {obj}" )
 
         # Ensure API is connected — this function needs live plexapi objects
         plex = ensure_plex_api()
@@ -34974,46 +34973,39 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             library = plex.library.section( obj['library'] )
         except PLEX_ERRORS as e:
             if must_exist: err("00140", f"section with library name not found: {e}\nOBJ = {obj}")
-            return (None, None)
+            return None
 
         try:
             item = library.fetchItem( int(obj['item_id']) )
         except PLEX_ERRORS as e:
             if must_exist: err("00141", f"Item with ID not found: {e}\nOBJ = {obj}")
-            return (None, None)
+            return None
 
         obj_media_id = int(obj['media_id'])  # pyright: ignore[reportArgumentType]  -- None (a Series/Season record) raises TypeError: see the report
         obj_part_id = int(obj['part_id'])  # pyright: ignore[reportArgumentType]  -- same
+
+        def holds_the_part(video: Any) -> bool:   # Any: a plexapi Movie or Episode
+            return any(media.id == obj_media_id and any(part.id == obj_part_id for part in media.parts)
+                       for media in video.media)
+
         match library.type.lower():
             case "movie":
-                for media in item.media:
-                    if media.id != obj_media_id: continue
-                    for part in media.parts:
-                        if part.id != obj_part_id: continue
-                        return (media, part)
+                if holds_the_part(item): return item
             case "show":
                 # fetchItem may return Episode directly (if item_id is an episode ID)
                 if hasattr(item, 'type') and item.type == 'episode':
-                    for media in item.media:
-                        if media.id != obj_media_id: continue
-                        for part in media.parts:
-                            if part.id != obj_part_id: continue
-                            return (media, part)
+                    if holds_the_part(item): return item
                 else:
                     for season in plex_get_seasons(item, obj['library']):
                         if season.index != obj['S_idx']: continue
                         for episode in plex_get_episodes(season, obj['library'], item.title):
                             if episode.index != obj['E_idx']: continue
-                            for media in episode.media:
-                                if media.id != obj_media_id: continue
-                                for part in media.parts:
-                                    if part.id != obj_part_id: continue
-                                    return (media, part)
+                            if holds_the_part(episode): return episode
             case "artist": pass
             case _: err("00142", f"UNSUPPORTED library.type '{library.type}'.")
 
         if must_exist: err( "00143", f"OBJ not fund in PLEX db. This should not happen. Please contact maintainer.\nOBJ = {obj}")
-        return (None, None)
+        return None
 
 
 
