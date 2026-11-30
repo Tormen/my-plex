@@ -21896,7 +21896,11 @@ def add_series_info(val: MediaRecord, obj: PlexObject, obj_type: str, key: str, 
                 PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][S_str][E_str][version].append( key )
         case "Season":
             if series_key not in PLEX_Media.OBJ_BY_SERIES: PLEX_Media.OBJ_BY_SERIES[series_key] = {}
-            if S_str in PLEX_Media.OBJ_BY_SERIES and PLEX_Media.OBJ_BY_SERIES[series_key][S_str] is not None: err("00082", f"obj = {obj}")  # pyright: ignore[reportUnnecessaryComparison]  # suspected bug: tests S_str against the SERIES keys, see the report
+            # A season Plex re-created holds its slot until the update's dangling-key
+            # cleanup, so a second key is reported, not fatal: the newer one wins.
+            held = PLEX_Media.OBJ_BY_SERIES[series_key].get(S_str)
+            if held is not None and held != key:
+                _nonfatal_err("00082", f"{series_key} {S_str}: season {key} replaces {held} in the series' season index")
             PLEX_Media.OBJ_BY_SERIES[series_key][S_str] = key
             episode = None # to avoid that we add stuff about it to 'val'
         case "Series":

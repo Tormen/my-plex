@@ -20444,6 +20444,29 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn("File '/vol/film.mkv' found as part 900 of media 90 of movie 'Film' (2001)", out.getvalue())
         self.assertIn("File '/vol/s01e02.mkv' found as part 901 of media 91 of episode S01E02 as part of series 'Tagesschau' (2002)", out.getvalue())
 
+    def test_a_second_season_in_one_slot_is_reported(self):
+        """add_series_info() looked for S_str among the SERIES keys, so its
+        check never fired: a second season claiming a series' S01 replaced
+        the first without a word.  The same season added again stays silent."""
+        from types import SimpleNamespace as NS
+        import io, contextlib
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_SERIES')
+        mp.PLEX_Media.OBJ_BY_SERIES = dict[str, dict[str, str]]()
+        series = NS(type='show', ratingKey=10, title='Tagesschau')
+
+        def add(rating_key: int) -> str:
+            season = NS(type='season', ratingKey=rating_key, title='Season 1', index=1)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                mp.add_series_info({}, season, 'Season', f'Season:{rating_key}', series, season, None, '')
+            return err.getvalue()
+
+        self.assertEqual(add(21), '')
+        self.assertEqual(add(21), '')
+        self.assertIn('ERROR 00082 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
