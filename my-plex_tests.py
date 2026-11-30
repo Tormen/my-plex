@@ -20202,6 +20202,62 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('MISSING EPISODES: Une Serie', out)
         self.assertEqual(r.returncode, 0, out[-800:])
 
+    def _orphan_libraries(self) -> dict[str, str]:
+        """Two libraries, each root holding one empty folder; the empty
+        folder's path by library name."""
+        mp = self.mp
+        self._keep(mp, 'CACHE', 'PLEX_DB_REMOTE_HOST', 'ALTERNATIVE_ROOTPATHS')
+        empty: dict[str, str] = {}
+        locations: dict[str, list[str]] = {}
+        for lib in ('library1', 'library2'):
+            root = tempfile.mkdtemp(prefix=f'my-plex-{lib}-')
+            self.addCleanup(shutil.rmtree, root, True)
+            empty[lib] = os.path.join(root, 'Title')
+            os.makedirs(empty[lib])
+            locations[lib] = [root]
+        mp.CACHE = {'library_stats': {'locations': locations}}
+        mp.PLEX_DB_REMOTE_HOST = None
+        mp.ALTERNATIVE_ROOTPATHS = []
+        return empty
+
+    def _orphaned_dirs(self, *scope: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mp.PLEX_Media._list_orphaned(do_files=False, do_dirs=True, do_my_plex=False,
+                                              scope=list(scope))
+        return out.getvalue()
+
+    def test_orphaned_scope_is_scanned_alone(self):
+        """`my-plex --orphaned library1` took the scope and never read it:
+        every library's empty folders were listed (and, with --resolve,
+        rmdir'd) -- library2's too."""
+        empty = self._orphan_libraries()
+        for scope in (['library1'], ['library:library1'], [empty['library1']],
+                      ['library1', empty['library1']]):
+            with self.subTest(scope=scope):
+                out = self._orphaned_dirs(*scope)
+                self.assertIn(empty['library1'], out)
+                self.assertNotIn(empty['library2'], out)
+
+    def test_orphaned_never_lists_an_empty_library_root(self):
+        """An empty folder is listed even when it is the SCOPE itself; an
+        empty library root never is, or --resolve would rmdir it."""
+        empty = self._orphan_libraries()
+        os.rmdir(empty['library2'])
+        out = self._orphaned_dirs('library2')
+        self.assertIn('No orphans found', out)
+        self.assertIn('0 empty dir(s)', out)
+
+    def test_orphaned_scope_that_names_no_folder_is_fatal(self):
+        """A title (or two libraries AND-combined) names no folder; the old
+        code scanned every root anyway and called that the scope's answer."""
+        self._orphan_libraries()
+        for scope in (['Une Serie'], ['library1', 'library2']):
+            with self.subTest(scope=scope), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self._orphaned_dirs(*scope)
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,
