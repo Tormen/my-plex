@@ -13499,6 +13499,125 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertEqual(self._index().get(src), ['Movie:9'])
         self.assertEqual(self._index().get(new), ['Movie:1'])
 
+    def test_naming_resolve_single_file_rename_keeps_the_other_key(self):
+        from unittest import mock
+        mp = self.mp
+        old, new = '/m/library1/A/a.mkv', '/m/library1/A/A (2023).mkv'
+        self._add('Movie:1', _make_movie(1, 'A', old, library='library1', year=2023), old)
+        self._add('Movie:9', _make_movie(9, 'A', old, library='library9', year=2023), old)
+        with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE} ({YEAR})'}}), \
+             mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1']}}}), \
+             mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+             mock.patch.object(mp, 'load_disk_map_sidecar', return_value={}), \
+             mock.patch.object(mp, 'save_disk_map_sidecar'), \
+             mock.patch.object(mp, 'update_and_save_cache'), \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             mock.patch.object(mp, '_write_resolve_log', return_value=None), \
+             mock.patch.object(mp, 'my_plex_file_operation', return_value=(False, None)), \
+             mock.patch.object(mp, 'rename_file', return_value=(True, None)), \
+             mock.patch.object(mp, 'rename_file_siblings'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
+        self.assertEqual(applied, 1)
+        self.assertEqual(self._index().get(old), ['Movie:9'])
+        self.assertEqual(self._index().get(new), ['Movie:1'])
+
+    def test_process_single_library_removed_entry_keeps_the_other_key(self):
+        from unittest import mock
+        import types
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', fp, library='library1'), fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        mp.PLEX_Media.OBJ_BY_LIBRARY['library1'] = {'Movie': ['Movie:1']}
+        library = types.SimpleNamespace(title='library1', type='movie', key='/library/sections/1')
+        current_stats: dict[str, dict[str, Any]] = {'updatedAt': {'library1': 200}, 'itemsCount': {'library1': 0}}
+        old_stats: dict[str, dict[str, Any]] = {'updatedAt': {'library1': 100}, 'itemsCount': {'library1': 1}}
+        old_counts: dict[str, dict[str, int]] = {'library1': {'movies': 1}}
+        server_ids: dict[str, set[str]] = {'library1': set()}
+        empty_before: dict[str, dict[str, set[str]]] = {}
+        empty_counters: dict[str, dict[str, Any]] = {}
+        empty_pinfo: dict[str, dict[str, Any]] = {}
+        empty_details: dict[str, dict[str, Any]] = {}
+        with mock.patch.object(mp, 'READ_ONLY_MODE', False), \
+             mock.patch.object(mp, 'FORCE_CACHE_UPDATE', False), \
+             mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Movie'}), \
+             mock.patch.object(mp, 'update_movie_library_objs', return_value=True), \
+             mock.patch.object(mp.PLEX_Media, 'library_server_ids', server_ids, create=True), \
+             mock.patch.object(mp.PLEX_Media, 'library_objects_before', empty_before, create=True), \
+             mock.patch.object(mp.PLEX_Media, 'library_delta_counters', empty_counters, create=True), \
+             mock.patch.object(mp.PLEX_Media, 'library_partition_info', empty_pinfo, create=True), \
+             mock.patch.object(mp.PLEX_Media, 'library_delta_details', empty_details, create=True), \
+             contextlib.redirect_stdout(io.StringIO()):
+            updated = mp.PLEX_Library.process_single_library(
+                'library1', library, 1, 1, current_stats, old_stats, old_counts)
+        self.assertTrue(updated)
+        self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    def test_cmd_move_cross_library_keeps_the_other_key(self):
+        from unittest import mock
+        import types
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', fp, library='library1'), fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Movie': ['Movie:1']}, 'library2': {'Movie': []}}
+        mp.PLEX_Media.OBJ_BY_MOVIE = {'Movie:1': {'v': fp}}
+        buf = io.StringIO()
+        def _sections() -> list[object]:
+            return []
+        fake_plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
+        try:
+            with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+                 mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', {'library1': fake_plex, 'library2': fake_plex}), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Movie', 'library2': 'Movie'}), \
+                 mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1'], 'library2': ['/m/library2']}}}), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, '/m/library2/A')), \
+                 mock.patch.object(mp, 'ensure_plex_api', return_value=fake_plex), \
+                 contextlib.redirect_stdout(buf):
+                result = mp.cmd_move(['library2', 'Movie:1'], yes=True)
+        finally:
+            m = re.search(r'log\s*:\s*(/tmp/my-plex\.move-log\.\S+\.json)', buf.getvalue())
+            if m and os.path.exists(m.group(1)):
+                os.remove(m.group(1))
+        self.assertEqual(result, (1, 0, 0))
+        self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    def test_sort_new_movies_phase_5_keeps_the_other_key(self):
+        from unittest import mock
+        import types
+        mp = self.mp
+        fp = '/m/library1/A/a.mkv'
+        self._add('Movie:1', _make_movie(1, 'A', fp, library='library1'), fp)
+        self._add('Movie:9', _make_movie(9, 'A', fp, library='library9'), fp)
+        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Movie': ['Movie:1']}, 'library2': {'Movie': []}}
+        mp.PLEX_Media.OBJ_BY_MOVIE = {'Movie:1': {'v': fp}}
+        buf = io.StringIO()
+        fake_lib = types.SimpleNamespace()
+        moved = subprocess.CompletedProcess([], 0, stdout='MOVED\n', stderr='')
+        try:
+            with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+                 mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
+                 mock.patch.object(mp, 'SORT_NEW_MOVIE_ROUTES', [{'from': 'library1', 'when': '*', 'to': 'library2'}]), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', {'library1': fake_lib, 'library2': fake_lib}), \
+                 mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1'], 'library2': ['/m/library2']}}}), \
+                 mock.patch.object(mp, '_ssh_args', return_value=['ssh', 'plexhost']), \
+                 mock.patch.object(mp, '_detect_plex_auto_scan_enabled', return_value=True), \
+                 mock.patch.object(subprocess, 'run', return_value=moved), \
+                 contextlib.redirect_stdout(buf):
+                result = mp._sort_new_movies(yes=True)
+        finally:
+            m = re.search(r'log\s*:\s*(/tmp/my-plex\.sort-new\.\S+\.json)', buf.getvalue())
+            if m and os.path.exists(m.group(1)):
+                os.remove(m.group(1))
+        self.assertEqual(result, (1, 0, 0))
+        self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
+        self.assertEqual(self._index().get(fp), ['Movie:9'])
+
 
 class TestListPrinters(unittest.TestCase):
     """-f pretty -V and -f details print a cached record.  They read keys no
