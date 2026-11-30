@@ -13035,7 +13035,7 @@ class TestArgvValueFlags(unittest.TestCase):
 
     def test_single_values_are_not_title_searches(self):
         for flag, value in (('--audio', 'de'), ('--remove', '1,3'), ('--rm', '2,4'),
-                            ('--set-watched', '2026-01-01'), ('--set-user-rating', '4.5'),
+                            ('--set-user-rating', '4.5'),
                             ('--unrecognized', 'somelib'), ('--plex-url', 'http://h:1')):
             with self.subTest(flag=flag):
                 out = self._probe(flag, value)
@@ -21202,6 +21202,15 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         return stack
+
+    def test_bare_set_watched_marks_the_item_watched(self):
+        """`my-plex Movie:1 --set-watched`: the media parser read a bare
+        --set-watched as None, so execute_cmd never marked anything."""
+        media = self.mp.PLEX_Media
+        obj_args = media.argparser.parse_args(['--set-watched'])
+        with self._quiet():
+            media.execute_cmd(obj_args, 'Movie:1', obj_args)
+        self.assertEqual(self.calls, [('markWatched',)])
 
     def test_no_action_claims_a_watched_date(self):
         """plexapi has no call that sets lastViewedAt, and its items have no

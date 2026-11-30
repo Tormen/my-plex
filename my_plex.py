@@ -27653,7 +27653,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     argparser.add_argument('--get-user-rating', action='store_true',  help="Get user rating for media.")
     argparser.add_argument('--clear-user-rating', action='store_true',help="Clear user rating for media.")
     argparser.add_argument('--set-unwatched', action='store_true',    help="Set media as unwatched.")
-    argparser.add_argument('--set-watched', nargs='?',                help="Set media as watched, optionally to provided watched-date. Example: --set-watched <watched-date in format YYYY-MM-DD HH:MM:SS>")
+    argparser.add_argument('--set-watched', action='store_true',    help="Set media as watched, as of now (Plex has no call that sets the watched date).")
     argparser.add_argument('--set-view-offset',                       help="Set view offset for media. Example: --set-view-offset <offset_in_milliseconds>")
     argparser.add_argument('--set-user-rating',                       help="Set user rating for media. Example: --set-user-rating <rating>")
     argparser.add_argument('--missing', action='store_true',          help="Show missing episodes for this series. Compares scraped episode data against Plex cache. Use --help missing for details.")
@@ -47364,7 +47364,7 @@ def main():
                             '--run-tests', '--unittest', '--complete',
                             '--plex-url', '--plex-token', '--plex-xml-url',
                             # a single value that is never a title search
-                            '--audio', '--excess-versions', '--set-watched',
+                            '--audio', '--excess-versions',
                             '--set-view-offset', '--set-user-rating',
                             '--remove', '--rm',                  # VERSIONS: '1,3' must not become 'ALL'
                             '--unrecognized', '--alien'}         # its value is re-injected as the scope
