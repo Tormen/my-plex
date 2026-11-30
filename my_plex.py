@@ -1223,7 +1223,10 @@ def _data_home() -> str:
     d = os.environ.get(TEST_HOME_ENV)
     if not d or not os.path.isdir(d):
         import atexit, shutil, tempfile
-        d = tempfile.mkdtemp(prefix='my-plex-test-home-')
+        try:
+            d = tempfile.mkdtemp(prefix='my-plex-test-home-')
+        except OSError as e:
+            _fail_suite_temp_dir([f"$TMPDIR={os.environ.get('TMPDIR', '')!r}: {e.strerror or e}"])
         atexit.register(shutil.rmtree, d, True)
         os.environ[TEST_HOME_ENV] = d  # the my-plex this one starts share it
     return d
@@ -48338,12 +48341,25 @@ def run() -> None:
         report_bug(unexpected)
 
 
+def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
+    """Stop a test run when no private, writable temp directory is available."""
+    lines = "\n".join(f"    {item}" for item in tried)
+    err("00222",
+        "my-plex --run-tests needs a writable temp directory that only root or this\n"
+        "  user can write (including every parent directory up to /) -- tried:\n"
+        f"{lines}\n"
+        "Set TMPDIR to an existing, writable directory with private permissions\n"
+        "  (not /tmp, and not a directory blocked by a sandbox), e.g.:\n"
+        "    mkdir -m 0700 <dir>\n"
+        "    TMPDIR=<dir> my-plex --run-tests ...")
+
+
 def report_bug(unexpected: Exception) -> NoReturn:
     """A bug: ONE line on the screen, the trace in a file -- it is still what
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00222",
+    err("00223",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"

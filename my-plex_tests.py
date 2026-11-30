@@ -116,53 +116,72 @@ def _must(match: 're.Match[str] | None', what: str) -> 're.Match[str]':
     return match
 
 
-def _temp_base_only_we_can_write() -> str:
-    """The first of $TMPDIR, macOS's per-user temp dir and $XDG_RUNTIME_DIR
-    that only root or this euid can change -- that dir and every one above
-    it, links resolved, by the tool's own rule (_changeable_by_another) --
-    or '' when none is.  Read by _use_a_private_temp_dir alone."""
-    mp = _main_module()
+def _private_temp_candidates() -> list[tuple[str, str]]:
+    """The ordered temp-directory candidates: (source_label, path)."""
     try:
         darwin = subprocess.run(['getconf', 'DARWIN_USER_TEMP_DIR'], capture_output=True,
                                 text=True, check=False).stdout.strip()
     except OSError:
         darwin = ''
-    for base in (os.environ.get('TMPDIR', ''), darwin, os.environ.get('XDG_RUNTIME_DIR', '')):
-        if not base or not os.path.isdir(base):
-            continue
-        chain = [os.path.realpath(base)]
-        while chain[-1] != os.path.dirname(chain[-1]):
-            chain.append(os.path.dirname(chain[-1]))
-        if not any(mp._changeable_by_another(d, os.stat(d)) for d in chain):
-            return base
-    return ''
+    return [
+        ('$TMPDIR', os.environ.get('TMPDIR', '')),
+        ('DARWIN_USER_TEMP_DIR', darwin),
+        ('$XDG_RUNTIME_DIR', os.environ.get('XDG_RUNTIME_DIR', '')),
+    ]
 
 
 _SUITE_TEMP_DIR = ''
 
 def _use_a_private_temp_dir() -> None:
     """Every temp file of this run -- tempfile's, and through $TMPDIR those
-    of the tool's child runs -- in ONE 0700 directory of its own, under a
-    base only root or this euid can write; removed at exit.  Called before
-    any test runs; a second call keeps the first directory.
+    of the tool's child runs -- in ONE 0700 directory of its own, under the
+    first candidate that only root or this euid can write and where we can
+    actually create it; removed at exit.  Called before any test runs; a
+    second call keeps the first directory.
 
     Why: the as-root tests write configs into temp dirs, and as root my-plex
     runs no config on a path another user could change (err 00023) -- sticky
     /tmp included, which is where tempfile goes when TMPDIR is unset, as
-    under my-rollout's gate (`su -l` discards the environment)."""
+    under my-rollout's gate (`su -l` discards the environment).  When no
+    candidate is both private and writable (e.g. inside a sandbox that blocks
+    DARWIN_USER_TEMP_DIR while TMPDIR is /tmp), stop with an ERROR naming
+    TMPDIR rather than falling back to dir=None."""
     global _SUITE_TEMP_DIR
     if _SUITE_TEMP_DIR:
         return
-    base = _temp_base_only_we_can_write()
-    if not base:
-        print("my-plex --run-tests: no temp dir that only root or this user can write"
-              f" (TMPDIR={os.environ.get('TMPDIR', '')!r}) -- the as-root tests will fail"
-              " on err 00023; set TMPDIR to such a directory", file=sys.stderr)
-    import atexit
-    _SUITE_TEMP_DIR = tempfile.mkdtemp(prefix='my-plex-suite-', dir=base or None)
-    atexit.register(shutil.rmtree, _SUITE_TEMP_DIR, True)
-    tempfile.tempdir = _SUITE_TEMP_DIR
-    os.environ['TMPDIR'] = _SUITE_TEMP_DIR
+    mp = _main_module()
+    tried: list[str] = []
+    for label, base in _private_temp_candidates():
+        if not base:
+            tried.append(f"{label}: unset")
+            continue
+        if not os.path.isdir(base):
+            tried.append(f"{label}={base!r}: not a directory")
+            continue
+        try:
+            chain = [os.path.realpath(base)]
+            while chain[-1] != os.path.dirname(chain[-1]):
+                chain.append(os.path.dirname(chain[-1]))
+            why = ''
+            for d in chain:
+                w = str(mp._changeable_by_another(d, os.stat(d)))
+                if w:
+                    why = w
+                    break
+            if why:
+                tried.append(f"{label}={base!r}: {why}")
+                continue
+            suite_dir = tempfile.mkdtemp(prefix='my-plex-suite-', dir=base)
+        except OSError as e:
+            tried.append(f"{label}={base!r}: {e.strerror or e}")
+            continue
+        import atexit
+        _SUITE_TEMP_DIR = suite_dir
+        atexit.register(shutil.rmtree, _SUITE_TEMP_DIR, True)
+        tempfile.tempdir = _SUITE_TEMP_DIR
+        os.environ['TMPDIR'] = _SUITE_TEMP_DIR
+        return
+    mp._fail_suite_temp_dir(tried)
 
 
 def _import_tool(module_name: str = 'mp', argv: Iterable[str] | None = None,
@@ -14534,6 +14553,57 @@ class TestRunTestsTAP(unittest.TestCase):
                     out = r.stdout + r.stderr
                     self.assertIn(f'ok 1 - {title}', out, out[-1200:])
                     self.assertNotIn('not ok', out, out[-1200:])
+
+    def test_stops_with_an_error_when_no_private_temp_dir_is_writable(self):
+        """When no temp base only root or this user can write is writable
+        (e.g. a sandbox blocks DARWIN_USER_TEMP_DIR while TMPDIR is /tmp),
+        _use_a_private_temp_dir() must stop with an ERROR naming TMPDIR
+        rather than falling back to dir=None or crashing in report_bug.
+        Also covers _data_home() failing to create its test home."""
+        d = tempfile.mkdtemp(prefix='my-plex-notmp-')
+        self.addCleanup(shutil.rmtree, d, True)
+        bindir = os.path.join(d, 'bin')
+        os.makedirs(bindir)
+        ro = os.path.join(d, 'ro')
+        os.makedirs(ro, mode=0o700)
+        self.addCleanup(lambda: os.path.exists(ro) and os.chmod(ro, 0o700))
+        os.chmod(ro, 0o500)
+
+        cases: list[tuple[str, str]] = [('empty_darwin', '')]
+        if os.geteuid() != 0:
+            cases.append(('unwritable_darwin', ro))
+
+        for name, darwin_out in cases:
+            with self.subTest(case=name):
+                getconf = os.path.join(bindir, 'getconf')
+                with open(getconf, 'w') as fh:
+                    fh.write(f"#!/bin/sh\nprintf '%s\\n' {darwin_out!r}\n")
+                os.chmod(getconf, 0o755)
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ('TMPDIR', 'XDG_RUNTIME_DIR')}
+                env['TMPDIR'] = '/tmp'
+                env['PATH'] = f"{bindir}:{env.get('PATH', '')}"
+                r = subprocess.run([sys.executable, '-B', MAIN_SCRIPT, '--run-tests', 'cache'],
+                                   capture_output=True, text=True, timeout=120, env=env)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, out[-800:])
+                self.assertRegex(out, r'ERROR \d{5} \[1\]:', out[-800:])
+                self.assertIn('TMPDIR', out, out[-800:])
+                self.assertNotIn('stopped on a bug', out, out[-800:])
+                self.assertNotRegex(out, r'(?m)^1\.\.\d+$', out[-800:])
+
+        from unittest import mock
+        mp = _main_module()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(mp.TEST_HOME_ENV, None)
+            with mock.patch('tempfile.mkdtemp', side_effect=PermissionError(1, 'Operation not permitted')):
+                buf = io.StringIO()
+                with mock.patch('sys.stderr', buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        mp._data_home()
+                self.assertEqual(cm.exception.code, 1)
+                self.assertRegex(buf.getvalue(), r'ERROR \d{5} \[1\]:')
+                self.assertIn('TMPDIR', buf.getvalue())
 
     def test_an_unmatched_filter_prints_the_scopes_and_fails(self):
         r = subprocess.run([sys.executable, '-B', MAIN_SCRIPT, '--run-tests', 'no-such-thing'],

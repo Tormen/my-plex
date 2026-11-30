@@ -816,10 +816,13 @@ on a machine with one: the rules it writes name exactly these hosts.
 
 **Its temp files live in one private directory**, removed when the run ends,
 under the first of `$TMPDIR`, macOS's per-user temp dir and
-`$XDG_RUNTIME_DIR` that only root or the user running the suite can write:
+`$XDG_RUNTIME_DIR` that only root or the user running the suite can write
+and where creating it succeeds:
 the as-root tests write configs there, and as root my-plex runs no config on
 a path another user could change -- `/tmp` included, which is where a run
-without `TMPDIR` (as under `my-rollout go`) would otherwise put them.
+without `TMPDIR` (as under `my-rollout go`) would otherwise put them. When no
+candidate is both private and writable (for instance inside a sandbox), the
+run stops with an `ERROR` naming the `TMPDIR` it needs instead of crashing.
 
 A FILTER is a scope name if one matches, otherwise part of a test title; a
 FILTER that matches neither prints the scopes with their test counts. Exit 0
