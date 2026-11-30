@@ -2605,8 +2605,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # Retry Configuration
 ###############################################################################
 
-# NOTE: PLEX_RETRY_DELAYS and PLEX_TIMEOUT are no longer needed
-# with direct database access (no API calls to retry or timeout)
+# The API calls' limits are config keys: PLEX_TIMEOUT (connect_to_plex's
+# timeout) and PLEX_RETRY_DELAYS (plex_retry_operation's waits).
 
 ###############################################################################
 # Broken File Detection Configuration
@@ -4219,7 +4219,7 @@ def main_print_help_of_subparsers(parser: argparse.ArgumentParser) -> None:
         choices: dict[str, argparse.ArgumentParser] = getattr(subparsers_action, 'choices')
         for choice, subparser in choices.items():
             print()
-            if DBG: print("{DBGPFX}Subparser '{}'".format(choice))
+            if DBG: print(f"{DBGPFX}Subparser '{choice}'")
             print(subparser.format_help())
 
 
@@ -6264,6 +6264,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    - Plex title:  my-plex --missing 'Tagesschau'")
             print("    - Plex ID:     my-plex --missing ID:4215")
             print("    - Filepath:    my-plex --missing /j2/watch.v/lib5/wer.weiss.denn.sowas_[quiz]")
+            print("    - Several words, one scope (AND-combined, as for every SCOPE):")
+            print("                   my-plex --missing Tagesschau 'year>2020'   (each series in it)")
             print()
             print("EPISODE SOURCES:")
             print("  --source tvdb             TVDB v4 API (requires TVDB_API_KEY in config)")
@@ -9917,9 +9919,6 @@ def connect_to_plex(plex_url: str, plex_token: str, required: bool = True) -> No
     On failure: fatal ERROR ("Failed to connect") if required, else PLEX_SERVER stays None and the
     reason is kept in PLEX_CONNECT_ERROR for the caller to report. """
     global PLEX_SERVER, OFFLINE, PLEX_CONNECT_ERROR
-
-    # Default timeout if not configured
-    PLEX_TIMEOUT = 42
 
     if OFFLINE:
         PLEX_SERVER = None
@@ -36729,13 +36728,33 @@ def _determine_episode_source(series_dict: MediaRecord | CollectionRecord, sourc
     return 'tmdb'
 
 
-def cmd_missing(series_ref: object, source_override: str | None = None) -> None:
+def missing_series_refs(tokens: list[str]) -> list[str]:
+    """The series `--missing TOKENS` names, each once.  One token is the
+    series reference itself: resolve_series_for_episodes resolves it and
+    reports an ambiguity.  Several are one scope, AND-combined as for every
+    SCOPE-taking command (`--missing Une Serie`: both words): the series of
+    its items -- or, when it holds none, the words as one title, which the
+    resolver then reports as not found."""
+    if len(tokens) == 1:
+        return tokens
+    refs: list[str] = []
+    for key, _ in _get_universal_scope(tokens):
+        rec = media_record(key)
+        if rec is None:
+            continue
+        series_key = key if rec.get('type_str') == 'Series' else rec.get('series_key')
+        if series_key and series_key not in refs:
+            refs.append(series_key)
+    return refs or [' '.join(tokens)]
+
+
+def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     """Show missing episodes for a series.
     Compares episodes.tsv (all aired episodes) against Plex cache (episodes on disk).
     """
     from datetime import datetime
 
-    series_key, series_dict = resolve_series_for_episodes(series_ref)  # pyright: ignore[reportArgumentType]  -- BUG (open): --missing with several tokens passes a list, and .lower() on it raises
+    series_key, series_dict = resolve_series_for_episodes(series_ref)
     series_title = series_dict.get('title', '?')
     series_dir_server = series_dict.get('file', '')
 
@@ -45595,11 +45614,9 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                 "         my-plex <library> --missing  (all series in library)\n"
                 "         my-plex <show> --missing     (specific series)\n"
                 "  Use --help missing for details")
-        # Collapse list → str/None for the existing cmd_missing API.
-        _target = _missing_val
-        if isinstance(_target, list):
-            _target = _target[0] if len(_target) == 1 else (_target if len(_target) > 1 else None)
-        cmd_missing(_target, source_override=safe_getattr(cmd_args, 'source', None))
+        _tokens = _missing_val if isinstance(_missing_val, list) else [str(_missing_val)]
+        for _series_ref in missing_series_refs(_tokens):
+            cmd_missing(_series_ref, source_override=safe_getattr(cmd_args, 'source', None))
         sys.exit(0)
 
     # Handle PIPELINES dict flags (top-level --clean, --nightly, …)

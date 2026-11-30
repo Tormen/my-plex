@@ -20156,6 +20156,52 @@ class TestStrictTypingBugs(unittest.TestCase):
                              ['Movie:9', 'Series:1'])
             self.assertEqual(mp.PLEX_Media._club_fully_matched_series(['Episode:2']), ['Episode:2'])
 
+    def test_subparser_help_under_debug(self):
+        """Under -D, the debug line of each subparser's help was
+        "{DBGPFX}Subparser '{}'".format(choice): KeyError 'DBGPFX'."""
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+        parser = argparse.ArgumentParser(prog='my-plex')
+        parser.add_subparsers().add_parser('sub')
+        out = io.StringIO()
+        with mock.patch.object(self.mp, 'DBG', True), contextlib.redirect_stdout(out):
+            self.mp.main_print_help_of_subparsers(parser)
+        self.assertIn("Subparser 'sub'", out.getvalue())
+
+    def test_connect_uses_the_configured_timeout(self):
+        """connect_to_plex set a local PLEX_TIMEOUT = 42, so the configured
+        PLEX_TIMEOUT never reached the server connection or the socket."""
+        import socket
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'PLEX_SERVER', 'OFFLINE', 'PLEX_CONNECT_ERROR')
+        self.addCleanup(socket.setdefaulttimeout, socket.getdefaulttimeout())
+        seen: dict[str, object] = {}
+
+        class _Server:
+            friendlyName = 'fake'
+
+            def __init__(self, url: str, token: str, session: object = None, timeout: object = None) -> None:
+                seen['timeout'] = timeout
+        mp.OFFLINE = False
+        with mock.patch.object(mp, 'PLEX_TIMEOUT', 7), mock.patch.object(mp, 'PlexServer', _Server):
+            mp.connect_to_plex('http://127.0.0.1:9', 'token')
+            self.assertEqual((seen.get('timeout'), socket.getdefaulttimeout()), (7, 7))
+
+    def test_missing_with_several_words(self):
+        """`my-plex --missing Une Serie`: argparse hands --missing the list
+        ['Une', 'Serie'], and cmd_missing passed it on as the series
+        reference -- AttributeError ('list' object has no attribute 'upper')."""
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(),
+                            '--missing', 'Une', 'Serie'],
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT)
+        out = r.stdout + r.stderr
+        self.assertNotIn('Traceback', out)
+        self.assertIn('MISSING EPISODES: Une Serie', out)
+        self.assertEqual(r.returncode, 0, out[-800:])
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,
