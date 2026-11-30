@@ -9095,7 +9095,7 @@ def plex_retry_operation(operation: object, *args: object, context: str | None =
     Handles connection throttling/timeouts. During cache update mode, will reduce
     parallel workers and retry indefinitely. Otherwise exits after retries exhausted.
 
-    Usage: plex_retry_operation(lambda: obj.property_name, context="Episode_ID:123 'Pilot' reload()", library="lib6")
+    Usage: plex_retry_operation(lambda: obj.property_name, context="Episode:123 'Pilot' reload()", library="lib6")
     or: plex_retry_operation(some_function, arg1, arg2)
 
     Retry schedule: 5s, 30s, 1min, 2min (total of 5 attempts: initial + 4 retries).
@@ -10155,6 +10155,8 @@ def get_library_stats(supported: bool = True):
 
 def get_fullID(media_obj: plexapi.video.Video | None, obj_type: str | None = None,
                obj_ratingKey: object = None) -> str:
+    """The cache key of a plexapi item, or of OBJ_TYPE and OBJ_RATINGKEY:
+    'Movie:5', the form --update-cache stores in OBJ_BY_ID."""
     if media_obj is None:
         if obj_type is None: err("00067")      # needed if media_obj is None
         if obj_ratingKey is None: err("00068") # needed if media_obj is None
@@ -10162,8 +10164,7 @@ def get_fullID(media_obj: plexapi.video.Video | None, obj_type: str | None = Non
         if obj_type is None: obj_type = _plex_type(media_obj.type)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType] -- plexapi: an untyped attribute
         if obj_ratingKey is None: obj_ratingKey = media_obj.ratingKey  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] -- plexapi: an untyped attribute
     match obj_type:  # like in output of Plex-API :)
-        case "Movie" | "Series" | "Season" | "Episode" : return f"{obj_type}_ID:{obj_ratingKey}"
-        #case "Media" | "Part"                        : return f"{obj_type}_ID:{obj.id}"
+        case "Movie" | "Series" | "Season" | "Episode" : return f"{obj_type}:{obj_ratingKey}"
         case _ : err("00069", f"obj_type={obj_type}")
 
 
@@ -24331,7 +24332,7 @@ def resolve_plex_media_obj(media_identifier: str, library_name: str | None = Non
 
 
 
-    # Check for FULL_ID (exact cache key like "Episode_ID:18349"):
+    # Check for FULL_ID (exact cache key like "Episode:18349"):
     stage = "1st"
     if media_identifier in PLEX_Media.OBJ_BY_ID:
         if DBG: print(f"{DBGPFX}resolve_plex_media_obj(): {stage} --> FOUND '{media_identifier}' in PLEX_Media.OBJ_BY_ID")
@@ -45254,7 +45255,7 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
             _report_uncatalogued_filepath(identifier)
             return
         print(f"✗ No items found matching '{identifier}'")
-        print(f"\nTip: Try using the numeric ID (e.g., 2579) or full key (e.g., Episode_ID:2579)")
+        print(f"\nTip: Try using the numeric ID (e.g., 2579) or full key (e.g., Episode:2579)")
         return
 
     if len(found_items) > 1 or table_only:

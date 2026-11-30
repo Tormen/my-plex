@@ -20308,6 +20308,35 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('/elsewhere/X: under no library root', out)
         self.assertIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
 
+    def test_a_restored_item_is_cached_under_the_update_cache_key(self):
+        """undo_operation() re-adds a restored item through
+        add_media_obj_via_PLEX_API(); get_fullID() named it 'Movie_ID:5', so
+        the record landed beside --update-cache's 'Movie:5' instead of on it."""
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'FORCE_CACHE_UPDATE')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE')
+        mp.PLEX_Media.OBJ_BY_ID = dict[str, object]()
+        mp.PLEX_Media.OBJ_BY_FILEPATH = dict[str, object]()
+        mp.PLEX_Media.OBJ_BY_LIBRARY = dict[str, object]()
+        mp.PLEX_Media.OBJ_BY_MOVIE = dict[str, object]()
+        mp.FORCE_CACHE_UPDATE = True
+        movie = NS(type='movie', ratingKey=5, title='Film', originalTitle='', updatedAt=None,
+                   addedAt=None, lastViewedAt=None, viewCount=0, userRating=None, rating=None,
+                   audienceRating=None, summary='', year=2020, collections=[], labels=[],
+                   actors=[], countries=[], directors=[], writers=[], genres=[],
+                   contentRating=None, studio=None, reload=lambda: None)
+        media = NS(id=50, duration=5400000, videoResolution='1080', videoCodec='h264',
+                   audioCodec='aac', width=1920, height=1080)
+        part = NS(id=500, file='/lib/film.mkv', size=1000,
+                  audioStreams=lambda: list[object](), subtitleStreams=lambda: list[object]())
+        with mock.patch.object(mp, 'plex_rate_limit_delay'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.add_media_obj_via_PLEX_API(movie, NS(title='library1'), movie, 0, 1, media, 0, 1, part)
+        self.assertIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
+        self.assertNotIn('Movie_ID:5', mp.PLEX_Media.OBJ_BY_ID)
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,
