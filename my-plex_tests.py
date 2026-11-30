@@ -20467,6 +20467,21 @@ class TestStrictTypingBugs(unittest.TestCase):
         self.assertIn('ERROR 00082 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
+    def test_a_restored_episode_keeps_its_own_number(self):
+        """add_series_info() numbered an episode by get_E_str(season): an
+        S02E05 re-added after a trash restore was cached as E02, S02E02."""
+        from types import SimpleNamespace as NS
+        mp = self.mp
+        self._keep(mp.PLEX_Media, 'OBJ_BY_SERIES_EPISODES')
+        mp.PLEX_Media.OBJ_BY_SERIES_EPISODES = dict[str, dict[str, dict[str, dict[str, list[str]]]]]()
+        series = NS(type='show', ratingKey=10, title='Tagesschau')
+        season = NS(type='season', ratingKey=12, title='Season 2', index=2)
+        episode = NS(type='episode', ratingKey=125, title='Folge 5', index=5,
+                     actors=[], directors=[], writers=[], contentRating=None)
+        val = mp.add_series_info({}, episode, 'Episode', 'Episode:125', series, season, episode, 'v1')
+        self.assertEqual((val['E_str'], val['S0XE0X']), ('E05', 'S02E05'))
+        self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES_EPISODES, {'Series:10': {'S02': {'E05': {'v1': ['Episode:125']}}}})
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,

@@ -21872,7 +21872,7 @@ def add_movie_info(val: MediaRecord, obj: PlexObject, obj_type: str, key: str, v
 
 def add_series_info(val: MediaRecord, obj: PlexObject, obj_type: str, key: str, item: PlexObject, season: PlexObject, episode: PlexObject, version: str, lib_title: str | None = None) -> MediaRecord:
     S_str = get_S_str(season)
-    E_str = get_E_str(season)
+    E_str = get_E_str(episode)
     E_str_full = S_str + E_str
     title = obj.title
 
