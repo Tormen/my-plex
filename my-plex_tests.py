@@ -7356,7 +7356,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
 
 class TestUncataloguedFilepathInfo(unittest.TestCase):
     """Passing a filesystem path (/...) to `my-plex <PATH>` or `--info <PATH>`
-    must never abort with ERROR 00196 when the file is absent from Plex DB;
+    must never abort with an ERROR when the file is absent from Plex DB;
     it must print guiding feedback (library, parent series, next steps) and
     exit 0."""
 
@@ -7388,7 +7388,7 @@ class TestUncataloguedFilepathInfo(unittest.TestCase):
                 capture_output=True, text=True, timeout=E2E_TIMEOUT,
             )
             self.assertEqual(r.returncode, 0, f"{argv}: {r.stderr}")
-            self.assertNotIn('ERROR 00196', r.stderr)
+            self.assertNotIn('ERROR', r.stderr)
             self.assertIn('not in Plex DB', r.stdout)
             self.assertIn('Library:\tlibrary_fr', r.stdout)
             self.assertIn('Parent Series:', r.stdout)
@@ -7411,7 +7411,7 @@ class TestUncataloguedFilepathInfo(unittest.TestCase):
             capture_output=True, text=True, timeout=E2E_TIMEOUT,
         )
         self.assertEqual(r_out.returncode, 0, r_out.stderr)
-        self.assertNotIn('ERROR 00196', r_out.stderr)
+        self.assertNotIn('ERROR', r_out.stderr)
         self.assertIn('not in Plex DB', r_out.stdout)
         self.assertIn('not under any configured Plex library rootpath', r_out.stdout)
 

@@ -27593,7 +27593,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 return True
         # Any explicit filesystem path (/...) is handled as a media target; if
         # not yet in Plex DB / cache, show_item_info reports guiding feedback
-        # instead of failing with ERROR 00196.
+        # instead of failing as an unknown target.
         if obj.startswith('/'):
             return True
         return False
