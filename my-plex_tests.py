@@ -20258,6 +20258,44 @@ class TestStrictTypingBugs(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self._orphaned_dirs(*scope)
 
+    def _run_renames(self, rename_queue: list[tuple[object, ...]]) -> tuple[object, str]:
+        """_run_unmatched_renames() over RENAME_QUEUE, with ssh answering
+        MOVED for each pair and library1 holding Movie:5 at /lib/library1;
+        its result and its stdout."""
+        from unittest import mock
+        mp = self.mp
+        self._keep(mp, 'CACHE', 'PLEX_DB_REMOTE_HOST', 'ALTERNATIVE_ROOTPATHS', 'READ_ONLY_MODE')
+        self._keep(mp.PLEX_Media, 'OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE')
+        mp.CACHE = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+        mp.PLEX_DB_REMOTE_HOST = 'plexhost'
+        mp.ALTERNATIVE_ROOTPATHS = []
+        mp.READ_ONLY_MODE = True
+        mp.PLEX_Media.OBJ_BY_ID = {'Movie:5': {'id': 5, 'type': 'Movie', 'title': 'Title',
+                                               'library': 'library1', 'file': '/lib/library1/Title/t.mkv'}}
+        mp.PLEX_Media.OBJ_BY_FILEPATH = {'/lib/library1/Title/t.mkv': ['Movie:5']}
+        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Movie': ['Movie:5']}}
+        mp.PLEX_Media.OBJ_BY_MOVIE = {'Movie:5': {}}
+        done = subprocess.CompletedProcess([], 0, stdout='MOVED\n' * len(rename_queue), stderr='')
+        out = io.StringIO()
+        with mock.patch.object(mp.subprocess, 'run', return_value=done), \
+             contextlib.redirect_stdout(out):
+            libs = mp._run_unmatched_renames(rename_queue, [])
+        return libs, out.getvalue()
+
+    def test_unmatched_renames_drop_the_moved_item(self):
+        """Characterisation: a moved item leaves every cache index, and its
+        library is the one to scan."""
+        mp = self.mp
+        obj = {'id': 5, 'type': 'Movie', 'title': 'Title', 'library': 'library1',
+               'file': '/lib/library1/Title/t.mkv'}
+        libs, out = self._run_renames([('Movie:5', obj, '/lib/library1/Title',
+                                        '/lib/library1/Title (2001)', 2001, None)])
+        self.assertEqual(libs, {'library1'}, out)
+        self.assertNotIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
+        self.assertNotIn('/lib/library1/Title/t.mkv', mp.PLEX_Media.OBJ_BY_FILEPATH)
+        self.assertEqual(mp.PLEX_Media.OBJ_BY_LIBRARY['library1']['Movie'], [])
+        self.assertNotIn('Movie:5', mp.PLEX_Media.OBJ_BY_MOVIE)
+
 
 _UNITTEST_SCOPES = {
     'cache':      [TestAtomicPickleWrites,

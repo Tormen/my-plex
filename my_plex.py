@@ -15506,6 +15506,87 @@ def _bad_structure_update_cache(key: str, old_filepath: str, new_filepath: str) 
 _UnmatchedRename = tuple[str, MediaRecord | None, str, str, int | None, str | None]
 
 
+def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
+                           refresh_only: list[tuple[str, MediaRecord]]) -> set[str] | None:
+    """Run --unmatched --resolve's renames in one ssh session, drop the moved
+    items from the cache, and return the libraries to scan; None when ssh
+    itself failed, so nothing is to be scanned."""
+    # Build a single bulk SSH command of MV statements, separated by `;`.
+    # ControlMaster multiplexing keeps this to one connection.
+    # Skip entirely if rename_queue is empty (refresh-only path).
+    libs_affected: set[str] = set()
+    if rename_queue:
+        bulk_cmds: list[str] = []
+        for _key, _obj, src, dst, _yr, _tmdb in rename_queue:
+            # POSIX-safe quoting — quote the paths to survive special chars.
+            bulk_cmds.append(f"mv -n {shlex.quote(src)} {shlex.quote(dst)} && echo MOVED || echo FAILED")
+        ssh_payload = " ; ".join(bulk_cmds)
+        cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), ssh_payload]
+        if DBG: print(f"{DBGPFX}SSH bulk-mv ({len(rename_queue)} ops)…", file=sys.stderr)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
+            return None
+        if result.returncode != 0 and not result.stdout:
+            print(f"ERROR: SSH returned {result.returncode}\n{result.stderr}", file=sys.stderr)
+            return None
+
+        # Parse per-op result
+        outcomes = result.stdout.splitlines()
+        moved_count = sum(1 for line in outcomes if line.strip() == 'MOVED')
+        failed_count = len(rename_queue) - moved_count
+        print(f">>> Bulk rename done: {moved_count} moved, {failed_count} failed.")
+        if failed_count and result.stderr:
+            print(f"    stderr: {result.stderr.strip()}")
+
+        # v2.32: invalidate OLD cache entries for items that successfully
+        # moved.  Without this pass, a subsequent run of --unmatched
+        # --resolve reads stale OBJ_BY_ID and re-suggests the same item.
+        # Plex assigns NEW ratingKeys on rescan; --update-cache (or the
+        # FSEvents-driven cache refresh) picks them up later.
+        _moved_keys: list[str] = []
+        for (key, obj, _src, _dst, _yr, _tmdb), outcome in zip(rename_queue, outcomes):
+            if outcome.strip() != 'MOVED':
+                continue
+            _moved_keys.append(key)
+            obj_type_str = obj.get('type', '')  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
+            # Per-version filepath entries
+            for _v, _fi in (obj.get('files', {}) or {}).items():  # pyright: ignore[reportOptionalMemberAccess]
+                fp = _fi.get('filepath')
+                if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
+                    del PLEX_Media.OBJ_BY_FILEPATH[fp]
+            # Top-level path (Series/Season point at the dir)
+            obj_fp = obj.get('file', '')  # pyright: ignore[reportOptionalMemberAccess]
+            if obj_fp and obj_fp in PLEX_Media.OBJ_BY_FILEPATH:
+                del PLEX_Media.OBJ_BY_FILEPATH[obj_fp]
+            # Library-type index
+            lib = obj.get('library', '')  # pyright: ignore[reportOptionalMemberAccess]
+            if lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[lib]:
+                try: PLEX_Media.OBJ_BY_LIBRARY[lib][obj_type_str].remove(key)
+                except ValueError: pass
+            # Type-specific indices
+            if obj_type_str == 'Movie' and key in PLEX_Media.OBJ_BY_MOVIE:
+                del PLEX_Media.OBJ_BY_MOVIE[key]
+            if obj_type_str == 'Series' and key in PLEX_Media.OBJ_BY_SERIES:
+                del PLEX_Media.OBJ_BY_SERIES[key]
+            if obj_type_str == 'Series' and key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
+                del PLEX_Media.OBJ_BY_SERIES_EPISODES[key]
+            # Main index
+            if key in PLEX_Media.OBJ_BY_ID:
+                del PLEX_Media.OBJ_BY_ID[key]
+        if _moved_keys and not READ_ONLY_MODE:
+            update_and_save_cache(CACHE)
+
+    # libs_affected: from both rename_queue and refresh_only — both need
+    # scan + refresh to actually update Plex state.
+    for _key, obj, src, dst, _yr, _tmdb in rename_queue:
+        libs_affected.add(obj.get('library', ''))  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
+    for _key, obj in refresh_only:
+        libs_affected.add((obj or {}).get('library', ''))
+    return libs_affected
+
+
 def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = False,
                           dry_run: bool = False, yes: bool = False) -> None:
     """Interactive resolver for Plex-unmatched items.
@@ -15913,79 +15994,9 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
             print(f"  (didn't understand {confirm!r} — please answer y / n / e)")
             continue
 
-    # Build a single bulk SSH command of MV statements, separated by `;`.
-    # ControlMaster multiplexing keeps this to one connection.
-    # Skip entirely if rename_queue is empty (refresh-only path).
-    libs_affected: set[str] = set()
-    if rename_queue:
-        bulk_cmds: list[str] = []
-        for _key, _obj, src, dst, _yr, _tmdb in rename_queue:
-            # POSIX-safe quoting — quote the paths to survive special chars.
-            bulk_cmds.append(f"mv -n {shlex.quote(src)} {shlex.quote(dst)} && echo MOVED || echo FAILED")
-        ssh_payload = " ; ".join(bulk_cmds)
-        cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), ssh_payload]
-        if DBG: print(f"{DBGPFX}SSH bulk-mv ({len(rename_queue)} ops)…", file=sys.stderr)
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
-            return
-        if result.returncode != 0 and not result.stdout:
-            print(f"ERROR: SSH returned {result.returncode}\n{result.stderr}", file=sys.stderr)
-            return
-
-        # Parse per-op result
-        outcomes = result.stdout.splitlines()
-        moved_count = sum(1 for line in outcomes if line.strip() == 'MOVED')
-        failed_count = len(rename_queue) - moved_count
-        print(f">>> Bulk rename done: {moved_count} moved, {failed_count} failed.")
-        if failed_count and result.stderr:
-            print(f"    stderr: {result.stderr.strip()}")
-
-        # v2.32: invalidate OLD cache entries for items that successfully
-        # moved.  Without this pass, a subsequent run of --unmatched
-        # --resolve reads stale OBJ_BY_ID and re-suggests the same item.
-        # Plex assigns NEW ratingKeys on rescan; --update-cache (or the
-        # FSEvents-driven cache refresh) picks them up later.
-        _moved_keys: list[str] = []
-        for (key, obj, _src, _dst, _yr, _tmdb), outcome in zip(rename_queue, outcomes):
-            if outcome.strip() != 'MOVED':
-                continue
-            _moved_keys.append(key)
-            obj_type_str = obj.get('type', '')  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
-            # Per-version filepath entries
-            for _v, _fi in (obj.get('files', {}) or {}).items():  # pyright: ignore[reportOptionalMemberAccess]
-                fp = _fi.get('filepath')
-                if fp and fp in PLEX_Media.OBJ_BY_FILEPATH:
-                    del PLEX_Media.OBJ_BY_FILEPATH[fp]
-            # Top-level path (Series/Season point at the dir)
-            obj_fp = obj.get('file', '')  # pyright: ignore[reportOptionalMemberAccess]
-            if obj_fp and obj_fp in PLEX_Media.OBJ_BY_FILEPATH:
-                del PLEX_Media.OBJ_BY_FILEPATH[obj_fp]
-            # Library-type index
-            lib = obj.get('library', '')  # pyright: ignore[reportOptionalMemberAccess]
-            if lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[lib]:
-                try: PLEX_Media.OBJ_BY_LIBRARY[lib][obj_type_str].remove(key)
-                except ValueError: pass
-            # Type-specific indices
-            if obj_type_str == 'Movie' and key in PLEX_Media.OBJ_BY_MOVIE:
-                del PLEX_Media.OBJ_BY_MOVIE[key]
-            if obj_type_str == 'Series' and key in PLEX_Media.OBJ_BY_SERIES:
-                del PLEX_Media.OBJ_BY_SERIES[key]
-            if obj_type_str == 'Series' and key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
-                del PLEX_Media.OBJ_BY_SERIES_EPISODES[key]
-            # Main index
-            if key in PLEX_Media.OBJ_BY_ID:
-                del PLEX_Media.OBJ_BY_ID[key]
-        if _moved_keys and not READ_ONLY_MODE:
-            update_and_save_cache(CACHE)
-
-    # libs_affected: from both rename_queue and refresh_only — both need
-    # scan + refresh to actually update Plex state.
-    for _key, obj, src, dst, _yr, _tmdb in rename_queue:
-        libs_affected.add(obj.get('library', ''))  # pyright: ignore[reportOptionalMemberAccess]  # bug: an editor-typed pair has no record
-    for _key, obj in refresh_only:
-        libs_affected.add((obj or {}).get('library', ''))
+    libs_affected = _run_unmatched_renames(rename_queue, refresh_only)
+    if libs_affected is None:
+        return
 
     # ----- Trigger Plex scan(s) + per-item metadata re-match -----
     # A simple library.update() detects the rename but Plex DOES NOT re-query
