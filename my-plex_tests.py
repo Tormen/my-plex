@@ -20113,7 +20113,8 @@ class TestReencodeResolve(unittest.TestCase):
     SAVED = ('EXTERNAL_TOOLS', 'PLEX_DB_PATH', 'PLEX_DB_REMOTE_HOST', 'MAIL_CMD', 'REENCODE_SCHEDULE',
              'REENCODE_DURATION', 'REENCODE_POLL_S', 'REENCODE_PLEX_WAIT_S', 'REENCODE_LAUNCHER',
              'REENCODE_DAEMON_LABEL', 'get_trash_dir', 'update_and_save_cache', 'build_media_cache_dict',
-             'ensure_plex_api', 'READ_ONLY_MODE')
+             'ensure_plex_api', 'READ_ONLY_MODE', 'OFFLINE', 'CACHE', 'CACHE_FILE',
+             'query_plex_database', 'update_cache_for_library')
 
     def setUp(self):
         self.m = m = _main_module()
@@ -20159,6 +20160,19 @@ class TestReencodeResolve(unittest.TestCase):
         m.build_media_cache_dict = cache_dict
         m.ensure_plex_api = no_plex
         m.READ_ONLY_MODE = False
+        m.OFFLINE = False
+        # Plex unchanged since the cache: the auto-refresh before a plan skips
+        m.CACHE = {'library_stats': {'plexUpdatedAt': {'lib1': 1796083471}}}
+        m.CACHE_FILE = os.path.join(self.d, 'no-cache.pkl')
+        self.refreshes: list[object] = []
+
+        def plex_rows(*_a: object, **_k: object) -> list[tuple[str, str]]:
+            return [('lib1', '1796083471')]
+
+        def refresh(library: object) -> None:
+            self.refreshes.append(library)
+        m.query_plex_database = plex_rows
+        m.update_cache_for_library = refresh
         m._REENCODE_STOP = 0                # a SIGTERM test leaves it set
         PLEX_Media.OBJ_BY_ID, PLEX_Media.OBJ_BY_FILEPATH, PLEX_Media.OBJ_BY_ONDISK_LABEL = {}, {}, {}
         if os.path.exists(m._reencode_speed_path()):
@@ -20238,6 +20252,46 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertTrue(self.saved_cache, "the cache was not saved in the same run")
         self.assertIn('checked: duration 50:00 = 50:00, ends cleanly', out)
         self.assertFalse(os.path.exists(srt))
+
+    def test_a_cache_older_than_Plex_is_refreshed_before_the_plan(self):
+        """The 2026-12-02 01:00 run on ada: the cache still had the episode
+        under 's03 [reencode]/', which the run the night before had renamed
+        to 's03/'; Plex's updated_at for the library was past the cache's
+        plexUpdatedAt.  Planned from that cache, the file failed with
+        ERROR 00168.  The refresh before the plan brings the current path."""
+        m = self.m
+        old = self.put('Show/s03 [reencode]/Show S03E01.mkv')
+        self.cache('Episode:1', old)
+        new = os.path.join(self.media, 'Show', 's03', 'Show S03E01.mkv')
+        os.makedirs(os.path.dirname(new))
+        os.rename(old, new)
+
+        def plex_rows(*_a: object, **_k: object) -> list[tuple[str, str]]:
+            return [('lib1', '1796170151')]
+
+        def refresh(library: object) -> None:
+            self.refreshes.append(library)
+            PLEX_Media.OBJ_BY_ID, PLEX_Media.OBJ_BY_FILEPATH = {}, {}
+            self.cache('Episode:1', new)
+        m.query_plex_database = plex_rows
+        m.update_cache_for_library = refresh
+        code, out, errs = self.resolve()
+        self.assertEqual(self.refreshes, [None], out + errs)
+        self.assertNotIn('00168', out + errs)
+        self.assertEqual(code, 0, out + errs)
+        self.assertEqual(self.cached_path('Episode:1'), new)
+        self.assertTrue(os.path.exists(new))
+
+    def test_a_dry_run_plans_without_refreshing_the_cache(self):
+        """--try writes nothing, the cache included -- as --mv / --sort-new."""
+        def plex_rows(*_a: object, **_k: object) -> list[tuple[str, str]]:
+            return [('lib1', '1796170151')]
+        self.m.query_plex_database = plex_rows
+        src = self.put('M (1999)/m [reencode].mkv')
+        self.cache('Movie:9', src)
+        code, out, errs = self.resolve(dry_run=True)
+        self.assertEqual(self.refreshes, [], out + errs)
+        self.assertEqual(code, 0, out + errs)
 
     def test_an_encode_SHORTER_than_the_original_is_never_swapped_in(self):
         """The input that makes a swap confident and wrong: my-handbrake exits

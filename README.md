@@ -176,6 +176,10 @@ episode files). `--reencode --resolve [SCOPE]` encodes everything labelled:
 - **What it takes:** every video file under a labelled folder, and every
   labelled file, from the cache's `ondisk_labels_index` -- nothing is read
   off the disk to find them -- newest download (Plex's `addedAt`) first.
+  Before it plans, it refreshes the cache when a library's `updated_at` in
+  Plex is past the cache's, as `--mv-to` and `--sort-new` do (not under
+  `--try`), so a file renamed since the last `--update-cache` is taken
+  under its current path.
 - **By hand, on any path:** `my-plex --reencode --resolve <PATH>` takes a
   video file or a folder -- every video file under it, to any depth --
   labelled or not, and encodes it NOW, ignoring the schedule. The path may

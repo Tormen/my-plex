@@ -40123,6 +40123,11 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
         else:
             window_end = start + span
             window_txt = f"window {start.strftime('%H:%M')}-{window_end.strftime('%H:%M')}"
+    # Plan from a cache no older than Plex: a file renamed since the last
+    # --update-cache would otherwise be planned under its old path and fail
+    # with ERROR 00168.  Same refresh, and same dry-run skip, as --mv / --sort-new.
+    if not dry_run:
+        _maybe_refresh_cache_for_state_changing_command('--reencode')
     items = reencode_path_plan([os.path.expanduser(p) for p in paths], host) if paths \
         else reencode_labelled_plan(targets or None)
     what = "file(s) at the path(s) given" if paths else f"file(s) labelled {_label_marker()}"
