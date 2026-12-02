@@ -1267,6 +1267,34 @@ class TestCacheSkipLogic(unittest.TestCase):
         self.assertIn('"/a"', got.first_skipped, "the first skipped line is the duplicate")
         self.assertEqual(mp._collector_answers('', {'/a'}).entries, [])
 
+    def test_collector_answers_every_path_while_ffmpeg_reads_its_stdin(self):
+        """macado's reread (step 757325) printed lines that answered no file
+        it was sent -- 'Heaing', 'wtch.v', 'watcmes/2/watch.v', each 'file
+        not found': ffmpeg inherited the collector's stdin, the path list,
+        and ate bytes of it.  The real collector script runs here with a
+        stand-in ffmpeg that drains its stdin; every path sent comes back
+        answered, none 'file not found'."""
+        with open(TOOL_SOURCE, 'r') as f:
+            src = f.read()
+        body = re.search(r"collector_script = f'''(.*?)'''", src, re.DOTALL)
+        assert body is not None, "collector_script not found"
+        with tempfile.TemporaryDirectory() as d:
+            ffmpeg = os.path.join(d, 'ffmpeg')
+            with open(ffmpeg, 'w') as f:
+                f.write('#!/bin/sh\ncat >/dev/null\necho "Duration: 00:00:01.00" >&2\n')
+            os.chmod(ffmpeg, 0o755)
+            media = os.path.join(d, 'a media file with a long enough name.mkv')
+            with open(media, 'w') as f:
+                f.write('x')
+            script = eval("f'''" + body.group(1) + "'''", {'repr': repr, 'ffmpeg_path': ffmpeg})
+            total = 500
+            paths = "".join(f"{media}\n" for _ in range(total))
+            r = subprocess.run([sys.executable, '-c', script], input=f"W00 {total}\n{paths}",
+                               capture_output=True, text=True, timeout=120)
+        answers = [json.loads(x) for x in r.stdout.splitlines() if x.strip()]
+        self.assertEqual(len(answers), total, r.stderr[-500:])
+        self.assertEqual([a for a in answers if a['path'] != media or 'error' in a], [])
+
     def test_collector_asks_ffprobe_for_show_entries(self):
         """The collector's ffprobe call read `-series_entries` -- a rename of
         "show" to "series" that reached a command-line option ffprobe does not

@@ -22471,7 +22471,9 @@ def _run_batch_metadata_collection() -> None:
     # Sequential collector script — parallelism is via multiple SSH workers
     # First stdin line = "worker_id total" (for progress reporting), rest = filepaths
     # Derives ffprobe path from ffmpeg path to collect per-stream video duration
-    # for cross-validation (detecting false-positive broken files)
+    # for cross-validation (detecting false-positive broken files).
+    # ffmpeg and ffprobe get stdin=DEVNULL: inherited, they would read the
+    # path list (ffmpeg reads its stdin for keys) and garble the next paths.
     collector_script = f'''import sys, json, subprocess, os, time, re
 from datetime import datetime
 ffmpeg = {repr(ffmpeg_path)}
@@ -22503,7 +22505,7 @@ for line in sys.stdin:
         disk_bytes = _st.st_blocks * 512 if hasattr(_st, "st_blocks") else None
         ext = os.path.splitext(fp)[1].lower()
         result = {{"path": fp, "n": n, "filesize": filesize, "disk_bytes": disk_bytes, "scanned_at": datetime.now().isoformat(), "file_type": ext[1:]}}
-        r = subprocess.run([ffmpeg, "-i", fp], capture_output=True, timeout=30)
+        r = subprocess.run([ffmpeg, "-i", fp], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         stderr_text = r.stderr.decode("utf-8", errors="replace")
         m = re.search(r"Duration: (\\d+):(\\d+):(\\d+\\.\\d+)", stderr_text)
         if not m:
@@ -22512,7 +22514,7 @@ for line in sys.stdin:
         result["container_duration"] = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1000
         if has_ffprobe:
             try:
-                p = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", fp], capture_output=True, timeout=30)
+                p = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", fp], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
                 vdur = p.stdout.decode().strip()
                 if vdur and vdur != "N/A":
                     result["video_duration"] = float(vdur) * 1000
@@ -22520,7 +22522,7 @@ for line in sys.stdin:
                 pass
         if "video_duration" not in result:
             try:
-                ep = subprocess.run([ffmpeg, "-sseof", "-3", "-i", fp, "-f", "null", "-"], capture_output=True, timeout=60)
+                ep = subprocess.run([ffmpeg, "-sseof", "-3", "-i", fp, "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
                 result["file_ends_cleanly"] = (ep.returncode == 0)
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -22751,7 +22753,7 @@ for line in sys.stdin:
         # Detect files that were sent to this worker but got no result back
         missing_files = partition_files - responded_files
         if missing_files:
-            print(f"  ⚠ {len(missing_files)} file(s) lost from W{worker_id:02d} (SSH connection dropped: {worker_error})", flush=True)
+            print(f"  ⚠ {len(missing_files)} file(s) got no answer from W{worker_id:02d} [{worker_error}]", flush=True)
             for filepath in sorted(missing_files):
                 no_response_count += 1
                 targets = filepath_lookup.get(filepath, [])
@@ -22765,7 +22767,7 @@ for line in sys.stdin:
                         'library': display_title,
                     })
 
-    # Retry files lost to SSH connection drops
+    # Retry the files that got no answer
     global SSH_RETRY_DELAYS
     all_lost_files: list[str] = []
     for worker_id in sorted(worker_results.keys()):
