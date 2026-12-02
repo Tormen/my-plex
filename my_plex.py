@@ -80,8 +80,8 @@ from __future__ import annotations
 # it>-g<short sha>), both written by `--stamp-version go`.  They answer at
 # runtime on a machine with no git and no checkout.  Empty = unstamped.
 # ---------------------------------------------------------------------------
-SCRIPT_VERSION = "v3"
-SCRIPT_COMMIT  = "670ab44"
+SCRIPT_VERSION = "v4"
+SCRIPT_COMMIT  = "a16da3b"
 SCRIPT_RELEASE = "v3-261-g670ab44"
 SCRIPT_COPYRIGHT = "Copyright (C) 2026 Tormen <tormen@mail.ch>"
 SCRIPT_LICENSE_SHORT = "GPL-3.0-or-later (copyleft)"
