@@ -9622,6 +9622,47 @@ def _atomic_pickle_dump(path: str, data: object) -> None:
         raise
 
 
+def _resumable_checkpoint(partial_file: str, cache_file: str) -> dict[str, Any] | None:
+    """The checkpoint an interrupted --update-cache left, when resuming it
+    loses nothing; else None, and the update starts from the cache.
+
+    Resuming puts every library the checkpoint lists as completed back to
+    the moment it was taken, so a checkpoint the cache was written after
+    would drop every change saved since: a --reencode --resolve's renames
+    went that way, and the next run planned from paths no longer on disk.
+    Such a checkpoint, and one that cannot be read, is removed (it is the
+    tool's own temp file, rebuilt by the next checkpoint)."""
+    try:
+        partial_ns = os.stat(partial_file).st_mtime_ns
+    except FileNotFoundError:
+        return None
+    try:
+        cache_ns: int | None = os.stat(cache_file).st_mtime_ns
+    except FileNotFoundError:
+        cache_ns = None     # a --force-plex rebuild moved the cache aside
+    reason = ''
+    data: dict[str, Any] | None = None
+    if cache_ns is not None and cache_ns >= partial_ns:
+        def stamp(ns: int) -> str:
+            return datetime.fromtimestamp(ns / 1e9).strftime('%Y-%m-%d %H:%M:%S')
+        reason = f"it is older than the cache ({stamp(partial_ns)} <= {stamp(cache_ns)})"
+    else:
+        try:
+            with open(partial_file, 'rb') as f:
+                data = pickle.load(f)
+        except Exception as e:  # pickle.load of a damaged file raises any exception (pickle's own docs)
+            reason = f"it cannot be read: {e}"
+    if data is None:
+        print(f"Partial cache {partial_file} not resumed -- {reason}; removed, updating from the cache")
+        try:
+            os.remove(partial_file)
+        except FileNotFoundError:
+            pass
+        return None
+    print(f"Found partial cache from interrupted rebuild: {partial_file}")
+    return data
+
+
 def update_and_save_cache(obj_dict: dict[str, Any]) -> None:
     global CACHE, CACHE_FILE, LOCK_FILE, FORCE_CACHE_UPDATE, READ_ONLY_MODE, OFFLINE
 
@@ -26628,26 +26669,13 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
             # Check if there's a partial cache from an interrupted rebuild
             # Resume from it unless --force-plex was specified
-            elif os.path.exists(partial_cache_file):
-                print(f"Found partial cache from interrupted rebuild: {partial_cache_file}")
-                try:
-                    with open(partial_cache_file, 'rb') as f:
-                        partial_cache = pickle.load(f)
-                    load_media_cache(partial_cache)
-                    PLEX_Media.items_processed = partial_cache.get('items_processed', 0)
-                    PLEX_Media.completed_libraries = partial_cache.get('completed_libraries', set())
-                    PLEX_Media.library_timings = partial_cache.get('library_timings', {})
-                    completed_count = len(PLEX_Media.completed_libraries)
-                    print(f"Resuming from checkpoint: {PLEX_Media.items_processed} media files, {len(PLEX_Media.OBJ_BY_ID)} unique objects, {completed_count} libraries completed")
-                except Exception as e:  # pickle.load of a damaged file raises any exception (pickle's own docs)
-                    print(f"Failed to load partial cache: {e}, starting fresh...")
-                    PLEX_Media.OBJ_BY_ID = {}
-                    PLEX_Media.OBJ_BY_MOVIE = {}
-                    PLEX_Media.OBJ_BY_SERIES = {}
-                    PLEX_Media.OBJ_BY_SERIES_EPISODES = {}
-                    PLEX_Media.OBJ_BY_SERIES_SCRAPED = {}
-                    PLEX_Media.items_processed = 0
-                    PLEX_Media.completed_libraries = set()
+            elif (partial_cache := _resumable_checkpoint(partial_cache_file, CACHE_FILE)) is not None:
+                load_media_cache(partial_cache)
+                PLEX_Media.items_processed = partial_cache.get('items_processed', 0)
+                PLEX_Media.completed_libraries = partial_cache.get('completed_libraries', set())
+                PLEX_Media.library_timings = partial_cache.get('library_timings', {})
+                completed_count = len(PLEX_Media.completed_libraries)
+                print(f"Resuming from checkpoint: {PLEX_Media.items_processed} media files, {len(PLEX_Media.OBJ_BY_ID)} unique objects, {completed_count} libraries completed")
 
             # INCREMENTAL UPDATE MODE (default): Load existing cache and add missing items
             else:

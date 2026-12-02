@@ -128,7 +128,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Cache-first design** — all read commands work offline from pickle cache
 - **Direct database access** via SSH — 60x faster than Plex API for bulk operations
 - **Incremental updates** — only refreshes changed libraries
-- **Checkpoint/resume** — cache updates survive interruptions
+- **Checkpoint/resume** — cache updates survive interruptions; a checkpoint older than the cache (something saved the cache after it) is removed, not resumed, and the update starts from the cache
 - **Library locations cached** — root paths stored for offline directory operations
 
 ### Search & Info

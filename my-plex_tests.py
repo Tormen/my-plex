@@ -14881,6 +14881,81 @@ class TestTrashNotRemove(unittest.TestCase):
                       "removing an emptied subdirectory is exactly what RMDIR is for")
 
 
+class TestStaleCheckpointIsNotResumed(unittest.TestCase):
+    """--update-cache resumes an interrupted rebuild's checkpoint only when
+    nothing saved the cache after it.
+
+    The real case (ada, 2026-12-02): a cache.pkl.partial left by a rebuild
+    interrupted on Dec 1 at 01:10 was resumed by the --sort-new refresh on
+    Dec 2 at 00:58, after the Dec 1 --reencode --resolve had saved its renames
+    into cache.pkl.  Resuming put series.en back to 01:10, so the 01:00
+    --reencode planned 21 files from '[reencode]' paths no longer on disk."""
+
+    PARTIAL_AT = _dt.datetime(2026, 12, 1, 1, 10)       # the interrupted rebuild
+    CACHE_AT = _dt.datetime(2026, 12, 1, 7, 12)         # the reencode's renames saved
+
+    def _files(self, d: str, partial_at: _dt.datetime, cache_at: _dt.datetime | None) -> tuple[str, str]:
+        partial = os.path.join(d, 'cache.pkl.partial')
+        cache = os.path.join(d, 'cache.pkl')
+        with open(partial, 'wb') as f:
+            pickle.dump({'obj_by_id': {'Episode:115860': {'filepath': 's01 E05 [reencode].mkv'}},
+                         'completed_libraries': {'series.en'}}, f)
+        ns = int(partial_at.timestamp()) * 10**9
+        os.utime(partial, ns=(ns, ns))
+        if cache_at is not None:
+            with open(cache, 'wb') as f:
+                pickle.dump({}, f)
+            ns = int(cache_at.timestamp()) * 10**9
+            os.utime(cache, ns=(ns, ns))
+        return partial, cache
+
+    def _resume(self, partial: str, cache: str) -> tuple[Any, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            data = _main_module()._resumable_checkpoint(partial, cache)
+        return data, out.getvalue()
+
+    def test_a_checkpoint_older_than_the_cache_is_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            partial, cache = self._files(d, self.PARTIAL_AT, self.CACHE_AT)
+            data, out = self._resume(partial, cache)
+            self.assertIsNone(data, "a checkpoint older than the cache was resumed: "
+                                    "it would undo every change saved since")
+            self.assertFalse(os.path.exists(partial), "the stale checkpoint was left for the next run")
+            self.assertIn("not resumed -- it is older than the cache "
+                          "(2026-12-01 01:10:00 <= 2026-12-01 07:12:00)", out)
+
+    def test_a_checkpoint_newer_than_the_cache_is_resumed(self):
+        with tempfile.TemporaryDirectory() as d:
+            partial, cache = self._files(d, self.CACHE_AT, self.PARTIAL_AT)
+            data, out = self._resume(partial, cache)
+            self.assertIsNotNone(data)
+            self.assertEqual(data['completed_libraries'], {'series.en'})
+            self.assertIn("Found partial cache from interrupted rebuild", out)
+
+    def test_a_checkpoint_without_a_cache_is_resumed(self):
+        """--force-plex moves the cache aside: its own checkpoint must resume."""
+        with tempfile.TemporaryDirectory() as d:
+            partial, cache = self._files(d, self.PARTIAL_AT, None)
+            data, _ = self._resume(partial, cache)
+            self.assertIsNotNone(data)
+
+    def test_an_unreadable_checkpoint_is_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            partial, cache = self._files(d, self.CACHE_AT, self.PARTIAL_AT)
+            with open(partial, 'wb') as f:
+                f.write(b'not a pickle')
+            data, out = self._resume(partial, cache)
+            self.assertIsNone(data)
+            self.assertFalse(os.path.exists(partial))
+            self.assertIn("not resumed -- it cannot be read", out)
+
+    def test_init_resumes_only_through_the_check(self):
+        src = io.open(TOOL_SOURCE, encoding='utf-8').read()
+        self.assertIn("_resumable_checkpoint(partial_cache_file, CACHE_FILE)", src)
+        self.assertNotIn("elif os.path.exists(partial_cache_file):", src)
+
+
 class TestAtomicPickleWrites(unittest.TestCase):
     """Every pickle written to a FILE goes through _atomic_pickle_dump.
 
@@ -21377,7 +21452,7 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
-    'cache':      [TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
+    'cache':      [TestStaleCheckpointIsNotResumed, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,
