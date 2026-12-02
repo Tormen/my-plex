@@ -19306,9 +19306,11 @@ def _maybe_refresh_cache_for_state_changing_command(label: str = '') -> bool:
     Three-stage gate, cheap → expensive:
       1. OFFLINE / READ_ONLY_MODE / no PLEX_DB → skip entirely.
       2. Cache pickle mtime < 30 s → skip (assumed fresh).
-      3. SQLite query of Plex DB section scanned_at; compare to
-         CACHE['library_stats']['updatedAt'].  If every library matches
-         → skip.  Otherwise → run update_cache_for_library(None).
+      3. SQLite query of Plex DB section updated_at; compare to
+         CACHE['library_stats']['plexUpdatedAt'], the same epoch as
+         --update-cache last read it, for each library the cache holds.
+         If every one matches → skip.  Otherwise → run
+         update_cache_for_library(None).
 
     Returns True if a refresh ran, False if skipped.  All errors degrade
     to "skip with a warning" so a misconfigured Plex DB never blocks a
@@ -19330,27 +19332,28 @@ def _maybe_refresh_cache_for_state_changing_command(label: str = '') -> bool:
                 return False
     except OSError:
         pass
-    # Stage 2: Plex DB scanned_at delta check
+    # Stage 2: Plex DB updated_at delta check.  plexUpdatedAt is Plex's own
+    # updated_at, kept as an epoch int by --update-cache; updatedAt is not
+    # comparable (it is the cache's write time, set past Plex's on purpose).
+    # A library the cache does not hold (one --update-cache skips) is no change.
     rows: list[tuple[str, ...]] = query_plex_database(
-        "SELECT name, scanned_at FROM library_sections",
+        "SELECT name, updated_at FROM library_sections",
         mode='rows'
     ) or []
     library_stats: dict[str, Any] = CACHE.get('library_stats') or {}
-    cached_ua: dict[str, object] = library_stats.get('updatedAt') or {}    # per library: a unix int or a datetime
+    cached_plex_ua: dict[str, object] = library_stats.get('plexUpdatedAt') or {}
     changed: list[str] = []
     for row in rows:
         try:
             _name = row[0]
-            _scan = row[1]
+            _plex_ua = row[1]
         except (IndexError, AttributeError):
             continue
-        _cached = cached_ua.get(_name)
-        # Plex's scanned_at is a string ISO timestamp; CACHE's updatedAt
-        # is a unix int or datetime — compare as strings for robustness.
-        if str(_cached) != str(_scan):
+        if (_name in cached_plex_ua
+                and _plex_dt_to_epoch(cached_plex_ua[_name]) != int(_plex_ua or 0)):
             changed.append(_name)
     if not changed:
-        if DBG: print(f"{DBGPFX}auto-refresh skipped: all {len(rows)} libraries' scanned_at match cache")
+        if DBG: print(f"{DBGPFX}auto-refresh skipped: the {len(cached_plex_ua)} cached libraries' updated_at match Plex's")
         return False
     # Stage 3: real work
     prefix = f"  [auto-refresh{(' for ' + label) if label else ''}]"

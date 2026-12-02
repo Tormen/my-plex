@@ -18031,6 +18031,49 @@ class TestPlexDbPathRequired(unittest.TestCase):
         finally:
             mod.PLEX_DB_PATH, mod.CACHE_FILE, mod.OFFLINE, mod.READ_ONLY_MODE = saved
 
+    def _auto_refresh_with(self, plex_rows: list[tuple[str, ...]]) -> tuple[bool, list[Any]]:
+        """Run the auto-refresh against ada's real cache stamps of
+        2026-12-02 (updatedAt the cache's own write time, a datetime;
+        plexUpdatedAt Plex's updated_at, an epoch) and the given Plex rows,
+        as sqlite3 -csv hands them over: strings."""
+        mod = _main_module()
+        saved = (mod.PLEX_DB_PATH, mod.CACHE_FILE, mod.OFFLINE, mod.READ_ONLY_MODE,
+                 mod.CACHE, mod.query_plex_database, mod.update_cache_for_library)
+        refreshed: list[Any] = []
+        mod.PLEX_DB_PATH, mod.CACHE_FILE = '/plex.db', os.path.join(self.d, 'no-cache.pkl')
+        mod.OFFLINE = mod.READ_ONLY_MODE = False
+        written = _dt.datetime(2026, 12, 2, 0, 59, 6)
+        mod.CACHE = {'library_stats': {
+            'updatedAt': {'series.en': written, ',unsorted': written},
+            'plexUpdatedAt': {'series.en': 1796083471, ',unsorted': 1796156339}}}
+        def _rows(query: str, mode: str = 'rows') -> list[tuple[str, ...]]:
+            return plex_rows
+        def _refresh(name: str | None) -> None:
+            refreshed.append(name)
+        mod.query_plex_database = _rows
+        mod.update_cache_for_library = _refresh
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ran = mod._maybe_refresh_cache_for_state_changing_command('--sort-new')
+        finally:
+            (mod.PLEX_DB_PATH, mod.CACHE_FILE, mod.OFFLINE, mod.READ_ONLY_MODE,
+             mod.CACHE, mod.query_plex_database, mod.update_cache_for_library) = saved
+        return ran, refreshed
+
+    def test_the_auto_refresh_skips_when_plex_has_not_changed(self):
+        """It compared str(updatedAt) -- '2026-12-02 00:59:06' -- with Plex's
+        scanned_at '1796169260': never equal, so every --sort-new and --mv
+        ran a full --update-cache.  'Music' is a library the cache does not
+        hold (--update-cache skips it): no change either."""
+        ran, refreshed = self._auto_refresh_with([
+            ('series.en', '1796083471'), (',unsorted', '1796156339'), ('Music', '1796189051')])
+        self.assertEqual((ran, refreshed), (False, []))
+
+    def test_the_auto_refresh_runs_when_plex_has_changed(self):
+        ran, refreshed = self._auto_refresh_with([
+            ('series.en', '1796170151'), (',unsorted', '1796156339')])
+        self.assertEqual((ran, refreshed), (True, [None]))
+
     def test_a_cache_command_does_not_ask_for_it(self):
         with open(_fixture_conf()) as f:
             fixture = f.read()
