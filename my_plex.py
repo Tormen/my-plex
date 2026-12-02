@@ -6103,10 +6103,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("THE NIGHTLY JOB: `my-plex --install`, as root on the Plex server, writes")
             print("  and loads the LaunchDaemon REENCODE_DAEMON_LABEL, starting")
-            print("  `--reencode --resolve --yes -Q` at every time REENCODE_SCHEDULE expands")
+            print("  `--reencode --resolve --yes` at every time REENCODE_SCHEDULE expands")
             print("  to, at background priority -- through REENCODE_LAUNCHER, a launcher with")
             print("  Full Disk Access that becomes RUN_AS_USER, when it is set; else my-plex as")
-            print("  RUN_AS_USER.  See --help install.")
+            print("  RUN_AS_USER.  Each run's output appends to RUN_AS_USER's")
+            print("  ~/.my-plex/logs/reencode.launchd.log.  See --help install.")
             print()
             print("CONFIG (in my-plex.conf):")
             print(f"  # Threshold — set ONE or BOTH keys (lower wins if both given):")
@@ -8496,21 +8497,29 @@ def reencode_daemon_plist(user: str, named: "str | None") -> "dict[str, Any]":
     REENCODE_LAUNCHER (it becomes the user itself) or my-plex as USER, at
     every time REENCODE_SCHEDULE expands to, at background priority.  Its
     PATH is this run's: a LaunchDaemon's own finds neither my-handbrake nor
-    ffprobe."""
+    ffprobe.  Every run's stdout and stderr append to USER's
+    ~/.my-plex/logs/reencode.launchd.log, beside each run's .json and
+    .handbrake.log, so a failed night's planning can be read afterwards --
+    hence no -Q: it would send that planning to /dev/null, and launchd
+    mails nothing it could spare."""
     import pwd
     program = REENCODE_LAUNCHER or _boot.LAUNCHER
+    home = pwd.getpwnam(user).pw_dir
+    log = os.path.join(home, '.my-plex', 'logs', 'reencode.launchd.log')
     env = {'PATH': os.environ.get('PATH') or '/usr/bin:/bin:/usr/sbin:/sbin'}
     plist: dict[str, Any] = {
         'Label': REENCODE_DAEMON_LABEL,
         'ProgramArguments': [program, *(['--config', os.path.abspath(named)] if named else []),
-                             '--reencode', '--resolve', '--yes', '-Q'],
+                             '--reencode', '--resolve', '--yes'],
         'StartCalendarInterval': launchd_intervals(parse_cron(REENCODE_SCHEDULE)),
         'ProcessType': 'Background',
         'EnvironmentVariables': env,
+        'StandardOutPath': log,
+        'StandardErrorPath': log,
     }
     if not REENCODE_LAUNCHER:
         plist['UserName'] = user
-        env['HOME'] = pwd.getpwnam(user).pw_dir
+        env['HOME'] = home
     return plist
 
 

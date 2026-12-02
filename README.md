@@ -240,10 +240,11 @@ $ my-plex --reencode --resolve --yes
 
 **The nightly job.** `my-plex --install`, as root on the Plex server, also
 writes and loads the LaunchDaemon `REENCODE_DAEMON_LABEL`: it starts
-`my-plex --reencode --resolve --yes -Q` at every time `REENCODE_SCHEDULE`
+`my-plex --reencode --resolve --yes` at every time `REENCODE_SCHEDULE`
 expands to (launchd has no cron syntax: one `StartCalendarInterval` entry
 each), with `ProcessType Background`, so it gives way to Plex and everything
-else. Media on an external volume need Full Disk Access, which a launcher
+else. Each run's output, stdout and stderr, appends to
+`~/.my-plex/logs/reencode.launchd.log` of `RUN_AS_USER`. Media on an external volume need Full Disk Access, which a launcher
 holds -- e.g. one built by `my-fda create` to run my-plex as `RUN_AS_USER`,
 granted by `my-fda add`: name it in `REENCODE_LAUNCHER` and the LaunchDaemon starts it,
 as root, and it becomes the user. Unset, the LaunchDaemon starts my-plex as

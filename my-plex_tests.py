@@ -20549,13 +20549,27 @@ class TestReencodeResolve(unittest.TestCase):
         self.m.REENCODE_LAUNCHER = ''
         plain = self.m.reencode_daemon_plist(user, None)
         self.assertEqual(plain['UserName'], user)
-        self.assertEqual(plain['ProgramArguments'][1:], ['--reencode', '--resolve', '--yes', '-Q'])
+        self.assertEqual(plain['ProgramArguments'][1:], ['--reencode', '--resolve', '--yes'])
         self.assertEqual(plain['ProcessType'], 'Background')
         self.assertEqual(len(plain['StartCalendarInterval']), 5)
         self.m.REENCODE_LAUNCHER = '/Library/PrivilegedHelperTools/fda-x'
         fda = self.m.reencode_daemon_plist(user, None)
         self.assertNotIn('UserName', fda, "a launcher that drops to the user must start as root")
         self.assertEqual(fda['ProgramArguments'][0], '/Library/PrivilegedHelperTools/fda-x')
+
+    def test_the_LaunchDaemon_keeps_each_runs_output_in_my_plexs_log_folder(self):
+        """ada's job (2026-12-01): the FDA launcher, `--reencode --resolve --yes
+        -Q`, no StandardOutPath -- the night's planning went nowhere."""
+        import getpass
+        import pwd
+        user = getpass.getuser()
+        log = os.path.join(pwd.getpwnam(user).pw_dir, '.my-plex', 'logs', 'reencode.launchd.log')
+        self.m.REENCODE_SCHEDULE = '0 1 * * *'
+        for launcher in ('/Library/PrivilegedHelperTools/my-fda-my-plex-reencode', ''):
+            self.m.REENCODE_LAUNCHER = launcher
+            plist = self.m.reencode_daemon_plist(user, None)
+            self.assertEqual((plist.get('StandardOutPath'), plist.get('StandardErrorPath')), (log, log), launcher)
+            self.assertNotIn('-Q', plist['ProgramArguments'], "-Q sends the planning to /dev/null")
 
 
 _LAUNCHCTL_STUB = r'''#!/bin/dash
