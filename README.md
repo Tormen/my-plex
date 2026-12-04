@@ -12,7 +12,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **List libraries** (`--list`, `--libraries`) with supported/unsupported status
 - **List media** across all libraries with flexible filtering (by type, language, watch status, labels)
 - **Filter tokens** — intuitive shorthand: `watched:no rating>7 genre` (bare field names add display columns without filtering)
-- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00194) instead of being ignored.
+- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00195) instead of being ignored.
 - **Column hiding** — `-field` removes columns: `my-plex lib1 -file` hides FILEPATH
 - **Filter + hide** — `-field:value` filters AND hides the column: `my-plex lib1 -genre:comedy` filters by comedy without showing the GENRE column
 - **External ID URLs** — bare `imdb` / `tmdb` / `tvdb` tokens add a clickable URL column to each row (episodes inherit IDs from their parent series)
@@ -115,7 +115,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - **PURE `type:` semantics** (v1.20) — `type:series` returns ONLY Series Plex objects, `type:season` ONLY Seasons, `type:episode` ONLY Episodes, `type:movie` ONLY Movies. No auto-expansion. For action commands needing file-owners, use `type:episode` (or pass an explicit `Series:NNN`/`Season:NNN` cache key, which auto-expands as before).
   - `--unrecognized` / `--alien` (v1.11) — list top-level entries in each library rootpath that Plex DB does NOT have a `media_part` for. Catches download leftovers (`.tmp`/`.part`), folders Plex couldn't match (wrong agent, name confusion), or content dropped at a library root that Plex never indexed. Particularly useful in Movie libraries that accidentally contain Series-shaped folders (`show.s01e0X.*` patterns) which Plex's movie matcher rejected. Detection rule: Plex DB authoritative (queries `media_parts.file`). Also integrated into `--problems`. Synonym: `--alien`.
   - **SCOPE is universal** (v1.9 → v2.0) — there is ONE scope syntax in my-plex, used identically by every SCOPE-taking command (`--list`, `--mv-to`, `--remux`, `--plex2disk`, `--disk2plex`, `--rename`, `--renumber`, `--reencode`, `--broken`, `--unmatched`, `--unsorted`, `--mismatched`, `--missing`, `--problems`, `--unrecognized` — and any future verb). SCOPE can be a library name (a bare word that names a library in the cache, unless it is a type shortcut — `movie`, `movies`, `series`, `show`, `shows` — `watched` / `unwatched` or a field name such as `title` or `year`: then write `library:NAME`; any other bare word is a title search), cache key, full filepath, title search, or filter expression (`type:series`, `layout:series`, `lang:fr`, `country:france`, `original_lang:de`, `year>2020`, `bitrate>2`, etc.). Multiple tokens **AND-combine**: e.g. `my-plex --mv-to lib4 lib1 original_lang:fr` resolves to "every originally-French movie currently in `lib1`" and moves them. Write your query once, plug it into the verb. See `my-plex --help scope`.
-  - **Original-language backfill** (v1.8; folded into `--update-cache` in v3) — the tail of every `--update-cache` fills the `original_language` field on cached Movies / Series from the TMDB API, when `TMDB_API_KEY` is set; without the key it is skipped silently. The backfill powers the `original_lang:` / `originallang:` / `original_language:` filter tokens, which distinguish "in French audio (possibly dubbed)" from "originally in French" — e.g. an Italian movie dubbed to French has `audio_languages=['fr']` but `original_language='it'`. Companion token `country:` (no backfill needed; data already in cache) accepts ISO 3166-1 alpha-2 codes (`country:fr`) AND English names (`country:france`, `country:united_states`). Language tokens accept ISO 639-1 codes (`original_lang:fr`) AND English names (`originallang:french`). Use `--help original-languages` for details.
+  - **Original-language backfill** (v1.8; folded into `--update-cache` in v3) — the tail of every `--update-cache` fills the `original_language` field on cached Movies / Series from the TMDB API, when `TMDB_API_KEY` is set; without the key it is skipped silently. Each item is fetched once: the value stays in the cache while Plex keeps the item matched to the same TMDB id, and is fetched again after a rematch to another. The backfill powers the `original_lang:` / `originallang:` / `original_language:` filter tokens, which distinguish "in French audio (possibly dubbed)" from "originally in French" — e.g. an Italian movie dubbed to French has `audio_languages=['fr']` but `original_language='it'`. Companion token `country:` (no backfill needed; data already in cache) accepts ISO 3166-1 alpha-2 codes (`country:fr`) AND English names (`country:france`, `country:united_states`). Language tokens accept ISO 639-1 codes (`original_lang:fr`) AND English names (`originallang:french`). Use `--help original-languages` for details.
   - `--mv-to` / `--move-to` — move Plex media to another library. Usage: `--mv-to DEST_LIB [SCOPE]`; the `-to` suffix says the FIRST argument is the destination. Accepts every Plex type in the cache: **whole Series** (`Series:NNN` → expands to all seasons + episodes), **whole Season** (`Season:NNN` → expands to all its episodes), **single Episode** (`Episode:NNN`), **Movie** (`Movie:NNN` — all versions), **whole library** (library name), title search, full filepath, or omitted = global (every Movie / Episode currently in another library). Sibling files (`.nfo`, `.srt`, posters, …) move alongside the main video files. Duplicate detection in DEST_LIB by (Plex title + originalTitle + year) — interactive prompt with `[s]kip / [o]verwrite / [S]kip-all / [O]verwrite-all / [q]uit`, or `--force` to auto-overwrite. Default: PREVIEW only; `--yes` commits. After moving, triggers Plex library scans on source AND destination so Plex re-indexes the files (Plex assigns new IDs for cross-library moves; run `--update-cache` afterwards to repopulate cache).
 - **4 scopes**: media files, movie directories, series directories, season directories
 - **Python expressions** for marker values — fully configurable, no hardcoded labels
@@ -129,6 +129,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Direct database access** via SSH — 60x faster than Plex API for bulk operations
 - **Incremental updates** — only refreshes changed libraries
 - **Checkpoint/resume** — cache updates survive interruptions; a checkpoint older than the cache (something saved the cache after it) is removed, not resumed, and the update starts from the cache
+- **Lock-free reads** — only a command that writes the cache takes its lock (`LOCK_FILE`); reading needs nothing writable, since every write of the cache is a temp file and a rename, so `--info` and every list work where `~/.my-plex` is read-only
 - **Library locations cached** — root paths stored for offline directory operations
 
 ### Search & Info
@@ -222,8 +223,10 @@ folders of the files it encodes, where no process has the file open
 checked `.DONE.mkv` is handled as above; the original was never touched, keeps
 its label, and is encoded again from the start. SIGTERM -- a restart, a
 `launchctl` stop -- stops the encode: the temp file is trashed, the original
-kept with its label, a record logged (`stopped: SIGTERM`), exit 143. No new file starts while a `Plex Transcoder`
-runs (it looks again every 5 minutes). Each finished file records its speed
+kept with its label, a record logged (`stopped: SIGTERM`), exit 143. No new file starts while Plex transcodes a
+stream or download -- Plex's own background loudness and intro/credits
+detection jobs are ignored (it looks again every 5 minutes, naming the PID and
+what it transcodes). Each finished file records its speed
 in `~/.my-plex/reencode-speed.json`, which `--try` and the window-end log
 line use; only failed files send a mail at the end through `MAIL_CMD`
 (`my-mail warn "<SUBJECT>"`, the body on stdin). `--test-mail` sends one mail
@@ -236,7 +239,7 @@ $ my-plex --reencode --resolve --yes
 >>> Episode:63767 Season 01/une.serie.s01e01 [reencode].mkv  (1.4 GB, 44:02)
     > done in 10:51 -- 1.4 GB -> 610 MB; checked: duration 44:02 = 44:02, ends cleanly
     > renamed: une.serie.s01e01.mkv; original trashed; folder label removed: Une Serie (moved onto 1 file(s) not encoded yet)
-    > waiting: Plex is transcoding (Plex Transcoder pid 4711) -- next look 21:15
+    > waiting: Plex is transcoding (Plex Transcoder pid 4711, stream: une.serie.s01e01.mkv) -- next look 21:15
 ...
 >>> SUMMARY: 3 encoded (12.7 GB -> 5.45 GB)
     > log: ~/.my-plex/logs/reencode_resolve_20261115_183000.json
@@ -248,7 +251,12 @@ writes and loads the LaunchDaemon `REENCODE_DAEMON_LABEL`: it starts
 expands to (launchd has no cron syntax: one `StartCalendarInterval` entry
 each), with `ProcessType Background`, so it gives way to Plex and everything
 else. Each run's output, stdout and stderr, appends to
-`~/.my-plex/logs/reencode.launchd.log` of `RUN_AS_USER`. Media on an external volume need Full Disk Access, which a launcher
+`~/.my-plex/logs/reencode.launchd.log` of `RUN_AS_USER`, each run opening with
+`>>> --reencode --resolve <date time>, my-plex <version>`. launchd opens that
+file as root, so a file it creates is root's and the user can neither trash
+nor truncate it: `--install`'s user half makes it `RUN_AS_USER`'s -- creates it
+first, or copies one found someone else's into a file of the user's, renamed
+over it. Media on an external volume need Full Disk Access, which a launcher
 holds -- e.g. one built by `my-fda create` to run my-plex as `RUN_AS_USER`,
 granted by `my-fda add`: name it in `REENCODE_LAUNCHER` and the LaunchDaemon starts it,
 as root, and it becomes the user. Unset, the LaunchDaemon starts my-plex as
@@ -887,21 +895,24 @@ file's header, with its reason.
 ## Version and release
 
 ```bash
-my-plex --version              # v2.69 (build 1a2b3c4d5e6f, from commit 325612a)
+my-plex --version              # v4 (commit a16da3b, build 1a2b3c4d5e6f)
 my-plex --stamp-version        # analyze: what would be stamped
 my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 ```
 
+- A release is a number: `my-rollout release py/my-plex` sets `SCRIPT_VERSION`
+  and stamps `SCRIPT_COMMIT`, the commit the release builds on, in one commit.
+  `--version` names that pair; a tag is the user's and changes nothing in it.
+- A checkout whose git holds `SCRIPT_COMMIT` counts the commits to the three
+  files past the release: `v4+3 (commit a16da3b, 3 commit(s) past the v4
+  release, unreleased, build ...)`. A copy anywhere else is the release it names.
 - The **build id** is a hash of the launcher `my-plex`, `my_plex_boot.py` and
   `my_plex.py` together, so two installs that differ in any of them never
   report the same `--version`; compare installs by diffing it.
-- `SCRIPT_COMMIT` names the commit the file was released from. It lags HEAD
-  by one, because the stamp amends HEAD and a commit cannot contain its own sha.
-- Release order: commit, `--stamp-version go`, push. The stamp refuses a
-  commit that is already pushed, a HEAD that touches none of the three files,
-  anything staged, or uncommitted edits to any of the three.
-- A tagged version number is never reused: once HEAD has moved past the tag
-  for `SCRIPT_VERSION`, bump it (`my-plex --run-tests version` enforces this).
+- `--stamp-version go` re-stamps `SCRIPT_COMMIT` alone by amending HEAD, so its
+  sha lags HEAD by one. It refuses a commit that is already pushed, a HEAD
+  that touches none of the three files, anything staged, or uncommitted edits
+  to any of the three.
 
 ## Learned
 

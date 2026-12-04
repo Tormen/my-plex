@@ -10910,6 +10910,65 @@ class TestOriginalLanguages(unittest.TestCase):
         self.assertIn("'originallang': 'ORIG-LANG'", src)
 
 
+class TestSeriesKeepsItsOriginalLanguage(unittest.TestCase):
+    """An incremental --update-cache keeps a Series' TMDB original_language
+    while its TMDB id is unchanged.
+
+    The real case (ada, reencode.launchd.log, 2026-12-03 and 2026-12-04 01:00):
+    each night's auto-refresh planned the same 278 Series for the TMDB
+    backfill, Balthazar (Series:35442, tmdb 84234, 'fr') first, and fetched
+    277 of them again: the Series rebuild replaced each cached record with a
+    fresh one that had no original_language."""
+
+    BALTHAZAR = 'Series:35442'
+
+    def setUp(self) -> None:
+        mp = _main_module()
+        self.mp = mp
+        pm = mp.PLEX_Media
+        for name in ('OBJ_BY_ID', 'OBJ_BY_LIBRARY', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_FILEPATH'):
+            self.addCleanup(setattr, pm, name, getattr(pm, name))
+            setattr(pm, name, {})
+        if hasattr(pm, 'library_server_ids'):
+            self.addCleanup(setattr, pm, 'library_server_ids', pm.library_server_ids)
+        pm.library_server_ids = {}
+        for name, value in (('FORCE_CACHE_UPDATE', True), ('FORCE_PLEXDATA', False), ('TMDB_API_KEY', 'test-token')):
+            self.addCleanup(setattr, mp, name, getattr(mp, name))
+            setattr(mp, name, value)
+
+    def _update(self, tmdb: str) -> dict[str, Any]:
+        """Cache Balthazar with 'fr' as the backfill left it, then run the
+        incremental Series rebuild on Plex's row for it."""
+        pm = self.mp.PLEX_Media
+        pm.OBJ_BY_ID[self.BALTHAZAR] = {
+            'file': '', 'files': {}, 'type': 'Series', 'type_str': 'Series',
+            'id': 35442, 'title': 'Balthazar', 'library': 'library1',
+            'external_ids': {'tmdb': '84234'}, 'guid': 'plex://show/balthazar',
+            'original_language': 'fr',
+        }
+        plex_rows = {35442: {'series_info': {'title': 'Balthazar', 'external_ids': {'tmdb': tmdb},
+                                             'guid': 'plex://show/balthazar'},
+                             'seasons': {}}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.mp._process_series_from_database(plex_rows, 'library1'))
+        return pm.OBJ_BY_ID[self.BALTHAZAR]
+
+    def test_an_unchanged_series_keeps_its_original_language(self):
+        record = self._update('84234')
+        self.assertEqual(record.get('original_language'), 'fr',
+                         "the Series rebuild dropped the TMDB backfill's value")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mp.cmd_original_languages(dry_run=True)
+        self.assertIn("nothing to backfill", out.getvalue())
+
+    def test_a_series_matched_to_another_tmdb_id_loses_it(self):
+        """A new TMDB match is another work: its language is fetched again."""
+        record = self._update('99999')
+        self.assertNotIn('original_language', record)
+        self.assertEqual(record['external_ids'], {'tmdb': '99999'})
+
+
 class TestUnmatchedResolve(unittest.TestCase):
     """v2.12-v2.15: --unmatched --resolve helpers — pure-Python primitives
     that don't need a Plex connection.  Exercised by importing the main
@@ -13018,33 +13077,102 @@ class TestVersionAndStamp(unittest.TestCase):
 
 
 class TestVersionNamesItsRelease(unittest.TestCase):
-    """SCRIPT_VERSION names the release these bytes are BASED on -- only a
-    release commit sets it.  Whether this build IS that release is git's
-    describe string, which --version prints; so what is checked here is that
-    the number still names the nearest tag."""
+    """A release is a NUMBER: `my-rollout release` sets SCRIPT_VERSION and
+    stamps SCRIPT_COMMIT, the commit the release builds on, in one commit.
+    --version names that release; a tag is the user's and says nothing here.
+    Only a checkout whose git holds SCRIPT_COMMIT can tell that the bytes
+    moved past the release, and then it counts the commits."""
 
-    def test_script_version_names_the_nearest_tag(self):
-        here = os.path.dirname(MAIN_SCRIPT)
+    GIT_ENV = TestVersionAndStamp.GIT_ENV
+    BUILD = r'build [0-9a-f]{12}'
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        self.env = dict(os.environ, **self.GIT_ENV)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def git(self, d: str, *a: str) -> str:
+        r = subprocess.run(['git', *a], cwd=d, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"git {' '.join(a)}: {r.stderr}")
+        return r.stdout.strip()
+
+    def stamp(self, d: str, version: str, commit: str):
+        """Write the release's two literals into the copy in `d`, as
+        `my-rollout release` writes them."""
+        path = os.path.join(d, 'my_plex.py')
+        with open(path) as f:
+            src = f.read()
+        src = re.sub(r'^SCRIPT_VERSION\s*=.*$', f'SCRIPT_VERSION = "{version}"', src, count=1, flags=re.M)
+        src = re.sub(r'^SCRIPT_COMMIT\s*=.*$', f'SCRIPT_COMMIT  = "{commit}"', src, count=1, flags=re.M)
+        with open(path, 'w') as f:
+            f.write(src)
+
+    def first_line(self, launcher: str) -> str:
+        r = subprocess.run([sys.executable, launcher, '--version'], cwd=self.root, env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()[0]
+
+    def test_a_released_copy_in_a_foreign_repo_names_its_release(self):
+        """The 2026-12-02 case on ada: the deployed copy (v4, SCRIPT_COMMIT
+        a16da3b) sits in a repo that is not my-plex's, with a v3 tag of its
+        own in reach.  It printed 'my-plex v4+261 (v3-261-g670ab44: 261
+        commit(s) past v3, unreleased, ...)' -- the stale stamp of a release
+        it was not.  It is v4, released from a16da3b."""
+        d = os.path.join(self.root, 'global')
+        launcher = _tool_copy(os.path.join(d, 'bin'))
+        self.stamp(os.path.join(d, 'bin'), 'v4', 'a16da3b')
+        self.git(self.root, 'init', '-q', '-b', 'main', d)
+        self.git(d, 'add', '.'); self.git(d, 'commit', '-q', '-m', 'copies')
+        self.git(d, 'tag', 'v3')
+        line = self.first_line(launcher)
+        self.assertRegex(line, rf'^my-plex v4 \(commit a16da3b, {self.BUILD}\)$')
+
+    def test_a_released_copy_outside_any_repo_names_its_release(self):
+        launcher = _tool_copy(os.path.join(self.root, 'bin'))
+        self.stamp(os.path.join(self.root, 'bin'), 'v4', 'a16da3b')
+        self.assertRegex(self.first_line(launcher), rf'^my-plex v4 \(commit a16da3b, {self.BUILD}\)$')
+
+    def test_a_checkout_counts_its_commits_past_the_release_never_the_tag(self):
+        """my-plex's own checkout, 2026-12-02: tag v3, no v4 tag, 'release v4'
+        on top of a16da3b -- it printed 'v4+301 (... past v3, unreleased)'.
+        At the release it is v4; one commit to the tool later it is v4+1,
+        and a commit beside the tool counts for nothing."""
+        work = os.path.join(self.root, 'work')
+        self.git(self.root, 'init', '-q', '-b', 'main', work)
+        launcher = _tool_copy(work)
+        self.stamp(work, 'v3', '')
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'v3')
+        self.git(work, 'tag', 'v3')
+        with open(os.path.join(work, 'my_plex_boot.py'), 'a') as f:
+            f.write('\n# work after v3\n')
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'work')
+        base = self.git(work, 'rev-parse', '--short', 'HEAD')
+        self.stamp(work, 'v4', base)
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'release v4')
+        self.assertRegex(self.first_line(launcher), rf'^my-plex v4 \(commit {base}, {self.BUILD}\)$')
+
+        with open(os.path.join(work, 'TODO.local.md'), 'w') as f:
+            f.write('- OPEN something\n')
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'todo')
+        self.assertRegex(self.first_line(launcher), rf'^my-plex v4 \(commit {base}, {self.BUILD}\)$')
+
+        with open(os.path.join(work, 'my_plex.py'), 'a') as f:
+            f.write('\n# a change after the release\n')
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'after')
+        self.assertRegex(self.first_line(launcher),
+                         rf'^my-plex v4\+1 \(commit {base}, 1 commit\(s\) past the v4 release, '
+                         rf'unreleased, {self.BUILD}\)$')
+
+    def test_this_build_names_its_own_number(self):
         with open(TOOL_SOURCE) as f:
             version = _must(re.search(r'^SCRIPT_VERSION\s*=\s*"([^"]+)"', f.read(), re.M), 'SCRIPT_VERSION').group(1)
-        def git(*a: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(['git', '-C', here, *a], capture_output=True, text=True)
-        if git('rev-parse', '--git-dir').returncode != 0:
-            self.skipTest('not a git checkout')
-        near = git('describe', '--tags', '--abbrev=0').stdout.strip()
-        if not near:
-            return  # no release tag yet -- nothing for the version to name
-        self.assertEqual(near, version,
-                         f"SCRIPT_VERSION is {version}, but the nearest tag is {near} -- "
-                         f"set it to {near}, or tag this release")
-
-    def test_version_says_whether_these_bytes_are_that_release(self):
-        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--version'],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('build ', r.stdout)
-        self.assertTrue('unreleased' in r.stdout or ' tag,' in r.stdout,
-                        f"--version says neither 'the <tag> tag' nor 'unreleased': {r.stdout}")
+        line = self.first_line(MAIN_SCRIPT)
+        self.assertRegex(line, rf'^my-plex {re.escape(version)}(\+\d+)? \(.*{self.BUILD}')
 
 
 class TestRunViaSymlink(unittest.TestCase):
@@ -14954,6 +15082,59 @@ class TestStaleCheckpointIsNotResumed(unittest.TestCase):
         src = io.open(TOOL_SOURCE, encoding='utf-8').read()
         self.assertIn("_resumable_checkpoint(partial_cache_file, CACHE_FILE)", src)
         self.assertNotIn("elif os.path.exists(partial_cache_file):", src)
+
+
+class TestReadingTheCacheTakesNoLock(unittest.TestCase):
+    """A read-only command reads cache.pkl without the cache lock: every
+    write of cache.pkl is a temp file and a rename, so a reader never sees a
+    torn file.  The real case (2026-12-02): 'my-plex Episode:115860 --info' in
+    a session that cannot write ~/.my-plex stopped with ERROR 00223 (a bug
+    report, PermissionError on cache.lock) instead of showing the item."""
+
+    def _read_only_setup(self, d: str) -> tuple[str, dict[str, str]]:
+        cache_dir = os.path.join(d, 'cache')
+        home = os.path.join(d, 'home')
+        os.makedirs(cache_dir)
+        os.makedirs(os.path.join(home, '.my-plex'))
+        conf = _fixture_library(cache_dir)
+        for p in (cache_dir, os.path.join(home, '.my-plex')):
+            os.chmod(p, 0o500)
+        env = dict(os.environ, **{_main_module().TEST_HOME_ENV: home})
+        return conf, env
+
+    def _restore(self, d: str) -> None:
+        for p in (os.path.join(d, 'cache'), os.path.join(d, 'home', '.my-plex')):
+            os.chmod(p, 0o700)
+
+    def test_info_with_the_cache_folder_not_writable_shows_the_item(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf, env = self._read_only_setup(d)
+            try:
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, 'Episode:12', '--info'],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env)
+            finally:
+                self._restore(d)
+            out = r.stdout + r.stderr
+            self.assertNotIn('stopped on a bug', out, "reading the cache was reported as a bug")
+            self.assertEqual(r.returncode, 0, out)
+            self.assertIn('une.serie.s01e01.mkv', out)
+
+    def test_a_lock_that_cannot_be_created_is_an_error_not_a_bug(self):
+        with tempfile.TemporaryDirectory() as d:
+            locked = os.path.join(d, 'ro')
+            os.makedirs(locked)
+            os.chmod(locked, 0o500)
+            lock = os.path.join(locked, 'cache.lock')
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    with self.assertRaises(SystemExit) as stop:   # a PermissionError here is the bug
+                        _main_module().CacheLock(lock).__enter__()
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertNotEqual(stop.exception.code, 0)
+            self.assertNotEqual(stop.exception.code, 70, "a lock that cannot be created was reported as a bug")
+            self.assertRegex(out.getvalue(), rf"ERROR \d{{5}} \[\d+\]: cannot create the cache lock {re.escape(lock)}")
 
 
 class TestAtomicPickleWrites(unittest.TestCase):
@@ -20078,11 +20259,28 @@ case " $* " in
 esac
 ''',
     # pgrep: a Plex Transcoder runs while $STUB_DIR/transcoding holds a count
-    # of looks left.
+    # of looks left ($STUB_DIR/transcoding_pids overrides the printed pids).
     'pgrep': r'''#!/bin/dash
 n=$(cat "$STUB_DIR/transcoding" 2>/dev/null || echo 0)
 [ "$n" -gt 0 ] || exit 1
-echo $((n - 1)) > "$STUB_DIR/transcoding"; echo 4711
+echo $((n - 1)) > "$STUB_DIR/transcoding"
+if [ -f "$STUB_DIR/transcoding_pids" ]; then
+    cat "$STUB_DIR/transcoding_pids"
+else
+    echo 4711
+fi
+''',
+    # ps: prints `<pid> <args>` for running Plex Transcoder processes;
+    # $STUB_DIR/ps_rc overrides exit status, $STUB_DIR/transcode_args overrides stdout.
+    'ps': r'''#!/bin/dash
+if [ -f "$STUB_DIR/ps_rc" ]; then
+    exit "$(cat "$STUB_DIR/ps_rc")"
+fi
+if [ -f "$STUB_DIR/transcode_args" ]; then
+    cat "$STUB_DIR/transcode_args"
+    exit 0
+fi
+echo "4711 Plex Transcoder -i /media/M.mkv -f dash /cache/Transcode/Sessions/s1"
 ''',
     # lsof -t: a file listed in $STUB_DIR/open is open.
     'lsof': r'''#!/bin/dash
@@ -20114,7 +20312,7 @@ class TestReencodeResolve(unittest.TestCase):
              'REENCODE_DURATION', 'REENCODE_POLL_S', 'REENCODE_PLEX_WAIT_S', 'REENCODE_LAUNCHER',
              'REENCODE_DAEMON_LABEL', 'get_trash_dir', 'update_and_save_cache', 'build_media_cache_dict',
              'ensure_plex_api', 'READ_ONLY_MODE', 'OFFLINE', 'CACHE', 'CACHE_FILE',
-             'query_plex_database', 'update_cache_for_library')
+             'query_plex_database', 'update_cache_for_library', '_data_home')
 
     def setUp(self):
         self.m = m = _main_module()
@@ -20149,7 +20347,7 @@ class TestReencodeResolve(unittest.TestCase):
         def no_plex(required: bool = True) -> None:
             return None
 
-        m.EXTERNAL_TOOLS = {'LOCAL': {}, 'SERVER': {n: stub(n) for n in ('my-handbrake', 'ffprobe', 'pgrep', 'lsof')}}
+        m.EXTERNAL_TOOLS = {'LOCAL': {}, 'SERVER': {n: stub(n) for n in ('my-handbrake', 'ffprobe', 'pgrep', 'ps', 'lsof')}}
         m.PLEX_DB_PATH = db                 # the database is here: this is the server
         m.MAIL_CMD = stub('my-mail')
         m.REENCODE_POLL_S = 0.05
@@ -20277,7 +20475,7 @@ class TestReencodeResolve(unittest.TestCase):
         m.update_cache_for_library = refresh
         code, out, errs = self.resolve()
         self.assertEqual(self.refreshes, [None], out + errs)
-        self.assertNotIn('00168', out + errs)
+        self.assertNotIn('is not there -- the cache is older than', out + errs)
         self.assertEqual(code, 0, out + errs)
         self.assertEqual(self.cached_path('Episode:1'), new)
         self.assertTrue(os.path.exists(new))
@@ -20501,8 +20699,85 @@ class TestReencodeResolve(unittest.TestCase):
             f.write('2')
         code, out, errs = self.resolve()
         self.assertEqual(code, 0, out + errs)
-        self.assertEqual(out.count('waiting: Plex is transcoding (Plex Transcoder pid 4711)'), 2, out)
+        self.assertEqual(out.count('waiting: Plex is transcoding (Plex Transcoder pid 4711, stream: M.mkv)'), 2, out)
         self.assertLess(out.index('waiting: Plex'), out.index('done in'))
+
+    def test_background_loudness_and_detection_transcodes_do_not_stall_reencode(self):
+        """Real case (ada, reencode.launchd.log + Plex Media Server.3.log,
+        2026-12-03 and 2026-12-04 02:07 pid 31284): Butler's loudness analysis
+        (`/video/:/transcode/session/job/...` + `-af loudnorm ... -f null -`)
+        and intro/voice detection (`.../Transcode/Detection/...`) run as
+        `Plex Transcoder` for hours with nobody streaming; neither must stall
+        the reencode window."""
+        src = self.put('Show (2020)/s01/Show.S01E01 [reencode].avi')
+        self.cache('Episode:1', src)
+        with open(os.path.join(self.stubs, 'transcoding'), 'w') as f:
+            f.write('2')
+        with open(os.path.join(self.stubs, 'transcoding_pids'), 'w') as f:
+            f.write('31284\n31285\n')
+        with open(os.path.join(self.stubs, 'transcode_args'), 'w') as f:
+            f.write(
+                '31284 "/Applications/Plex Media Server.app/Contents/MacOS/Plex Transcoder" '
+                '-nostats -i "/media/library1/show/s01/Show.S01E01.avi" -map 0:1 '
+                '-af loudnorm@s0=I=-16:TP=-1:LRA=9:print_format=json -f null - '
+                '-progressurl http://127.0.0.1:32400/video/:/transcode/session/job/946a36ee-0000/progress\n'
+                '31285 "/Applications/Plex Media Server.app/Contents/MacOS/Plex Transcoder" '
+                '-codec:1 aac -i "/media/library1/show/s01/Show.S01E02.mkv" -y -nostats '
+                '-progressurl http://127.0.0.1:32400/video/:/transcode/session/aaaa/bbbb/progress '
+                '-codec:0 flac -f flac /var/cache/Plex/Transcode/Detection/79e70e14 -map 0:3 -f null nullfile\n'
+            )
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertNotIn('waiting: Plex is transcoding', out, out)
+        self.assertIn('done in', out, out)
+
+    def test_mixed_background_and_stream_transcodes_waits_on_the_stream(self):
+        """When both a Butler loudness job and a live stream run, skip the
+        background job and wait naming the stream's PID and file."""
+        src = self.put('M (2021)/m [reencode].mkv')
+        self.cache('Movie:11', src)
+        with open(os.path.join(self.stubs, 'transcoding'), 'w') as f:
+            f.write('1')
+        with open(os.path.join(self.stubs, 'transcoding_pids'), 'w') as f:
+            f.write('31284\n5150\n')
+        with open(os.path.join(self.stubs, 'transcode_args'), 'w') as f:
+            f.write(
+                '31284 /usr/lib/plex/Plex Transcoder -nostats -i /media/library1/A.avi '
+                '-af loudnorm@s0=I=-16 -f null - '
+                '-progressurl http://127.0.0.1:32400/video/:/transcode/session/job/1111/progress\n'
+                '5150 /usr/lib/plex/Plex Transcoder -i /media/library1/Tagesschau - 2026.mkv '
+                '-f dash -progressurl http://127.0.0.1:32400/video/:/transcode/session/s2/v1/progress '
+                '/var/cache/Plex/Transcode/Sessions/plex-transcode-s2/chunk\n'
+            )
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertIn('waiting: Plex is transcoding (Plex Transcoder pid 5150, stream: Tagesschau - 2026.mkv)', out, out)
+
+    def test_exited_transcoder_between_pgrep_and_ps_does_not_wait(self):
+        src = self.put('M (2022)/m [reencode].mkv')
+        self.cache('Movie:12', src)
+        with open(os.path.join(self.stubs, 'transcoding'), 'w') as f:
+            f.write('1')
+        with open(os.path.join(self.stubs, 'ps_rc'), 'w') as f:
+            f.write('1')
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertNotIn('waiting: Plex is transcoding', out, out)
+        self.assertIn('done in', out, out)
+
+    def test_ps_reads_untruncated_args_on_this_OS(self):
+        """`ps -ww -p <pid> -o pid=,args=` used by _plex_transcoding must return
+        the full >150-char command line on this OS without error or truncation."""
+        marker = '/video/:/transcode/session/job/' + ('x' * 140) + '/progress'
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)', marker])
+        try:
+            r = subprocess.run(['ps', '-ww', '-p', str(proc.pid), '-o', 'pid=,args='],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(marker, r.stdout, r.stdout)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
     def test_outside_the_window_the_scheduled_run_starts_nothing(self):
         src = self.put('M (2005)/m [reencode].mkv')
@@ -20624,6 +20899,48 @@ class TestReencodeResolve(unittest.TestCase):
             plist = self.m.reencode_daemon_plist(user, None)
             self.assertEqual((plist.get('StandardOutPath'), plist.get('StandardErrorPath')), (log, log), launcher)
             self.assertNotIn('-Q', plist['ProgramArguments'], "-Q sends the planning to /dev/null")
+
+    def _own_log(self, owner_seen_as_mine: bool) -> tuple[str, str, int]:
+        """_own_reencode_daemon_log() on a log under a home of the test's own;
+        a log owned by somebody else is played by making os.getuid() answer
+        another uid than the file's.  Returns (log, output, inode before)."""
+        from unittest import mock
+        home = os.path.join(self.d, 'home')
+        log = self.m.reencode_daemon_log(home)
+        os.makedirs(os.path.dirname(log))
+        with open(log, 'w') as f:
+            f.write(">>> 2026-12-04 01:00 last night's run\n")
+        inode = os.stat(log).st_ino
+        uid = os.getuid() if owner_seen_as_mine else os.stat(log).st_uid + 1
+        self.m._data_home = lambda: home
+        self.m.REENCODE_SCHEDULE = '0 1 * * *'
+        out = io.StringIO()
+        with mock.patch('os.getuid', return_value=uid), contextlib.redirect_stdout(out):
+            summary = self.m._own_reencode_daemon_log()
+        return log, out.getvalue() + summary, inode
+
+    def test_install_takes_over_the_LaunchDaemons_log_from_root(self):
+        """ada, 2026-12-04: '-rw-r--r-- 1 root staff 62771 Dec 4 01:45
+        reencode.launchd.log' -- launchd created it as root, so me could not
+        trash or truncate it.  The user's --install puts a file of the user's
+        in its place, with last night's runs kept."""
+        log, out, inode = self._own_log(owner_seen_as_mine=False)
+        self.assertNotEqual(os.stat(log).st_ino, inode, "the root-owned file is still the one in place\n" + out)
+        self.assertEqual(open(log).read(), ">>> 2026-12-04 01:00 last night's run\n")
+        self.assertIn('taken over from uid', out)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(log)) if n.endswith('.tmp')], [])
+
+    def test_install_leaves_a_log_already_the_users_alone(self):
+        log, out, inode = self._own_log(owner_seen_as_mine=True)
+        self.assertEqual(os.stat(log).st_ino, inode, out)
+        self.assertIn('yours already', out)
+
+    def test_each_run_opens_with_its_date_and_my_plex_version(self):
+        """ada's reencode.launchd.log, 2026-12-04: a night's run began with its
+        '[auto-refresh for --reencode]' line -- no date, no version."""
+        _code, out, errs = self.resolve()
+        first = out.splitlines()[0] if out else ''
+        self.assertRegex(first, r'^>>> --reencode --resolve \d{4}-\d\d-\d\d \d\d:\d\d:\d\d, my-plex \S+', out + errs)
 
 
 _LAUNCHCTL_STUB = r'''#!/bin/dash
@@ -21383,7 +21700,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00083 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00084 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
@@ -21563,7 +21880,7 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
-    'cache':      [TestStaleCheckpointIsNotResumed, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
+    'cache':      [TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,
@@ -21613,7 +21930,7 @@ _UNITTEST_SCOPES = {
                    TestShowDirDerivation, TestPlexConnectNotRequired],
     'renumber':   [TestRenumber],
     'move':       [TestMove],
-    'original-languages': [TestOriginalLanguages],
+    'original-languages': [TestOriginalLanguages, TestSeriesKeepsItsOriginalLanguage],
     'scope':              [TestUniversalScope, TestArgvValueFlags, TestBareLibraryScope, TestUncataloguedFilepathInfo],
     'unrecognized':       [TestUnrecognized],
     'layout':             [TestLayoutFilter, TestUncataloguedFolderMove],
