@@ -378,6 +378,7 @@ _my-plex-filter-token() {
         'tmdb:add TMDB URL column (display only)'
         'tvdb:add TVDB URL column (display only)'
         'path:add FILEPATH column (display only) — overrides movies-only auto-hide'
+        'sort:order the listing by a field (sort:rating, sort:title+)'
     )
 
     case "$cur" in
@@ -411,6 +412,11 @@ _my-plex-filter-token() {
             if [[ ${#genres} -gt 0 ]]; then
                 compadd -S '' -P 'genre:' -- $genres
             fi
+            ;;
+        sort:*)
+            local -a sortfields
+            sortfields=( ${(f)"$(my-plex --complete sort 2>/dev/null)"} )
+            compadd -S '' -P 'sort:' -- $sortfields
             ;;
         label:*)
             # Fetch labels from cache via my-plex --complete-labels
@@ -478,7 +484,7 @@ _my-plex() {
     # Handle key:value filter tokens for the current word
     if [[ "$cur" != -* ]]; then
         case "$cur" in
-            type:*|lang:*|language:*|subs:*|sub:*|subtitle:*|subtitles:*|watched:*|resolution:*|codec:*|genre:*|label:*|director:*|writer:*|actor:*|country:*)
+            type:*|lang:*|language:*|subs:*|sub:*|subtitle:*|subtitles:*|watched:*|resolution:*|codec:*|genre:*|label:*|sort:*|director:*|writer:*|actor:*|country:*)
                 _my-plex-filter-token "$cur"
                 return
                 ;;
@@ -1742,6 +1748,13 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # Example: 'watched:no lang:de'  → only show unwatched German items by default
     # Set to '' to disable (no default filter).
     'DEFAULT_SCOPE': 'watched:no',
+
+    # A filter token hides its own column: `genre:comedy`, `rating>7` list only
+    # matching items, and every GENRE / RATING cell would say what the filter
+    # already said.  False: such a filter shows its column.  Either way
+    # `+genre:comedy` filters AND shows, `-genre:comedy` filters AND hides,
+    # and a bare `genre` / `+genre` adds the column without filtering.
+    'FILTER_HIDES_COLUMN': True,
 
     # Free-text matching normalization: list of (REGEX, REPLACEMENT) tuples
     # applied CHAINED via re.sub to produce ONE normalized variant of any
@@ -3087,6 +3100,19 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # DEFAULT_SCOPE = {CONFIG_DEFAULTS['DEFAULT_SCOPE']!r}
 
 ###############################################################################
+# A filter hides its own column (FILTER_HIDES_COLUMN)
+###############################################################################
+
+# True: a filter token hides the column it filters on -- `genre:comedy` lists
+# only comedies, without a GENRE column; `rating>7` drops RATING.
+# False: such a filter shows its column.
+# Either way: +genre:comedy filters AND shows GENRE, -genre:comedy filters AND
+# hides it, and a bare `genre` / `+genre` adds the column without filtering.
+#
+# Default (uncommenting it changes nothing):
+# FILTER_HIDES_COLUMN = {CONFIG_DEFAULTS['FILTER_HIDES_COLUMN']!r}
+
+###############################################################################
 # CLI Free-Text Normalization (CLI_TEXT_NORMALIZE_REGEX)
 ###############################################################################
 #
@@ -3899,6 +3925,7 @@ INFO_FIELDS = CONFIG_DEFAULTS['INFO_FIELDS']
 
 # Default scope: space-separated filter tokens applied to all listing commands
 DEFAULT_SCOPE = CONFIG_DEFAULTS['DEFAULT_SCOPE']
+FILTER_HIDES_COLUMN: bool = CONFIG_DEFAULTS['FILTER_HIDES_COLUMN']
 
 # CLI free-text normalization rules (regex, replacement) applied chained
 # to needle AND haystack during bare-text / title-search matching.
@@ -4179,9 +4206,13 @@ SCOPE SELECTORS  (for commands marked with [SCOPE])
     added>2024                  by year added to Plex
     label:reencode              by Plex / on-disk label
 
-  DISPLAY / HIDE / SEARCH:
+  DISPLAY / HIDE / SORT / SEARCH:
+    genre:action                a filter hides its own column (FILTER_HIDES_COLUMN)
+    +genre:action               +field:value → filters AND shows the GENRE column
+    -genre:action               -field:value → filters AND hides it, always
     genre                       bare field → add GENRE column (no filtering)
     -file                       -field → hide FILEPATH column
+    sort:rating                 sort:<field> → order by it, and show its column
     tagesschau                  bare word → title search
 
   → see --help scope  for full filter reference and examples
@@ -4799,12 +4830,16 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  Synonyms: -file = -filepath = -path,  -watched = -watch")
             print()
-            print("FILTER + HIDE COMBINED  (-field:value — filters AND hides the column):")
+            print("A FILTER HIDES ITS OWN COLUMN  (FILTER_HIDES_COLUMN, default True):")
             print()
-            print("  my-plex lib1 -genre:comedy            filter by comedy AND hide GENRE column")
-            print("  my-plex lib1 -year>2020 -lang:de      apply both filters, no extra columns")
+            print("  my-plex lib1 genre:comedy             filter by comedy, GENRE hidden")
+            print("  my-plex lib1 +genre:comedy            filter by comedy AND show GENRE")
+            print("  my-plex lib1 genre:comedy genre       the bare field shows it too")
+            print("  my-plex lib1 -genre:comedy            filter AND hide GENRE, even with")
+            print("                                        FILTER_HIDES_COLUMN = False")
             print()
-            print("  Use this when a field is only useful as a filter, not for display.")
+            print("  With FILTER_HIDES_COLUMN = False in ~/.my-plex.conf, field:value")
+            print("  filters AND shows its column.  DEFAULT_SCOPE's tokens hide nothing.")
             print()
             print("EXTERNAL ID URLS  (imdb / tmdb / tvdb — adds clickable URL column):")
             print()
@@ -4908,6 +4943,14 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    label:reencode                            (Plex / on-disk label)")
             print("    watched:no / watched:yes                  (=`--unwatched` / `--watched`)")
             print()
+            print("A FILTER HIDES ITS OWN COLUMN (FILTER_HIDES_COLUMN in ~/.my-plex.conf,")
+            print("default True) -- every value repeats the filter:")
+            print("  genre:comedy   rating>7   filter; GENRE / RATING hidden")
+            print("  +genre:comedy             filters AND shows GENRE, always")
+            print("  -genre:comedy             filters AND hides GENRE, always")
+            print("  genre:comedy genre        a bare field shows the column again")
+            print("  With FILTER_HIDES_COLUMN = False, field:value shows its column.")
+            print()
             print("COMPOUND SCOPE — AND-combine multiple tokens (universal):")
             print("  my-plex lib1 country:france                  # filter & list")
             print("  my-plex --mv-to lib4 lib1 country:france  # filter & MOVE")
@@ -4998,6 +5041,17 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex lib1 -file            # HIDE the FILEPATH column")
             print("  my-plex lib1 imdb tmdb        # add external-ID URL columns")
             print()
+            print("SORT TOKEN — sort:<field> orders the listing and shows its column:")
+            print("  my-plex type:movie genre:romance genre:comedy unwatched sort:rating")
+            print("              # unwatched romantic comedies, highest RATING first")
+            print("  sort:<field>    numbers highest first, text A-Z")
+            print("  sort:<field>+   ascending (lowest first, A-Z)")
+            print("  sort:<field>-   descending (highest first, Z-A)")
+            print("  An item without the value (unrated, no year) comes last either way.")
+            print(f"  Fields: {', '.join(SORT_FIELDS)}")
+            print("  Without sort:, a filter sets the order -- e.g. bitrate> highest bitrate,")
+            print("  unwatched highest rating, year> newest -- and with none, by filepath.")
+            print()
             print("--  TERMINATOR — anything after `--` is a literal title search:")
             print("  my-plex -- imdb                    # search titles containing 'imdb'")
             print("                                     # (without --, 'imdb' would be a column)")
@@ -5076,8 +5130,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  -watched / -watch          → hides WATCH# + LAST-PLAYED columns")
             print("  my-plex lib1 genre -file  ← add GENRE, hide FILEPATH")
             print()
-            print("FILTER + HIDE COMBINED (-field:value — filter AND hide column):")
-            print("  -genre:comedy              → filter by comedy AND hide GENRE column")
+            print("A FILTER HIDES ITS OWN COLUMN (FILTER_HIDES_COLUMN, default True):")
+            print("  genre:comedy               → filter by comedy, GENRE hidden")
+            print("  +genre:comedy              → filter by comedy AND show GENRE column")
+            print("  -genre:comedy              → filter by comedy AND hide GENRE column, always")
             print("  -year>2020                 → filter by year AND hide YEAR column")
             print("  -lang:de                   → filter by audio language AND hide AUDIO column")
             print()
@@ -7372,6 +7428,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  EPISODE_NAME_PATTERN         Pattern for --rename")
             print("  RENUMBER_NAME_PATTERN        Pattern for --renumber --fix")
             print("  DEFAULT_SCOPE                Default filter tokens for listing commands")
+            print("  FILTER_HIDES_COLUMN          A filter token hides its own column (default True)")
             print()
             print("DEFAULT_SCOPE:")
             print("  Space-separated filter tokens applied to ALL listing commands by default.")
@@ -26607,6 +26664,62 @@ class ProblemCounts(TypedDict):
     missing_episodes: int
 
 
+# The listing's row fields a sort:<field> token can order by.
+SortRowField = Literal['rating', 'critics', 'stars', 'year', 'added', 'bitrate', 'filesize',
+                       'duration', 'last_watched', 'title', 'original_title', 'library',
+                       'filepath', 'genres', 'countries', 'directors']
+# sort:<NAME> -> the row field it orders, and whether that field is a number.
+# Each NAME is also a bare field token, which adds the column sorted by.
+SORT_FIELDS: Final[dict[str, tuple[SortRowField, bool]]] = {
+    'rating': ('rating', True), 'critics': ('critics', True), 'stars': ('stars', True),
+    'year': ('year', True), 'added': ('added', True), 'bitrate': ('bitrate', True),
+    'size': ('filesize', True), 'duration': ('duration', True), 'watched': ('last_watched', True),
+    'title': ('title', False), 'originaltitle': ('original_title', False),
+    'library': ('library', False), 'path': ('filepath', False), 'filepath': ('filepath', False),
+    'file': ('filepath', False), 'genre': ('genres', False), 'country': ('countries', False),
+    'director': ('directors', False),
+}
+_SORT_TOKEN_RE: Final = re.compile(r'^sort:(?P<name>[a-z_]+)(?P<direction>[+-]?)$', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class SortSpec:
+    """A listing's order, from a sort:<field>[+|-] token: numbers highest
+    first and text A-Z unless '+' (ascending) or '-' (descending) says so."""
+    name: str                   # a key of SORT_FIELDS: the column the rows are ordered by
+    descending: bool
+
+    def __post_init__(self) -> None:
+        assert self.name in SORT_FIELDS, f"sort:{self.name} is no sortable field"
+
+    @staticmethod
+    def parse(token: str) -> 'SortSpec | None':
+        """The order a sort: token asks for; None for any other token.
+        A field that cannot be sorted by is an ERROR naming the sortable fields."""
+        m = _SORT_TOKEN_RE.match(token)
+        if not m:
+            return None
+        name = m.group('name').lower()
+        if name not in SORT_FIELDS:
+            err("00114", f"{token}: no field '{name}' to sort by -- sortable: {', '.join(SORT_FIELDS)}\n"
+                         f"Example: my-plex type:movie unwatched sort:rating")
+        direction = m.group('direction')
+        return SortSpec(name, direction == '-' if direction else SORT_FIELDS[name][1])
+
+    def apply(self, rows: 'list[PLEX_Media._FilteredRow]') -> None:
+        """Order rows in place; a row without the value (0, empty) comes last
+        either way, ties by title, then filepath."""
+        field, numeric = SORT_FIELDS[self.name]
+        rows.sort(key=lambda r: (r['title'].lower(), r['filepath']))
+        with_value = [r for r in rows if r[field]]
+        without = [r for r in rows if not r[field]]
+        if numeric:
+            with_value.sort(key=lambda r: float(r[field] or 0), reverse=self.descending)
+        else:
+            with_value.sort(key=lambda r: str(r[field]).lower(), reverse=self.descending)
+        rows[:] = with_value + without
+
+
 class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     TYPE_STR = 'media'
     OBJ_BY_ID: dict[str, MediaRecord | CollectionRecord] = {}  # dict: key=obj.type:part.id - value=DICT with always: "file", "type", "library", "title", "part_id"
@@ -26642,6 +26755,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     _preserved_file_metadata: dict[str, dict[str, Any]] = {}  # filepath -> its file_metadata (ffprobe's JSON)
     _reloaded_objects: set[str] = set()
     _REMOVE_COLS: set[str] = set()
+    _SORT_BY: SortSpec | None = None    # a sort:<field> token, for _list_filtered
     completed_libraries: set[str] = set()
     library_delta_counters: dict[str, DeltaCounters] = {}
     library_delta_details: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {}  # per action, per kind: the records dropped -- the JSON update log's entries
@@ -26927,7 +27041,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         versions = []
                         S_count = 0
                         E_count = 0
-                case _: err("00114", f"obj['type'] = '{obj['type']}'")
+                case _: err("00115", f"obj['type'] = '{obj['type']}'")
 
             # ... to update PLEX_Media.OBJ_BY_ID[ key ]:
             match obj['type']:
@@ -26938,7 +27052,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     (obj['S_count'], obj['E_count'], obj['versions']) = (S_count, E_count, versions)
                 case "Movie":
                     obj['versions'] = versions
-                case _: err("00115", f"obj['type'] = '{obj['type']}'")
+                case _: err("00116", f"obj['type'] = '{obj['type']}'")
             PLEX_Media.OBJ_BY_ID[ key ] = obj
 
         if DEEPDBG: print_var(PLEX_Media.OBJ_BY_ID, var_name="PLEX_Media.OBJ_BY_ID", prefix=f"{DBGPFX}", intro=None, width=100, depth=None)
@@ -27813,7 +27927,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     @staticmethod
     def execute_cmd(args: argparse.Namespace, obj: str, obj_args: argparse.Namespace) -> None:  # Handling action(s) on media
         if obj_args.delete and not obj_args.remove:
-            err("00116", "--del requires --rm (Plex API delete also removes files from disk).\n"
+            err("00117", "--del requires --rm (Plex API delete also removes files from disk).\n"
                 "  Use --rm --del to explicitly confirm file removal.\n"
                 "  See --help del for details.")
         if obj_args.info:               PLEX_Media.get_info(obj)
@@ -27939,12 +28053,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         else:
             found_items: list[_CacheItem] = resolve_cache_items(media_identifier)
             if not found_items:
-                err("00117", f"No items found matching '{media_identifier}'")
+                err("00118", f"No items found matching '{media_identifier}'")
             if len(found_items) > 1:
                 # Multiple matches — filter to Series/Season/Episode only
                 series_items = [(k, o) for k, o in found_items if o.get('type') in ('Series', 'Season', 'Episode')]
                 if not series_items:
-                    err("00118", f"Found {len(found_items)} items matching '{media_identifier}', but none are Show, Season, or Episode type")
+                    err("00119", f"Found {len(found_items)} items matching '{media_identifier}', but none are Show, Season, or Episode type")
                 if len(series_items) > 1:
                     # Multiple series/episodes — check if there's exactly one Series
                     series_matches = [(k, o) for k, o in series_items if o.get('type') == 'Series']
@@ -27965,7 +28079,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         obj_library = obj.get('library', '')
         lib_type = PLEX_Library.OBJ_DICT_TYPE.get(obj_library, '')
         if lib_type != 'Series':
-            err("00119", f"--rename is only available for objects in Series libraries, not {lib_type} library '{obj_library}'")
+            err("00120", f"--rename is only available for objects in Series libraries, not {lib_type} library '{obj_library}'")
 
         pattern = EPISODE_NAME_PATTERN
 
@@ -27988,7 +28102,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         elif obj['type'] == 'Episode':
             episode_keys = [key]
         else:
-            err("00120", f"--rename cannot operate on {obj['type']} objects (no episode files)")
+            err("00121", f"--rename cannot operate on {obj['type']} objects (no episode files)")
 
         renamed_count = 0
         skipped_count = 0
@@ -28621,9 +28735,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if media_type in ("Series", "Show"):  # "Show" accepted as synonym
                 media_type = "Series"
         if media_type is not None and media_type not in ["Series", "Movie"]:
-            err("00121", f"UNSUPPORTED media_type '{media_type}'. Valid types: movie, series (or show).")
+            err("00122", f"UNSUPPORTED media_type '{media_type}'. Valid types: movie, series (or show).")
         if library_name is not None and library_name not in PLEX_Media.OBJ_BY_LIBRARY.keys():
-            err("00122", f"library_name='{library_name}', PLEX_Media.OBJ_BY_LIBRARY.keys() = {PLEX_Media.OBJ_BY_LIBRARY.keys()}")
+            err("00123", f"library_name='{library_name}', PLEX_Media.OBJ_BY_LIBRARY.keys() = {PLEX_Media.OBJ_BY_LIBRARY.keys()}")
         if library_name is None and not media_type and not duplicates_only and not broken_only and not watched_only and not unwatched_only and not audio_filter and not no_audio_language and not excess_versions:
             PLEX_Library.print()
             return audio_filter, media_type, False  # False = should not continue
@@ -32655,7 +32769,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         _will_show_filepath = ('FILEPATH' not in _hide_set
                                 and not (_movies_only_for_sort and not has_filepath))
 
-        if has_bitrate:
+        if PLEX_Media._SORT_BY:
+            PLEX_Media._SORT_BY.apply(rows)     # sort:<field> overrides what a filter implies
+        elif has_bitrate:
             rows.sort(key=lambda r: r['bitrate'], reverse=True)
         elif has_unwatched:
             # Unwatched → highest-rated first ("what should I watch next?").
@@ -34606,7 +34722,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     case 'MULTI_EPISODE_SIBLINGS': label = '' if labeled else ''
                     case 'FILE_SEGMENTS':       label = 'SEGMENT:' if labeled else ''
                     case 'FILE_SEGMENT_WORDS':  label = 'SEGWORDS:' if labeled else ''
-                    case _:                     err("00123", f"Unknown list type (k={k})")
+                    case _:                     err("00124", f"Unknown list type (k={k})")
                 v = (label if len(v_list)>0 else'') + (','+label).join(str(x) for x in v_list)
             else:
                 if labeled: v = f"{k}:{v}"
@@ -34629,7 +34745,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         try:
             print( format_str.format(**var) )
         except KeyError as e:
-            err("00124", f"You used an invalid variable name '{e.args[0]}' in the format string. See --format for more info.")
+            err("00125", f"You used an invalid variable name '{e.args[0]}' in the format string. See --format for more info.")
 
     @staticmethod
     def print_OBJ_BY_ID___pretty( key: str ) -> None:
@@ -34745,7 +34861,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 media.refresh()
                 print(f"Refreshed '{media.title}'.")
         except PLEX_ERRORS as e:
-            err("00125", f"Error refreshing media: {e}")
+            err("00126", f"Error refreshing media: {e}")
 
     @staticmethod
     def delete(media_identifier: str, library_name: str | None = None) -> None:
@@ -34769,7 +34885,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     if mid:
                         PLEX_Media._remove_from_cache_by_id(int(mid))
         except PLEX_ERRORS as e:
-            err("00126", f"Error deleting media: {e}")
+            err("00127", f"Error deleting media: {e}")
 
     @staticmethod
     def _remove_from_cache_by_id(numeric_id: int) -> None:
@@ -34852,15 +34968,15 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         start, end = part.split('-', 1)
                         start, end = int(start), int(end)
                         if start < 1 or end < start:
-                            err("00127", f"Invalid range '{part}' in --rm (must be START-END with START >= 1)")
+                            err("00128", f"Invalid range '{part}' in --rm (must be START-END with START >= 1)")
                         rm_indices.update(range(start, end + 1))
                     else:
                         idx = int(part)
                         if idx < 1:
-                            err("00128", f"--rm indices must be >= 1, got: {idx}")
+                            err("00129", f"--rm indices must be >= 1, got: {idx}")
                         rm_indices.add(idx)
             except ValueError:
-                err("00129", f"--rm requires comma-separated numbers/ranges (e.g. --rm 2-25 or --rm 2,5,8), got: '{rm_spec}'")
+                err("00130", f"--rm requires comma-separated numbers/ranges (e.g. --rm 2-25 or --rm 2,5,8), got: '{rm_spec}'")
 
         # Find matching items in cache
         found_items: list[tuple[str, MediaRecord | CollectionRecord]] = []
@@ -34886,7 +35002,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         break
 
         if not found_items:
-            err("00130", f"Cannot remove: no cached item found for '{media_identifier}'")
+            err("00131", f"Cannot remove: no cached item found for '{media_identifier}'")
 
         # File paths in cache are from the Plex server's perspective.
         # Always use SSH to the Plex server for file operations — do NOT use
@@ -34906,7 +35022,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 max_idx = len(files_dict)
                 invalid = [i for i in rm_indices if i > max_idx]
                 if invalid:
-                    err("00131", f"--rm index {','.join(str(i) for i in sorted(invalid))} out of range (entry has {max_idx} version{'s' if max_idx != 1 else ''})")
+                    err("00132", f"--rm index {','.join(str(i) for i in sorted(invalid))} out of range (entry has {max_idx} version{'s' if max_idx != 1 else ''})")
 
             removed_versions: list[tuple[str, str]] = []
             for idx, (version, file_info) in enumerate(files_dict.items(), 1):
@@ -34980,42 +35096,42 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print(f"Watched status of '{media.title}': {'Watched' if media.isWatched else 'Unwatched'}")
             print(f"Last viewed at: {media.lastViewedAt if media.isWatched else 'N/A'}")
             print(f"View count: {media.viewCount}")
-        PLEX_Media._media_api_action(media_identifier, action, "00132", "Error fetching watched status", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00133", "Error fetching watched status", library_name)
 
     @staticmethod
     def set_watched(media_identifier: str, library_name: str | None = None) -> None:
         def action(media: Any) -> None: media.markWatched(); print(f"Media '{media.title}' marked as watched.")
-        PLEX_Media._media_api_action(media_identifier, action, "00133", "Error setting watched status", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00134", "Error setting watched status", library_name)
 
     @staticmethod
     def set_unwatched(media_identifier: str, library_name: str | None = None) -> None:
         def action(media: Any) -> None: media.markUnwatched(); print(f"Media '{media.title}' marked as unwatched.")
-        PLEX_Media._media_api_action(media_identifier, action, "00134", "Error setting unwatched status", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00135", "Error setting unwatched status", library_name)
 
     @staticmethod
     def set_view_offset(media_identifier: str, offset: int, library_name: str | None = None) -> None:
         def action(media: Any) -> None: media.updateProgress(offset); print(f"View offset set to {offset} milliseconds for '{media.title}'.")
-        PLEX_Media._media_api_action(media_identifier, action, "00135", "Error setting view offset", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00136", "Error setting view offset", library_name)
 
     @staticmethod
     def get_view_offset(media_identifier: str, library_name: str | None = None) -> None:
         def action(media: Any) -> None: print(f"Current view offset of '{media.title}': {media.viewOffset} milliseconds.")
-        PLEX_Media._media_api_action(media_identifier, action, "00136", "Error fetching view offset", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00137", "Error fetching view offset", library_name)
 
     @staticmethod
     def get_user_rating(media_identifier: str, library_name: str | None = None) -> None:
         def action(media: Any) -> None: print(f"User rating of '{media.title}': {media.userRating if media.userRating is not None else 'N/A'}")
-        PLEX_Media._media_api_action(media_identifier, action, "00137", "Error fetching user rating", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00138", "Error fetching user rating", library_name)
 
     @staticmethod
     def set_user_rating(media_identifier: str, rating: float, library_name: str | None = None) -> None:
         def action(media: Any) -> None: media.rate(rating); print(f"User rating set to {rating} for '{media.title}'.")
-        PLEX_Media._media_api_action(media_identifier, action, "00138", "Error setting user rating", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00139", "Error setting user rating", library_name)
 
     @staticmethod
     def clear_user_rating(media_identifier: str, library_name: str | None = None) -> None:
         def action(media: Any) -> None: media.rate(None); print(f"User rating cleared for '{media.title}'.")
-        PLEX_Media._media_api_action(media_identifier, action, "00139", "Error clearing user rating", library_name)
+        PLEX_Media._media_api_action(media_identifier, action, "00140", "Error clearing user rating", library_name)
 
     @staticmethod
     def update_cache() -> None:
@@ -35064,13 +35180,13 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         try:
             library = plex.library.section( obj['library'] )
         except PLEX_ERRORS as e:
-            if must_exist: err("00140", f"section with library name not found: {e}\nOBJ = {obj}")
+            if must_exist: err("00141", f"section with library name not found: {e}\nOBJ = {obj}")
             return None
 
         try:
             item = library.fetchItem( int(obj['item_id']) )
         except PLEX_ERRORS as e:
-            if must_exist: err("00141", f"Item with ID not found: {e}\nOBJ = {obj}")
+            if must_exist: err("00142", f"Item with ID not found: {e}\nOBJ = {obj}")
             return None
 
         obj_media_id = int(obj['media_id'])  # pyright: ignore[reportArgumentType]  -- None (a Series/Season record) raises TypeError: see the report
@@ -35094,9 +35210,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                             if episode.index != obj['E_idx']: continue
                             if holds_the_part(episode): return episode
             case "artist": pass
-            case _: err("00142", f"UNSUPPORTED library.type '{library.type}'.")
+            case _: err("00143", f"UNSUPPORTED library.type '{library.type}'.")
 
-        if must_exist: err( "00143", f"OBJ not fund in PLEX db. This should not happen. Please contact maintainer.\nOBJ = {obj}")
+        if must_exist: err( "00144", f"OBJ not fund in PLEX db. This should not happen. Please contact maintainer.\nOBJ = {obj}")
         return None
 
 
@@ -35170,7 +35286,7 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
             Playlist.create(server=plex, title=playlist_name, items=media_items)  # pyright: ignore[reportUnknownMemberType]  -- plexapi leaves some of Playlist.create's parameters unannotated
             print(f"Playlist '{playlist_name}' created successfully.")
         except PLEX_ERRORS as e:
-            err("00144", f"Error creating playlist: {e}")
+            err("00145", f"Error creating playlist: {e}")
 
     @staticmethod
     def update(playlist_name: str, media_identifiers: list[str], action: Literal['add', 'remove']) -> None:
@@ -35189,7 +35305,7 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
                 playlist.removeItems(media_items)
                 print(f"Media removed from playlist '{playlist_name}'.")
         except PLEX_ERRORS as e:
-            err("00145", f"Error updating playlist: {e}")
+            err("00146", f"Error updating playlist: {e}")
 
     @staticmethod
     def delete(playlist_name: str) -> None:
@@ -35200,7 +35316,7 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
             playlist.delete()
             print(f"Playlist '{playlist_name}' deleted successfully.")
         except PLEX_ERRORS as e:
-            err("00146", f"Error deleting playlist: {e}")
+            err("00147", f"Error deleting playlist: {e}")
 
 
 ###########################################################################################
@@ -36179,12 +36295,12 @@ def _tvdb_login(api_key: str) -> str | None:
             if token:
                 _tvdb_state['cached_token'] = token
                 return token
-            err("00147", "TVDB login succeeded but no token in response.\n"
+            err("00148", "TVDB login succeeded but no token in response.\n"
                 "  Possible reasons:\n"
                 "  - TVDB API changed their response format\n"
                 "  - Temporary server issue — try again later")
     except (OSError, ValueError, http.client.HTTPException) as e:
-        err("00148", f"TVDB login failed: {e}\n"
+        err("00149", f"TVDB login failed: {e}\n"
             "  Possible reasons:\n"
             "  - TVDB_API_KEY is invalid or expired\n"
             "  - Network issue connecting to thetvdb.com\n"
@@ -36368,7 +36484,7 @@ def _scrape_tmdb(series_title: str, metadata: dict[str, str], existing_episodes:
             series_data = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            err("00149", f"TMDB authentication failed for '{series_title}' (tmdb:{tmdb_id}).\n"
+            err("00150", f"TMDB authentication failed for '{series_title}' (tmdb:{tmdb_id}).\n"
                 "  Possible reasons:\n"
                 "  - TMDB_API_KEY is invalid or expired\n"
                 "  - TMDB_API_KEY should be the 'API Read Access Token' (long string), not the short 'API Key'\n"
@@ -36854,9 +36970,9 @@ def resolve_series_for_episodes(series_ref: str) -> tuple[str, MediaRecord]:
         print(f'  Ambiguous series reference "{series_ref}", matches:')
         for key, obj in matched_series:
             print(f'    {key:<14} "{obj.get("title", "?")}"')
-        err("00150", f"Please be more specific. Use Plex ID (e.g. my-plex ID:4215 --missing) or exact title.")
+        err("00151", f"Please be more specific. Use Plex ID (e.g. my-plex ID:4215 --missing) or exact title.")
 
-    err("00151", f"Series not found: '{series_ref}'\n"
+    err("00152", f"Series not found: '{series_ref}'\n"
         "  Possible reasons:\n"
         "  - Series name doesn't match any series in the Plex cache\n"
         "  - Cache may be outdated — run my-plex --update-cache\n"
@@ -36967,7 +37083,7 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     series_dir_server = series_dict.get('file', '')
 
     if not series_dir_server:
-        err("00152", f"Show '{series_title}' ({series_key}) has no directory path in cache.\n"
+        err("00153", f"Show '{series_title}' ({series_key}) has no directory path in cache.\n"
             "  Run my-plex --update-cache to refresh.")
 
     series_dir = get_local_path(series_dir_server)
@@ -37494,23 +37610,23 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
     def _parse_atom() -> _FilterNode:
         t = _peek()
         if t is None:
-            err("00153", "Filter expression: unexpected end of input.")
+            err("00154", "Filter expression: unexpected end of input.")
         if t == '(':
             _consume()
             inner = _parse_or()
             if _peek() != ')':
-                err("00154", f"Filter expression: expected ')' but got {_peek()!r}.")
+                err("00155", f"Filter expression: expected ')' but got {_peek()!r}.")
             _consume()
             return inner
         if t in ('AND', 'OR', 'NOT', ')'):
-            err("00155", f"Filter expression: unexpected operator {t!r}.")
+            err("00156", f"Filter expression: unexpected operator {t!r}.")
         _consume()
         leaves.append(t)
         return ('LEAF', t)
 
     tree = _parse_or()
     if pos[0] < len(tokens):
-        err("00156", f"Filter expression: unexpected trailing tokens {tokens[pos[0]:]!r}.")
+        err("00157", f"Filter expression: unexpected trailing tokens {tokens[pos[0]:]!r}.")
 
     def _compile(node: _FilterNode) -> "tuple[str, Callable[..., bool]]":
         if node[0] == 'LEAF':
@@ -37527,7 +37643,7 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
                 parsed = PLEX_Media._parse_filter_sub_expr(f'library:{atom}')
                 if parsed:
                     return parsed
-            err("00157", f"Cannot parse filter sub-expression: {atom!r}\n"
+            err("00158", f"Cannot parse filter sub-expression: {atom!r}\n"
                       f"  Supported fields: bitrate / resolution / codec / year / label /\n"
                       f"  genre / size / duration / rating / stars / critics / added /\n"
                       f"  watched / lang / subs / director / country / original_lang /\n"
@@ -37718,7 +37834,7 @@ def orphan_scan_roots(scope: list[str] | None, lib_locations: Mapping[str, list[
                   if _within(a, b) or _within(b, a)]
     picked = list(dict.fromkeys(picked))
     if not picked:
-        err("00158", f"--orphaned {' '.join(words)}: names no directory of a library.\n"
+        err("00159", f"--orphaned {' '.join(words)}: names no directory of a library.\n"
                  f"  An orphan has no Plex item, so SCOPE is a library name or a directory\n"
                  f"  under a library root -- a title, cache key or filter cannot name one.\n"
                  f"  Possible reasons:\n"
@@ -38295,7 +38411,7 @@ def cmd_plex2disk(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         force: If True, Plex is authoritative — remove markers when Plex has no value
     """
     if not DISK_PLEX_MAP:
-        err("00159", "DISK_PLEX_MAP is empty — nothing to write to disk.\n"
+        err("00160", "DISK_PLEX_MAP is empty — nothing to write to disk.\n"
               "  Configure DISK_PLEX_MAP in ~/.my-plex.conf "
               "(see `my-plex --help plex2disk`).")
 
@@ -38810,7 +38926,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         yes:      Skip the confirmation prompt before Phase 2.
     """
     if not DISK_PLEX_MAP:
-        err("00160", "DISK_PLEX_MAP is empty — nothing to push.\n"
+        err("00161", "DISK_PLEX_MAP is empty — nothing to push.\n"
               "  Configure DISK_PLEX_MAP in ~/.my-plex.conf "
               "(see `my-plex --help disk2plex`).")
 
@@ -39531,11 +39647,11 @@ def cmd_test_mail() -> NoReturn:
         print(f" >>> test mail sent: {shown} [rc 0]")
         sys.exit(0)
     if rc == MAIL_QUEUED_RC:
-        err("00161", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
+        err("00162", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
                      f"  it still goes later; the path is down or the same subject went out in the\n"
                      f"  last minutes (my-mail's flood guard)" + (f"\n  {out[-400:]}" if out else ""),
             exit_code=MAIL_QUEUED_RC)
-    err("00162", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
+    err("00163", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
                  + "\nPossible reasons:\n  - MAIL_CMD names a program this PATH does not find: name it by its path")
 
 
@@ -39638,7 +39754,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
     for given in paths:
         resolved = _on_server(given, host)
         if resolved is None:
-            err("00163", f"--reencode --resolve {given}: no such file or folder"
+            err("00164", f"--reencode --resolve {given}: no such file or folder"
                          f" {'on ' + host if host else 'here'} (nor in its ALTERNATIVE_ROOTPATHS forms)")
         path = resolved
         if os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
@@ -39646,7 +39762,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
         else:
             ok, listing = my_plex_file_operation('LIST_DIR', path, host, skip_alternatives=True)
             if not ok:
-                err("00164", f"--reencode --resolve {given}: cannot list {path}")
+                err("00165", f"--reencode --resolve {given}: cannot list {path}")
             files = sorted(f for f in cast(list[str], listing or [])
                            if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
                            and not os.path.basename(f).startswith('.'))
@@ -39937,7 +40053,7 @@ class _ReencodeRun:
                     new_name = f"{base} {marker}{ext}"
                     ok, _new = rename_file(p, new_name, remote_host=self.host)
                     if not ok:
-                        notes.append(_reencode_failed("00165", f"could not move the label onto {p} -- "
+                        notes.append(_reencode_failed("00166", f"could not move the label onto {p} -- "
                                                                f"{folder} keeps it"))
                         return final, notes
                     new_path = os.path.join(os.path.dirname(p), new_name)
@@ -39951,7 +40067,7 @@ class _ReencodeRun:
                 new_folder = os.path.join(os.path.dirname(folder), _without_label(name))
                 ok, _new = rename_file(folder, os.path.basename(new_folder), remote_host=self.host)
                 if not ok:
-                    notes.append(_reencode_failed("00166", f"could not take the label off {folder}"))
+                    notes.append(_reencode_failed("00167", f"could not take the label off {folder}"))
                     return final, notes
                 _update_cache_child_paths(folder, new_folder)
                 self.rewrite_paths(folder, new_folder)
@@ -40031,13 +40147,13 @@ class _ReencodeRun:
             trashed, _where = my_plex_file_operation('TRASH', src, host, skip_alternatives=True)
             if not trashed:
                 my_plex_file_operation('TRASH', done, host, skip_alternatives=True)
-                rec['result'] = _reencode_failed("00167", f"could not trash {src} -- its encode trashed, the"
+                rec['result'] = _reencode_failed("00168", f"could not trash {src} -- its encode trashed, the"
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
         renamed, _new = rename_file(done, os.path.basename(final), remote_host=host)
         if not renamed:
-            rec['result'] = _reencode_failed("00168", f"the original of {final} is in the trash and its encode at"
+            rec['result'] = _reencode_failed("00169", f"the original of {final} is in the trash and its encode at"
                                                       f" {done}: the next run finishes the swap")
             self.failed.append(rec['result'])
             return
@@ -40086,7 +40202,7 @@ class _ReencodeRun:
         kept = "temp file trashed, original kept and still labelled"
         src = _on_server(item.path, host)
         if src is None:
-            rec['result'] = _reencode_failed("00169", f"{item.path} is not there -- the cache is older than"
+            rec['result'] = _reencode_failed("00170", f"{item.path} is not there -- the cache is older than"
                                                       f" the disk (--update-cache)")
             self.failed.append(rec['result'])
             return True
@@ -40095,12 +40211,12 @@ class _ReencodeRun:
               f"  ({size_txt}{_hm(item.media_s) if item.media_s else '?'})")
         original = _probe(src, host)
         if original is None:
-            rec['result'] = _reencode_failed("00170", f"ffprobe cannot read {src} -- nothing encoded")
+            rec['result'] = _reencode_failed("00171", f"ffprobe cannot read {src} -- nothing encoded")
             self.failed.append(rec['result'])
             return True
         final = os.path.join(os.path.dirname(src), reencode_final_name(os.path.basename(src)))
         if final != src and my_plex_file_operation('CHECK', final, host, skip_alternatives=True)[0]:
-            rec['result'] = _reencode_failed("00171", f"the encode of {os.path.basename(src)} would take the name"
+            rec['result'] = _reencode_failed("00172", f"the encode of {os.path.basename(src)} would take the name"
                                                       f" of {final}, another file -- nothing encoded")
             self.failed.append(rec['result'])
             return True
@@ -40115,7 +40231,7 @@ class _ReencodeRun:
         with open(self.encoder_log, 'ab') as log:
             child = _start_encode(src, tmp, host, log)
             if child is None:
-                rec['result'] = _reencode_failed("00172", "my-handbrake is not there -- nothing encoded")
+                rec['result'] = _reencode_failed("00173", "my-handbrake is not there -- nothing encoded")
                 self.failed.append(rec['result'])
                 return True
             _REENCODE_CHILD = child
@@ -40149,7 +40265,7 @@ class _ReencodeRun:
             problem = _probe_end(tmp, host, checked[0])
         if problem or checked is None:
             trash_tmp()
-            rec['result'] = _reencode_failed("00173", f"{os.path.basename(src)}: {problem} -- {kept}")
+            rec['result'] = _reencode_failed("00174", f"{os.path.basename(src)}: {problem} -- {kept}")
             self.failed.append(rec['result'])
             return True
         # The swap, in an order no cut can lose both files by: the checked
@@ -40158,7 +40274,7 @@ class _ReencodeRun:
         done = reencode_temp_path(src, REENCODE_DONE_SUFFIX)
         if not rename_file(tmp, os.path.basename(done), remote_host=host)[0]:
             trash_tmp()
-            rec['result'] = _reencode_failed("00174", f"could not rename {tmp} -- {kept}")
+            rec['result'] = _reencode_failed("00175", f"could not rename {tmp} -- {kept}")
             self.failed.append(rec['result'])
             return True
         before = item.size or 0
@@ -40212,7 +40328,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
           f"my-plex {_script_version_string()}", flush=True)
     paths =[t for t in targets if t.startswith(('/', '~'))]
     if paths and len(paths) != len(targets):
-        err("00175", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
+        err("00176", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
     scheduled = not paths and not now
     window_end: datetime | None = None
     window_txt = "no window (--now)" if now else "no window (a path named)"
@@ -40221,7 +40337,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
             cron = parse_cron(REENCODE_SCHEDULE)
             span = parse_window_duration(REENCODE_DURATION)
         except ValueError as e:
-            err("00176", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
+            err("00177", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
         start = window_start(cron, span, datetime.now())
         if start is None:
             nxt = next_window_start(cron, datetime.now())
@@ -40929,19 +41045,19 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     if not dry_run:
         _maybe_refresh_cache_for_state_changing_command('--mv')
     if not args_list:
-        err("00177", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
+        err("00178", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
     dest_lib = args_list[0]
     scope_tokens = list(args_list[1:])   # variadic — every command sharing _get_universal_scope() ANDs these together
 
     # Validate destination library
     if dest_lib not in PLEX_Library.OBJ_DICT:
         available = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-        err("00178", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
+        err("00179", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
 
     dest_lib_type = PLEX_Library.OBJ_DICT_TYPE.get(dest_lib, '')
     dest_locations = CACHE.get('library_stats', {}).get('locations', {}).get(dest_lib, [])
     if not dest_locations:
-        err("00179", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
+        err("00180", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
     dest_root = dest_locations[0].rstrip('/')
 
     # v2.69: drain any leftover state from a prior crashed --mv run FIRST,
@@ -41004,9 +41120,9 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             continue
         # Type compatibility
         if dest_lib_type == 'Movie' and base_type != 'Movie':
-            err("00180", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
+            err("00181", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
         if dest_lib_type == 'Series' and base_type != 'Episode':
-            err("00181", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
+            err("00182", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
         filepaths = _get_all_filepaths(obj)
         if not filepaths:
             continue
@@ -42492,12 +42608,12 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
             result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
             if result.returncode != 0:
-                _nonfatal_err("00182", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
+                _nonfatal_err("00183", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
             dst_server = os.path.join(target_dir_server, new_name)
             success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
             if not success:
-                _nonfatal_err("00183", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
+                _nonfatal_err("00184", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
             # Sidecar sweep — same parent dir, name starts with `<src_stem>.`.
             src_dir = os.path.dirname(src_server)
@@ -42688,7 +42804,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                 subprocess.run(['bash', specials_script, fp], check=True, cwd=series_dir)
                                 print(f"    {fn} -> sort_specials.sh")
                             except subprocess.CalledProcessError as e:
-                                _nonfatal_err("00184", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
+                                _nonfatal_err("00185", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
                                 failed_count += 1
                                 continue
                     else:
@@ -42888,7 +43004,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                     sorted_count += 1
                     continue
             _nonfatal_err(
-                "00185",
+                "00186",
                 f"{series_key}: {fn}: cannot determine SxxEyy (no SxxEyy marker, air date, or matching episode)",
             )
             failed_count += 1
@@ -43012,7 +43128,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
                         result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
                         if result.returncode != 0:
-                            _nonfatal_err("00186", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
+                            _nonfatal_err("00187", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
                             movie_failed += 1
                             lib_failed_count += 1
                             continue
@@ -43045,7 +43161,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                     else:
                                         print(f"      ⚠ touch placeholder failed: {os.path.basename(src_path)} ({tr.stderr.strip()})")
                         else:
-                            _nonfatal_err("00187", f"[{lib_name}] {fn}: failed to move into {dir_name}/")
+                            _nonfatal_err("00188", f"[{lib_name}] {fn}: failed to move into {dir_name}/")
                             movie_failed += 1
                             lib_failed_count += 1
 
@@ -43375,7 +43491,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
     label_args: list from argparse nargs='+', first element is label, rest is scope.
     action: 'add' or 'remove'."""
     if len(label_args) < 2:
-        err("00188", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
+        err("00189", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
             f"  Usage: my-plex --{action}-label 'my-label' Movie:123\n"
             f"         my-plex --{action}-label 'my-label' 'Tagesschau'\n"
             f"         my-plex --{action}-label 'my-label' lib6\n"
@@ -43396,7 +43512,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
         except SystemExit:
             obj_keys = []
         if not obj_keys:
-            err("00189", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
+            err("00190", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
                 f"  Use --help {action}-label for usage.")
 
     if not obj_keys:
@@ -43469,7 +43585,7 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
         for key, cached_obj in PLEX_Media.OBJ_BY_ID.items():
             if cached_obj.get('id') == plex_id and cached_obj['type'] != 'Collection':
                 return cached_obj, key
-        err("00190", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
+        err("00191", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
     except ValueError:
         pass
 
@@ -43490,9 +43606,9 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
     elif len(matches) > 1:
         match_strs = [f"{k} ({o.get('title', '?')})" for o, k in matches[:5]]
         suffix = f' ... and {len(matches)-5} more' if len(matches) > 5 else ''
-        err("00191", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
+        err("00192", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
             f"  Matches: {', '.join(match_strs)}{suffix}")
-    err("00192", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
+    err("00193", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
 
 
 def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'error']:
@@ -43508,7 +43624,7 @@ def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'e
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00193", f"Failed to fetch media item from Plex server: {e}")
+        err("00194", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label already exists
     if label in [l.tag for l in item.labels]:
@@ -43541,7 +43657,7 @@ def remove_label_from_item(label: str, plex_id: str) -> Literal['not_found', 're
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00194", f"Failed to fetch media item from Plex server: {e}")
+        err("00195", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label exists
     if label not in [l.tag for l in item.labels]:
@@ -45898,7 +46014,7 @@ def _refuse_words_rewritten_beside(flag: str, takes: str) -> None:
     if not _ARGV_REWRITTEN:
         return
     words = ", ".join(f"'{w}'" for w, _ in _ARGV_REWRITTEN)
-    err("00195", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
+    err("00196", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
                  f"which takes only {takes} and exits before any --list filter is read.\n"
                  "Possible reasons:\n"
                  "  - the word was meant for another option, or as a second value\n"
@@ -45933,7 +46049,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     if _missing_val is not None:
         # v2.0 (nargs='*'): bare --missing gives [] — treat as "no series ref"
         if _missing_val is True or _missing_val == [] or _missing_val == '':
-            err("00196", "--missing requires a series reference (title, Plex ID, or filepath)\n"
+            err("00197", "--missing requires a series reference (title, Plex ID, or filepath)\n"
                 "  Usage: my-plex --missing <show>\n"
                 "         my-plex <library> --missing  (all series in library)\n"
                 "         my-plex <show> --missing     (specific series)\n"
@@ -45987,7 +46103,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                    safe_getattr(args, 'sync', None))
     if sync_target is not None:
         if args.force:
-            err("00197", "--force cannot be used with --sync / --plex-disk-sync\n"
+            err("00198", "--force cannot be used with --sync / --plex-disk-sync\n"
                 "  --force is destructive and requires an explicit direction:\n"
                 "    my-plex --plex2disk --force   (Plex overwrites disk — removes markers for unwatched items)\n"
                 "    my-plex --disk2plex --force   (disk overwrites Plex — marks unwatched in Plex where no marker)")
@@ -46250,7 +46366,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     # Validate parameter dependencies BEFORE checking if commands should run
     # Check if --type is used without --list, --duplicates, or --broken
     if safe_getattr(cmd_args, 'type', None) and not (safe_getattr(cmd_args, 'list', False) or safe_getattr(cmd_args, 'duplicates', False) or safe_getattr(cmd_args, 'broken', False)):
-        err("00198", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
+        err("00199", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
 
     # Check if --resolve is used without a resolve-capable command.
     # Resolve-capable commands today: --duplicates, --no-audio-language,
@@ -46268,14 +46384,14 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         or safe_getattr(cmd_args, 'problems', None) is not None
     )
     if safe_getattr(cmd_args, 'resolve', False) and not _resolve_capable_flags:
-        err("00199", "--resolve can only be used together with one of:\n"
+        err("00200", "--resolve can only be used together with one of:\n"
                   "  --duplicates / --no-audio-language / --junk / --naming /\n"
                   "  --unmatched / --bad-structure / --problems\n"
                   "Example: my-plex --problems --resolve")
 
     # Check if --collections is used without a library (global context = no library)
     if safe_getattr(cmd_args, 'collections', False):
-        err("00200", "--collections requires a library name.\nExample: my-plex lib1 --collections")
+        err("00201", "--collections requires a library name.\nExample: my-plex lib1 --collections")
 
     # Handle --problems: run all problem detection checks with summary
     problems_val = safe_getattr(cmd_args, 'problems', None)
@@ -46374,7 +46490,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
 
     # --tsv/--scrape requires --problems (which already returned above)
     if safe_getattr(cmd_args, 'tsv', False):
-        err("00201", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
+        err("00202", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
 
     # Handle --unmatched [SCOPE]: list items not matched by Plex metadata agent
     unmatched_val = safe_getattr(cmd_args, 'unmatched', None)
@@ -46738,14 +46854,14 @@ def detect_PLEX_OBJ_TYPE(args: argparse.Namespace, obj: str) -> str | None: # de
         else:
             if DBG: print( f"{DBGPFX}detect_PLEX_OPJ_TYPE: obj is NOT of type '{obj_type}'" )
     return None
-    #err("00202", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
+    #err("00203", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
 
 def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args_list: list[str]) -> list[str]:
     """ obj_args_list will be all remaining_args when PLEX_OBJ was found.
         --> we will try parse ALL. If this fails pop off last one, try again, ... until we might succeed."""
     if DBG: print( f"{DBGPFX}execute_plex_cmd(args={args}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
-    if obj_type not in PLEXOBJ[PARSER]: err("00203", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
-    if obj_type not in PLEXOBJ[FN]: err("00204", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[PARSER]: err("00204", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[FN]: err("00205", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     obj_parser: argparse.ArgumentParser = PLEXOBJ[PARSER][obj_type]
     remaining_args: list[str] = []
     no_args_given = len(obj_args_list) == 0
@@ -46797,7 +46913,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         safe_getattr(args, 'plex_disk_sync', None) or safe_getattr(args, 'sync', None))
     if _early_sync is not None and not remaining_args:
         if args.force:
-            err("00205", "--force cannot be used with --sync / --plex-disk-sync")
+            err("00206", "--force cannot be used with --sync / --plex-disk-sync")
         _dry_run = safe_getattr(args, 'dry_run', False)
         # Inline equivalent of execute_global_commands._collapse_scope_arg.
         if _early_sync is True:
@@ -46836,7 +46952,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     # If arg is still in unparsed, it means it wasn't recognized as a valid global command flag
                     if cmd_args is not None and arg in unparsed:
                         # The flag wasn't recognized - it's an invalid flag
-                        err("00206", f"Invalid flag '{arg}'. Not a recognized global command flag."
+                        err("00207", f"Invalid flag '{arg}'. Not a recognized global command flag."
                                      + _flag_hint(arg))
                     if cmd_args is not None: # if we found GLOBAL_CMD: execute && continue
                         if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {cmd_args}" )
@@ -46863,10 +46979,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         else:                      # no PLEXOBJECT and NO GLOBAL_CMD
             match state:
                 case 0:            # in state 0 this should not be: every param needs to be /either/ PLEXOBJECT /or/ GLOBAL_CMD!
-                    if obj is None: err("00207", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
+                    if obj is None: err("00208", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
                     # Series helpful error with available libraries
                     available_libs = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-                    err("00208", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
+                    err("00209", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
                 case 1: # PLEXOBJECT of obj_type found (before): And now NO GLOBAL_CMD & NO new PLEXOBJ --> add arg to obj_args_list
                     obj_args_list.append(arg)
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1| Found new arg for obj_args_list --> now {len(obj_args_list)} items." )
@@ -46874,10 +46990,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1 --> state 3| as no remaining_args left!" )
                     state = 3;
                 case _: # state 2 should NEVER happen here as state 2 should only be set IF PLEXOBJECT FOUND and then directly USED below!
-                    err("00209", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+                    err("00210", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         # We have PLEX_OBJECT obj + obj_args_list + obj_type and EITHER
-        if (state != 2 and state != 3): err("00210", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+        if (state != 2 and state != 3): err("00211", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         execute_plex_cmd(args, obj, obj_type, obj_args_list)  # pyright: ignore[reportArgumentType]  # states 2 and 3 come only after obj and obj_type were set
         match state:
@@ -46933,7 +47049,7 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
             with open(path) as f:
                 return f.readline().strip()
         except OSError as e:
-            err("00211", f"{flag} @{path}: cannot read it -- {e}")
+            err("00212", f"{flag} @{path}: cannot read it -- {e}")
     print(f"\n\u26a0  WARNING: {flag} was given its value on the command line.\n"
           f"   It is now in your shell history, and `ps auxww` showed it to every\n"
           f"   user on this machine while my-plex ran.\n"
@@ -46975,7 +47091,7 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
              + "".join(f"\n      set in {_config_file_label(p)}"
                        for p in CONFIG_RECORD['set_by'][k])
              for k in legacy_set]
-    err("00212", "Legacy config key(s) found:\n" + "\n".join(lines) +
+    err("00213", "Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
 
 
@@ -47078,7 +47194,7 @@ def main():
     # config its old twin --config-file names is not read first.
     _before_dashdash = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
     if any(a.split('=', 1)[0] == '--create' for a in _before_dashdash):
-        err("00213", "Invalid flag '--create'." + _flag_hint('--create'))
+        err("00214", "Invalid flag '--create'." + _flag_hint('--create'))
     # No abbreviations, as in every other parser of the tool: here a prefix of
     # --create-config ('--creat FILE') would write a config nobody asked for.
     config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -47121,7 +47237,7 @@ def main():
             if any(w in _CREATE_CONFIG_QUIET for w in _beside):
                 _hint += ("\n  Without a FILE the template on stdout is this run's only output:"
                           " -Q would silence it.")
-            err("00214", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
+            err("00215", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
                          + ", ".join(f"'{w}'" for w in _beside)
                          + " beside --create-config, which takes only its FILE, -V, -VV, -D, -DD,"
                            " and -Q only with a FILE."
@@ -47140,16 +47256,16 @@ def main():
             # the link first: isdir and isfile look through it
             _kind = ('a link' if os.path.islink(target) else 'a directory' if os.path.isdir(target)
                      else 'a file' if os.path.isfile(target) else 'something else')
-            err("00215", f"refusing to write the config: {target} exists ({_kind})")
+            err("00216", f"refusing to write the config: {target} exists ({_kind})")
         except OSError as e:
-            err("00216", f"cannot create the config {target}: {e.strerror}")
+            err("00217", f"cannot create the config {target}: {e.strerror}")
         try:
             os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask took away
             with os.fdopen(fd, 'w') as f:
                 f.write(config_content)
         except OSError as e:
             os.unlink(target)  # created by this run a moment ago: no half config left
-            err("00217", f"cannot write the config {target}: {e.strerror}")
+            err("00218", f"cannot write the config {target}: {e.strerror}")
         print(f"Created config file: {target} (mode 0600)")
         print(f"Please edit this file to set your PLEX_URL and PLEX_TOKEN (or PLEX_XML_URL)")
         sys.exit(0)
@@ -47267,6 +47383,18 @@ def main():
     _filter_exprs: list[str] = []   # category B expressions collected
     _remove_cols: set[str] = set()  # column headers to remove (from negative Cat-C)
     _translations: list[tuple[str, str]] = []   # (original_token, translated_to) for user echo
+
+    def _field_cols(field: str) -> set[str]:
+        """The columns a filter on this field shows -- the ones -field hides."""
+        col = _NEG_FIELD_MAP.get(field.lower())
+        if col == 'WATCH#':
+            return {'WATCH#', 'LAST-PLAYED', 'PARTIAL-VIEW'}
+        return {col} if col else set()
+    # FILTER_HIDES_COLUMN: each field:value token's translation and its columns,
+    # hidden after the sweep unless a +field:value, a bare field or a +field
+    # anywhere in argv asks for them (_shown_cols).
+    _filter_cols: list[tuple[int, set[str]]] = []
+    _shown_cols: set[str] = set()
     _after_dashdash = False  # once `--` is seen, all remaining tokens are literal title search
     # v2.1: if the user passes an explicit `library:NAME` anywhere in argv,
     # bare words that happen to match library names are treated as
@@ -47368,6 +47496,12 @@ def main():
             _new_argv.append(arg)
             _i += 1
             continue
+        # +field:value filters AND shows its column, whatever FILTER_HIDES_COLUMN
+        # says; the rest of the sweep sees it as field:value.
+        _plus_m = _CAT_B_TOKEN_RE.match(arg[1:]) if arg.startswith('+') else None
+        if _plus_m:
+            _shown_cols |= _field_cols(_plus_m.group('field'))
+            arg = arg[1:]
         # Bare 'unwatched' / 'watched' shortcuts → watched:no / watched:yes filter.
         # '-unwatched' / '-watched' do the same filter AND hide the watch columns.
         _bare_lc = arg.lower().lstrip('-')
@@ -47380,6 +47514,7 @@ def main():
                 _translations.append((arg, f"--list filter: watched={_val}  (and hide WATCH# columns)"))
             else:
                 _translations.append((arg, f"--list filter: watched={_val}"))
+                _filter_cols.append((len(_translations) - 1, _field_cols('watched')))
             if DBG: print(f" ~~~ Shortcut '{arg}' → watched={_val}", file=sys.stderr)
             _i += 1
             continue
@@ -47396,6 +47531,15 @@ def main():
             _inject_flags += ['--type', _type_val]
             _translations.append((arg, f"--type {_type_val}"))
             if DBG: print(f" ~~~ Shortcut '{arg}' → --type {_type_val}", file=sys.stderr)
+            _i += 1
+            continue
+        # sort:<field>[+|-] orders the listing, and shows its column as the
+        # bare field token does.
+        if (_sort := SortSpec.parse(arg)) is not None:
+            PLEX_Media._SORT_BY = _sort
+            _filter_exprs.append(f"+{_sort.name}")
+            _translations.append((arg, f"--list order: {_sort.name}, "
+                                       f"{'descending' if _sort.descending else 'ascending'}"))
             _i += 1
             continue
         # v2.11: promote --<flag> listing commands to compound-filter atoms.
@@ -47440,9 +47584,11 @@ def main():
         #       filter-eval time (works for valid library names; errors
         #       cleanly for invalid ones).
         if _paren_depth > 0:
-            if _CAT_B_TOKEN_RE.match(arg) or arg in ('AND', 'OR', 'NOT', '(', ')'):
+            if (_pm := _CAT_B_TOKEN_RE.match(arg)) or arg in ('AND', 'OR', 'NOT', '(', ')'):
                 _filter_exprs.append(arg)
                 _translations.append((arg, f"--list atom (inside parens): {arg}"))
+                if _pm:
+                    _filter_cols.append((len(_translations) - 1, _field_cols(_pm.group('field'))))
             elif _explicit_library_used:
                 # v2.56: avoid double-prefix when user already typed `title~…`.
                 _filter_exprs.append(arg if arg.startswith(('title~','title:','title=','originaltitle~','originaltitle:','originaltitle=','~')) else f"title~{arg}")
@@ -47473,9 +47619,11 @@ def main():
             expr = f"{field}{op_norm}{val}"
             _filter_exprs.append(expr)
             _translations.append((arg, f"--list filter: {expr}"))
+            _filter_cols.append((len(_translations) - 1, _field_cols(field)))
             if DBG: print(f" ~~~ Filter token '{arg}' → expr '{expr}'", file=sys.stderr)
         elif _mc and not arg.startswith('-'):
             field = _mc.group('field').lower()
+            _shown_cols |= _field_cols(field)
             _filter_exprs.append(f"+{field}")
             _translations.append((arg, f"--list column: {field}"))
             if DBG: print(f" ~~~ Display token '{arg}' → column '{field}'", file=sys.stderr)
@@ -47531,6 +47679,7 @@ def main():
             # marker — pass through to the compound filter parser, never
             # treat as a title search.
             if arg.startswith('+') and len(arg) > 1:
+                _shown_cols |= _field_cols(arg[1:])
                 _filter_exprs.append(arg)
                 _translations.append((arg, f"--list display column: {arg}"))
                 if DBG: print(f" ~~~ Display column '{arg}' → filter atom", file=sys.stderr)
@@ -47557,6 +47706,14 @@ def main():
             else:
                 _new_argv.append(arg)
         _i += 1
+    # A filter hides its own column (FILTER_HIDES_COLUMN), unless argv shows it.
+    if FILTER_HIDES_COLUMN:
+        for _ti, _cols in _filter_cols:
+            _hidden = _cols - _shown_cols
+            if _hidden:
+                _remove_cols |= _hidden
+                _orig, _dest = _translations[_ti]
+                _translations[_ti] = (_orig, f"{_dest}  (and hide {', '.join(sorted(_hidden))})")
     # Store negative columns globally for _list_filtered to use
     PLEX_Media._REMOVE_COLS = _remove_cols
     _ARGV_REWRITTEN[:] = _translations   # for the commands that read no --list
@@ -47663,6 +47820,10 @@ def main():
     if '--complete' in sys.argv:
         _ci = sys.argv.index('--complete')
         _complete_what = sys.argv[_ci + 1].lower() if _ci + 1 < len(sys.argv) else ''
+        if _complete_what == 'sort':
+            # the fields sort:<field> takes -- no cache needed
+            print('\n'.join(SORT_FIELDS))
+            sys.exit(0)
         global CACHE_FILE, LOCK_FILE
         if not os.path.isabs(CACHE_FILE):
             CACHE_FILE = os.path.join(_data_home(), CACHE_FILE)
@@ -47922,7 +48083,7 @@ def main():
     try:
         (args, remaining_args) = main_parser.parse_known_args()
     except (argparse.ArgumentError, SystemExit) as e:
-        err("00218", f"{e}\nUse --help to see available options.")
+        err("00219", f"{e}\nUse --help to see available options.")
     # A near-miss is answered by the flag it misses, before any positional
     # word is judged: otherwise `--creat FILE` is refused for its FILE.
     _known = {o for p in (main_parser, GLOBAL_CMD_PARSER)
@@ -47930,14 +48091,14 @@ def main():
     for _w in remaining_args:
         _m = _meant_flag(_w, _known)
         if _m is not None:
-            err("00219", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
+            err("00220", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
     # The second root check.  The first one, in my_plex_boot.main(), judged
     # argv before any parser existed; whether this run IS a help request is
     # the parser's answer, so a root run it misjudged as print-only stops
     # here, before any command runs.  (The bare run is the usage, and
     # --version was answered at import.)
     if _AS_ROOT and args.help is None and len(sys.argv) > 1:
-        err("00220", _boot.root_refusal())
+        err("00221", _boot.root_refusal())
     DBG = args.debug
     DEEPDBG = args.deepdebug
     VRB = args.verbose
@@ -47969,11 +48130,11 @@ def main():
 
     # Check if --force is used without --update-cache
     if args.force and not args.update_cache:
-        err("00221", "--force can only be used together with --update-cache.\nExample: my-plex --update-cache --force")
+        err("00222", "--force can only be used together with --update-cache.\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache:
-        err("00222", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
+        err("00223", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
     # Confirm --force-plex operation (deletes cache and rebuilds)
     if args.from_scratch and args.update_cache:
@@ -48500,7 +48661,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00223",
+    err("00224",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -48515,7 +48676,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00224",
+    err("00225",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"

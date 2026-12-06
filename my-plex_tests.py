@@ -4293,6 +4293,80 @@ class TestFilter(unittest.TestCase):
         self.assertRegex(result.stdout, r'(Series|Episode):\d+')
 
 
+class TestFilterHidesColumn(unittest.TestCase):
+    """A filter token hides its own column (FILTER_HIDES_COLUMN, default True);
+    +field:value filters and shows it; a bare field adds a column.
+
+    The real case (2026-12-06): `my-plex type:movie genre:roman genre:comedy
+    watched:no rating` showed a GENRE column whose every cell repeated the
+    filter.  The fixture library has no 'roman', so genre:comedy stands in,
+    and no ratings -- an all-empty column is dropped -- so the bare field is
+    size, whose column the fixture fills."""
+
+    _TOKENS = ('type:movie', 'genre:comedy', 'watched:no', 'size')
+
+    def _run(self, *args: str, conf: str = '') -> str:
+        """my-plex's stdout for these arguments, against the fixture library;
+        -V, as the header line prints only there."""
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf or _fixture_conf(), '-V', *args],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def _header(self, out: str) -> list[str]:
+        """The column names of the listing's header line."""
+        lines = [l for l in out.splitlines() if l.startswith('KEY ')]
+        self.assertTrue(lines, f"no header line in:\n{out}")
+        return lines[0].split()
+
+    def test_a_filter_hides_its_column_and_a_bare_field_shows_its_own(self):
+        out = self._run('library1', *self._TOKENS)
+        self.assertIn('Movie:1', out)
+        self.assertNotIn('Movie:2', out, "genre:comedy did not filter")
+        header = self._header(out)
+        self.assertNotIn('GENRE', header, out)
+        self.assertNotIn('WATCH#', header, out)
+        self.assertIn('SIZE', header, out)
+
+    def test_an_operator_filter_hides_its_column_too(self):
+        out = self._run('library1', 'type:movie', 'year>2003')
+        self.assertIn('Movie:2', out)
+        self.assertNotIn('Movie:1', out, "year>2003 did not filter")
+        self.assertNotIn('YEAR', self._header(out), out)
+
+    def test_plus_field_value_filters_and_shows_its_column(self):
+        out = self._run('library1', 'type:movie', '+genre:comedy', 'watched:no', 'size')
+        self.assertIn('Movie:1', out)
+        self.assertNotIn('Movie:2', out, "+genre:comedy did not filter")
+        self.assertIn('GENRE', self._header(out))
+
+    def test_a_bare_field_shows_the_column_its_filter_hid(self):
+        self.assertIn('GENRE', self._header(self._run('library1', *self._TOKENS, 'genre')))
+
+    def test_minus_field_value_hides_even_when_the_key_is_off(self):
+        out = self._run('library1', 'type:movie', '-genre:comedy', conf=self._conf_off())
+        self.assertNotIn('GENRE', self._header(out))
+
+    def test_with_the_key_off_a_filter_shows_its_column(self):
+        out = self._run('library1', *self._TOKENS, conf=self._conf_off())
+        self.assertIn('Movie:1', out)
+        self.assertIn('GENRE', self._header(out))
+
+    def test_help_scope_states_the_rule_and_its_key(self):
+        out = self._run('--help', 'scope')
+        self.assertIn('A FILTER HIDES ITS OWN COLUMN (FILTER_HIDES_COLUMN', out)
+        self.assertIn('+genre:comedy             filters AND shows GENRE', out)
+
+    def _conf_off(self) -> str:
+        """The fixture's config with FILTER_HIDES_COLUMN = False, in a temp dir."""
+        d = tempfile.mkdtemp(prefix='my-plex-filter-hides-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = os.path.join(d, 'my-plex.conf')
+        with open(_fixture_conf()) as src, open(conf, 'w') as dst:
+            dst.write(src.read() + "FILTER_HIDES_COLUMN = False\n")
+        return conf
+
+
 class TestDefaultScope(unittest.TestCase):
     """Tests for DEFAULT_SCOPE config variable — default filter tokens for listing commands."""
 
@@ -4391,9 +4465,9 @@ class TestDefaultScope(unittest.TestCase):
         self.assertNotIn('ERROR', result.stdout + result.stderr)
 
     def test_bare_token_combined_with_filter(self):
-        """Bare token + filter token must work together (e.g. 'lang:en genre'):
-        the filter's column (AUDIO) and the bare token's (GENRE) in one header."""
-        result = self._run(self._any_lib, 'watched:no', 'lang:en', 'genre', '-V')
+        """Bare token + filter token must work together (e.g. '+lang:en genre'):
+        the shown filter's column (AUDIO) and the bare token's (GENRE) in one header."""
+        result = self._run(self._any_lib, 'watched:no', '+lang:en', 'genre', '-V')
         header_lines = [l for l in result.stdout.splitlines() if 'AUDIO' in l and 'GENRE' in l]
         self.assertTrue(len(header_lines) >= 1, f"Must show both AUDIO and GENRE columns: {result.stdout}")
 
@@ -21902,6 +21976,121 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         self.assertEqual((record.get('viewCount'), record.get('userRating')), (3, 8.0))
 
 
+class TestSortToken(unittest.TestCase):
+    """sort:<field> orders a listing: `my-plex type:movie genre:romance
+    genre:comedy unwatched sort:rating` (the user, 2026-12-06) -- by RATING,
+    highest first, with its RATING column; sort:<field>+ lowest first,
+    sort:<field>- highest first; an item without the value comes last."""
+
+    # title, genres, audienceRating, viewCount -- titles A-Z are not rating order
+    MOVIES = (('Alpha Love', ['Romance', 'Comedy'], 6.1, 0),
+              ('Zulu Love',  ['Romance', 'Comedy'], 8.4, 0),
+              ('Mid Love',   ['Romance', 'Comedy'], 7.2, 0),
+              ('Beta Love',  ['Romance', 'Comedy'], None, 0),   # unrated
+              ('Seen Love',  ['Romance', 'Comedy'], 9.5, 1),    # watched
+              ('Only Love',  ['Romance'],           9.9, 0))    # no comedy
+
+    @classmethod
+    def setUpClass(cls):
+        import atexit
+        import copy
+        m = _main_module()
+        src = os.path.dirname(_fixture_conf())
+        d = tempfile.mkdtemp(prefix='my-plex-sort-')
+        atexit.register(shutil.rmtree, d, True)
+        with open(os.path.join(src, 'cache.pkl'), 'rb') as f:
+            cache = pickle.load(f)
+        template = cache['obj_by_id']['Movie:1']
+        for n, (title, genres, rating, views) in enumerate(cls.MOVIES, start=101):
+            key = f'Movie:{n}'
+            fp = f"/lib/library1/{title} (2020)/{title.lower().replace(' ', '.')}.2020.mkv"
+            o = copy.deepcopy(template)
+            (version, fi), = o['files'].items()
+            fi['filepath'] = fp
+            o.update({'id': str(n), 'item_id': str(n), 'title': title, 'originalTitle': title,
+                      'file': fp, 'genres': m._normalize_genres(genres),
+                      'audienceRating': rating, 'viewCount': views})
+            cache['obj_by_id'][key] = o
+            cache['obj_by_library']['library1']['Movie'].append(key)
+            cache['obj_by_filepath'][fp] = [key]
+            cache['obj_by_movie'][key] = {version: fp}
+        with open(os.path.join(d, 'cache.pkl'), 'wb') as f:
+            pickle.dump(cache, f)
+        with open(os.path.join(src, 'my-plex.conf')) as f:
+            conf = f.read().replace(src, d)
+        # no default watched:no -- it would order every listing by rating
+        # (unwatched's own order) and hide what sort: does
+        conf += "\nDEFAULT_SCOPE = ''\n"
+        cls._conf = os.path.join(d, 'my-plex.conf')
+        with open(cls._conf, 'w') as f:
+            f.write(conf)
+
+    def _run(self, *args: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', self._conf, *args],
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT)
+        return r, r.stdout + r.stderr
+
+    def _titles(self, out: str) -> list[str]:
+        """The listed rows' titles, in the order printed."""
+        by_key = {f'Movie:{n}': t for n, (t, *_rest) in enumerate(self.MOVIES, start=101)}
+        keys = [line.split()[0] for line in out.splitlines() if line.startswith('Movie:')]
+        return [by_key.get(k, k) for k in keys]
+
+    def test_zsh_completion_offers_the_sortable_fields(self):
+        r, out = self._run('--complete', 'sort')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(r.stdout.split(), list(_main_module().SORT_FIELDS), out)
+
+    def test_the_users_case_lists_unwatched_romantic_comedies_by_rating(self):
+        r, out = self._run('-V', 'type:movie', 'genre:romance', 'genre:comedy', 'unwatched', 'sort:rating')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out), ['Zulu Love', 'Mid Love', 'Alpha Love', 'Beta Love'], out)
+        header = next((line for line in out.splitlines() if line.startswith('KEY')), '')
+        self.assertIn('RATING', header.split(), out)
+
+    def test_the_same_without_sort_is_unchanged(self):
+        """The characterisation: unwatched already lists highest-rated first."""
+        r, out = self._run('-V', 'type:movie', 'genre:romance', 'genre:comedy', 'unwatched')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out), ['Zulu Love', 'Mid Love', 'Alpha Love', 'Beta Love'], out)
+
+    def test_sort_overrides_the_order_a_filter_implies(self):
+        """unwatched alone orders by rating; sort:title orders A-Z instead."""
+        r, out = self._run('genre:romance', 'genre:comedy', 'unwatched', 'sort:title')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out), ['Alpha Love', 'Beta Love', 'Mid Love', 'Zulu Love'], out)
+
+    def test_sort_needs_no_other_filter(self):
+        """Without a filter the listing is by filepath; sort:rating orders it by
+        RATING, the unrated movie last."""
+        r, out = self._run('-V', 'genre:romance', 'sort:rating')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out),
+                         ['Only Love', 'Seen Love', 'Zulu Love', 'Mid Love', 'Alpha Love', 'Beta Love'], out)
+
+    def test_a_plus_sorts_lowest_first_and_the_unrated_still_last(self):
+        r, out = self._run('genre:comedy', 'unwatched', 'sort:rating+')
+        self.assertEqual(r.returncode, 0, out)
+        titles = [t for t in self._titles(out) if t.endswith(' Love')]
+        self.assertEqual(titles, ['Alpha Love', 'Mid Love', 'Zulu Love', 'Beta Love'], out)
+
+    def test_a_minus_sorts_text_z_to_a(self):
+        r, out = self._run('genre:romance', 'genre:comedy', 'unwatched', 'sort:title-')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out), ['Zulu Love', 'Mid Love', 'Beta Love', 'Alpha Love'], out)
+
+    def test_an_unknown_field_is_an_error_naming_the_fields(self):
+        r, out = self._run('genre:romance', 'sort:colour')
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("ERROR 00114 [1]: sort:colour: no field 'colour'", out)
+        self.assertIn('rating', out)
+
+    def test_help_scope_names_the_sort_token(self):
+        r, out = self._run('--help', 'scope')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn('sort:<field>', out)
+
+
 _UNITTEST_SCOPES = {
     'cache':      [TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
@@ -21944,7 +22133,7 @@ _UNITTEST_SCOPES = {
     'refactor':   [TestRefactoredMethodNames, TestDeadCodeRemoval,
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
-    'filter':     [TestFilter, TestDefaultScope],
+    'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope],
     'misc':       [TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
@@ -21958,6 +22147,7 @@ _UNITTEST_SCOPES = {
     'unrecognized':       [TestUnrecognized],
     'layout':             [TestLayoutFilter, TestUncataloguedFolderMove],
     'compound':           [TestCompoundFilter],
+    'sort':               [TestSortToken],
     'sync':               [TestSyncDispatchAndDoubleMarkerFix],
     'naming':             [TestNaming],
     'v269':               [TestV269RetroactiveCoverage],
