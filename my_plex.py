@@ -7642,8 +7642,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("machine's own addresses, which known_hosts has no key for. There")
             print("--install adds the machine's own public host keys, from")
             print("/etc/ssh/ssh_host_*_key.pub, to the known_hosts file ssh uses for")
-            print("the alias. Nothing comes from the network; for another machine's")
-            print("address nothing is recorded.")
+            print("the alias, except a type this ssh does not accept (`ssh -Q key`:")
+            print("ssh-dss since OpenSSH 10). Nothing comes from the network; for")
+            print("another machine's address nothing is recorded. The summary names")
+            print("the keys recorded beside the Host entry's outcome.")
             print()
             print("It ends with one real login, `ssh <alias> true` in BatchMode, and")
             print('its exit code: resolving proves nothing about a key. A failed')
@@ -8814,8 +8816,10 @@ def _record_own_host_key(alias: str, host: str, port: int) -> int:
     SSH_HOST_KEYS_DIR, ARE the keys that login meets, so each one missing
     is added to the known_hosts file ssh uses for ALIAS, under the name ssh
     looks it up by (HostKeyAlias, else HOST, `[HOST]:PORT` off port 22).
-    Nothing is taken from the network.  Returns how many were added; 0 --
-    and nothing printed -- when HOST is another machine."""
+    A key of a type this ssh does not accept (`ssh -Q key`: ssh-dss since
+    OpenSSH 10) is skipped: recorded, it would be a dead line.  Nothing is
+    taken from the network.  Returns how many were added; 0 -- and nothing
+    printed -- when HOST is another machine."""
     import glob
     import subprocess
     if not _is_this_machine(host):
@@ -8833,9 +8837,13 @@ def _record_own_host_key(alias: str, host: str, port: int) -> int:
                      f"  - this system keeps them elsewhere")
     found = subprocess.run(['ssh-keygen', '-F', name, '-f', known], capture_output=True, text=True).stdout
     there = {tuple(ln.split()[1:3]) for ln in found.splitlines() if ln.strip() and not ln.startswith('#')}
-    missing = [k for k in keys if tuple(k) not in there]
+    accepted = set(subprocess.run(['ssh', '-Q', 'key'], capture_output=True, text=True).stdout.split())
     print(f"    > host key  {name} is this machine: {len(keys)} key(s) in {SSH_HOST_KEYS_DIR},"
-          f" {len(keys) - len(missing)} already in {known}")
+          f" {sum(1 for k in keys if tuple(k) in there)} already in {known}")
+    for kind, _blob in keys:
+        if kind not in accepted:
+            print(f"    > {name} {kind:28s} [skipped: not a key type this ssh accepts (ssh -Q key)]")
+    missing = [k for k in keys if tuple(k) not in there and k[0] in accepted]
     if missing:
         old = open(known).read() if os.path.exists(known) else ''
         lines = [f"{name} {kind} {blob}" for kind, blob in missing]
@@ -8846,12 +8854,14 @@ def _record_own_host_key(alias: str, host: str, port: int) -> int:
     return len(missing)
 
 
-def _install_ssh_entry(remote: tuple[str, str, int]) -> Literal['written', 'migrated', 'unchanged']:
+def _install_ssh_entry(remote: tuple[str, str, int]) -> str:
     """The ssh half of --install: make PLEX_DB_REMOTE_HOST resolve to
     PLEX_DB_REMOTE, through a Host block in my-plex's own ~/.ssh/my-plex.conf
-    and ONE Include line at the top of the ssh config.  Returns the outcome
-    for the summary: 'written', 'migrated' or 'unchanged'.  REMOTE is
-    PLEX_DB_REMOTE parsed, (user, host, port): cmd_install requires it.
+    and ONE Include line at the top of the ssh config.  Returns the half's
+    clause of the summary, naming only what this run wrote: `ssh Host entry
+    written|migrated|unchanged`, then `; N host key(s) recorded` when the
+    server's own keys were added.  REMOTE is PLEX_DB_REMOTE parsed, (user,
+    host, port): cmd_install requires it.
 
     ssh takes the FIRST value it obtains for each option, so a second block
     would silently do nothing; a block written by hand is therefore MOVED
@@ -8998,8 +9008,7 @@ def _install_ssh_entry(remote: tuple[str, str, int]) -> Literal['written', 'migr
     print(f"    > ssh -G {alias}: {got['user']}@{got['hostname']} port {got['port']}"
           + (f", key {offered}" if ident else "")
           + ("   [nothing written]" if outcome == 'unchanged' else ""))
-    if _record_own_host_key(alias, host, port) and outcome == 'unchanged':
-        outcome = 'written'
+    recorded = _record_own_host_key(alias, host, port)
 
     import subprocess
     r = subprocess.run(_ssh_args(alias, multiplex=False) + ['true'],
@@ -9014,7 +9023,8 @@ def _install_ssh_entry(remote: tuple[str, str, int]) -> Literal['written', 'migr
                         f" a key outside ssh's default places is named by PLEX_DB_REMOTE_IDENTITY\n")
                      + f"  - the host is off or unreachable from here\n"
                      f"  - a firewall holds the connection")
-    return outcome
+    return f"ssh Host entry {outcome}" + (
+        f"; {recorded} host key{'' if recorded == 1 else 's'} recorded" if recorded else "")
 
 
 # How a config layer is named where my-plex prints it.
@@ -9158,12 +9168,12 @@ def cmd_install() -> NoReturn:
         print(f"    > LITTLE_SNITCH_CLI in the site config points at it elsewhere")
         firewall = "no firewall rule (no my-little-snitch)"
     print()
-    outcome = _install_ssh_entry(remote)
+    ssh_half = _install_ssh_entry(remote)
     print()
     log = _own_reencode_daemon_log()
     if log:
         print()
-    print(f" >>> SUMMARY  --install: {firewall}; ssh Host entry {outcome}" + (f"; {log}" if log else ""))
+    print(f" >>> SUMMARY  --install: {firewall}; {ssh_half}" + (f"; {log}" if log else ""))
     sys.exit(0)
 
 

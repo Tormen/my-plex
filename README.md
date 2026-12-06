@@ -438,8 +438,10 @@ addresses, where nobody ever logged in by hand: known_hosts has no key for
 it, and a BatchMode login ends in `Host key verification failed`. There
 `--install` adds the machine's own public host keys, read from
 `/etc/ssh/ssh_host_*_key.pub`, to the known_hosts file ssh uses for the
-alias, under the name ssh looks up (`[host]:port` off port 22). Nothing comes
-from the network, so no key is taken on trust. For an address of any other
+alias, under the name ssh looks up (`[host]:port` off port 22) -- except a
+key type that ssh does not accept (`ssh -Q key`: ssh-dss since OpenSSH 10),
+which would only be a dead line. Nothing comes from the network, so no key is
+taken on trust. For an address of any other
 machine nothing is recorded: its key comes from a login.
 
 It ends with one real login, `ssh <alias> true` in BatchMode, and prints its
@@ -560,6 +562,10 @@ On the Plex server, between `ssh -G` and the login, the host keys follow:
     > 192.0.2.10 ssh-ed25519                  [recorded in /Users/plexuser/.ssh/known_hosts]
     > 192.0.2.10 ssh-rsa                      [recorded in /Users/plexuser/.ssh/known_hosts]
 ```
+
+and the summary names them beside the Host entry, only what that run wrote:
+`ssh Host entry written; 3 host keys recorded`, or, the entry already right,
+`ssh Host entry unchanged; 1 host key recorded`.
 
 ### Requirements
 - Python 3.10+ (uses `match/case`): under an older `python3` every command,

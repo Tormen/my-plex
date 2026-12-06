@@ -16587,8 +16587,9 @@ def _fake_ssh_env(login_rc: int = 0, find_listing: str | None = None, log: str |
         stub = os.path.join(_FAKE_SSH_DIR, 'ssh')
         with open(stub, 'w') as f:
             f.write(f"""#!/bin/dash
-# -G only prints the effective config: the real ssh does that
-case " $* " in *" -G "*) exec {shlex.quote(real)} "$@";; esac
+# -G prints the effective config, -Q what this ssh supports: the real ssh
+# does both, and neither connects
+case " $* " in *" -G "*|*" -Q "*) exec {shlex.quote(real)} "$@";; esac
 exec {shlex.quote(sys.executable)} -I {shlex.quote(server)} "$@"
 """)
         os.chmod(stub, 0o755)
@@ -19868,6 +19869,28 @@ class TestInstallSshEntry(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr[-500:])
         self.assertEqual(self.read(known), before, "a second run changed known_hosts")
         self.assertIn('ssh Host entry unchanged', r2.stdout)
+
+    def test_the_summary_names_what_the_ssh_half_wrote(self):
+        """ada, 2026-12-06, my-plex v4+261: the Host entry was already right
+        (`ssh -G my-plex: ... [nothing written]`), one host key was missing
+        and got recorded -- an ssh-dss key, which this ssh no longer accepts
+        -- and the SUMMARY said `ssh Host entry written`.  Replayed: the entry
+        is right, a key is added to /etc/ssh beside a DSA one; the summary
+        names the entry unchanged and the one key recorded, and the DSA key
+        is never recorded."""
+        keys, known, _pub = self.server()
+        with open(os.path.join(keys, 'ssh_host_dsa_key.pub'), 'w') as f:
+            f.write("ssh-dss AAAAB3NzaC1kc3MAAACBAP8fakefakefake= root@server\n")
+        r = self.install(remote='me@127.0.0.1:2222', host_keys=keys)
+        self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ecdsa', '-N', '', '-C', '',
+                        '-f', os.path.join(keys, 'ssh_host_ecdsa_key')], check=True)
+        r2 = self.install(remote='me@127.0.0.1:2222', host_keys=keys)
+        self.assertEqual(r2.returncode, 0, r2.stdout[-800:] + r2.stderr[-800:])
+        summary = [ln for ln in r2.stdout.splitlines() if 'SUMMARY' in ln]
+        self.assertEqual(len(summary), 1, r2.stdout[-800:])
+        self.assertTrue(summary[0].endswith('ssh Host entry unchanged; 1 host key recorded'), summary[0])
+        self.assertNotIn('ssh-dss', self.read(known), "a key this ssh does not accept was recorded")
 
     def test_another_machine_gets_no_key_of_this_one(self):
         """192.0.2.10 is no address of this machine: its key can only come
