@@ -6118,7 +6118,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Passed: the original to the trash, the encode takes its name -- .mkv,")
             print("  without the label -- and its .srt/.nfo follow.  A labelled folder loses")
             print("  the label at its first file done; the files under it not done yet carry")
-            print("  it instead.  The cache follows in the same run; Plex rescans the library.")
+            print("  it instead.  The cache follows in the same run; Plex scans each folder")
+            print("  a swap changed, that folder alone, even when it watches the disk itself.")
             print("  Log: ~/.my-plex/logs/reencode_resolve_<TS>.json (my-handbrake's output")
             print("  beside it, .handbrake.log).")
             print()
@@ -39942,23 +39943,25 @@ def _reencode_failed(code: str, message: str) -> str:
     return _nonfatal_err(code, message)
 
 
-def _rescan_libraries(libraries: set[str]) -> None:
-    """Have Plex rescan LIBRARIES (lib.update()), unless it watches the disk."""
-    if not libraries:
+def _rescan_folders(folders: dict[str, set[str]]) -> None:
+    """Have Plex scan each changed folder of FOLDERS ({library: folders}),
+    that folder alone (section.update(path=)).  Asked even when Plex's 'Scan
+    my library automatically' is on: on ada its FSEvents never reported a
+    change on /Volumes/2, and an encode stayed under its old path until the
+    daily scheduled scan."""
+    if not folders:
         return
     plex = ensure_plex_api(required=False)
     if plex is None:
-        print(f"    > Plex not reachable: `my-plex <LIBRARY> --scan` for {', '.join(sorted(libraries))}")
+        print(f"    > Plex not reachable: `my-plex <LIBRARY> --scan` for {', '.join(sorted(folders))}")
         return
-    if _detect_plex_auto_scan_enabled():
-        print(">>> Plex auto-update-on-disk-change is enabled -- skipping manual lib.update().")
-        return
-    for name in sorted(libraries):
-        try:
-            plex.library.section(name).update()
-            print(f"    > Plex rescans '{name}'")
-        except PLEX_ERRORS as e:
-            print(f"WARNING: the rescan of '{name}' failed: {e}", file=sys.stderr)
+    for name in sorted(folders):
+        for folder in sorted(folders[name]):
+            try:
+                plex.library.section(name).update(path=folder)
+                print(f"    > Plex scans {folder} in '{name}'")
+            except PLEX_ERRORS as e:
+                print(f"WARNING: the scan of {folder} in '{name}' failed: {e}", file=sys.stderr)
 
 
 class _ReencodeRun:
@@ -39976,7 +39979,7 @@ class _ReencodeRun:
         self.failed: list[str] = []         # one line per failed file
         self.records: list[dict[str, Any]] = []
         self.before = self.after = 0
-        self.libraries: set[str] = set()
+        self.folders: dict[str, set[str]] = {}  # per library, the folders the swaps changed
         self.reported_window = False
         ts = datetime.now().strftime('%Y%m%d_%H%M%S')
         logs = os.path.join(_data_home(), '.my-plex', 'logs')
@@ -40173,8 +40176,12 @@ class _ReencodeRun:
         refresh_ondisk_labels_from_cache()
         if not READ_ONLY_MODE:
             update_and_save_cache(build_media_cache_dict())
-        if item.library:
-            self.libraries.add(item.library)
+        # The folder that changed: FINAL's own, or, where a folder above it
+        # lost its label, the one holding that renamed folder.
+        library = item.library or library_of_path(final)
+        if library:
+            changed = os.path.commonpath([os.path.dirname(src), os.path.dirname(final)])
+            self.folders.setdefault(library, set()).add(changed)
         before = item.size or 0
         self.before += before
         self.after += size
@@ -40381,7 +40388,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
         for s, h in previous.items():
             signal.signal(s, h)
     if run.done:
-        _rescan_libraries(run.libraries)
+        _rescan_folders(run.folders)
     if run.failed and scheduled:
         run.mail(f"my-plex: {len(run.failed)} reencode(s) FAILED",
                  "--reencode --resolve could not encode:\n\n" + "\n".join(f"  {f}" for f in run.failed) + "\n")

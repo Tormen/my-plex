@@ -206,8 +206,9 @@ episode files). `--reencode --resolve [SCOPE]` encodes everything labelled:
   file done under it, and the files under it not encoded yet carry the label
   instead -- so a series cut off by the window is taken up where it stopped.
 - **The cache** follows each swap and is saved at once (temp file + rename),
-  so a cut later in the night loses nothing; Plex rescans the library
-  (`lib.update()`).
+  so a cut later in the night loses nothing; Plex scans each folder a swap
+  changed, that folder alone (`section.update(path=)`) -- also when its
+  "Scan my library automatically" is on, whose disk events may never come.
 - **The log:** `~/.my-plex/logs/reencode_resolve_<TS>.json`, one record per
   file (sizes, time, result); my-handbrake's output beside it
   (`.handbrake.log`).

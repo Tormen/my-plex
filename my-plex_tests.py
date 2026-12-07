@@ -20652,6 +20652,54 @@ class TestReencodeResolve(unittest.TestCase):
         self.m.refresh_ondisk_labels_from_cache()
         self.assertEqual(PLEX_Media.OBJ_BY_ONDISK_LABEL.get('reencode'), ['Episode:12'])
 
+    def fake_plex(self, watches_the_disk: bool) -> list[tuple[str, str | None]]:
+        """A Plex whose 'Scan my library automatically' is WATCHES_THE_DISK;
+        returns the list its sections' update(path=) calls land in."""
+        scans: list[tuple[str, str | None]] = []
+
+        class Section:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def update(self, path: str | None = None) -> None:
+                scans.append((self.name, path))
+
+        class Library:
+            def section(self, name: str) -> Section:
+                return Section(name)
+
+        class Settings:
+            def get(self, _key: str) -> bool:
+                return watches_the_disk
+
+        class Plex:
+            library = Library()
+            settings = Settings()
+
+        def plex(required: bool = True) -> Plex:
+            return Plex()
+        self.m.ensure_plex_api = plex
+        return scans
+
+    def test_Plex_scans_the_folder_each_encode_changed_even_when_it_watches_the_disk(self):
+        """ada, 2026-11-25: 'Scan my library automatically' on, yet Plex saw
+        no FSEvent on /Volumes/2 -- Movie:121711 stayed at its
+        [reencode]/...mp4 path in the Plex DB 2.5 h after its 10:13:48
+        encode, and _rescan_libraries() had skipped the scan because the
+        setting was on.  Each encode now has Plex scan the folder it
+        changed: the file's own, or, where a folder lost its label, the
+        folder holding the renamed one."""
+        scans = self.fake_plex(watches_the_disk=True)
+        a = self.put('A (2001)/a [reencode].avi')
+        b = self.put('B (2002) [reencode]/b.mp4')
+        self.cache('Movie:1', a, added=2)
+        self.cache('Movie:2', b, added=1)
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertTrue(os.path.exists(os.path.join(self.media, 'B (2002)', 'b.mkv')), out + errs)
+        self.assertEqual(sorted(scans), [('lib1', self.media), ('lib1', os.path.dirname(a))], out + errs)
+        self.assertIn(f"    > Plex scans {os.path.dirname(a)} in 'lib1'", out)
+
     def test_a_path_is_encoded_labelled_or_not_every_video_file_under_it(self):
         a = self.put('dir/sub/a.mkv')
         b = self.put('dir/b.avi')
