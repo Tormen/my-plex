@@ -47538,6 +47538,7 @@ def main():
         if (_sort := SortSpec.parse(arg)) is not None:
             PLEX_Media._SORT_BY = _sort
             _filter_exprs.append(f"+{_sort.name}")
+            _shown_cols |= _field_cols(_sort.name)
             _translations.append((arg, f"--list order: {_sort.name}, "
                                        f"{'descending' if _sort.descending else 'ascending'}"))
             _i += 1

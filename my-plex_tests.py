@@ -15642,18 +15642,20 @@ class TestSshOptions(unittest.TestCase):
         """_ssh_args is the only place -- the function's own docstring has said
         so for a while, and two callers were ignoring it.
 
-        `ssh -G` is exempt, and the exemption is narrow on purpose: -G prints
-        the effective configuration and OPENS NO CONNECTION, so every option
-        this guard exists for -- BatchMode, ConnectTimeout, ControlMaster=no
-        -- has nothing to act on. _ssh_remote() asks it what an ssh alias
-        stands for, which is config reading, not talking to a host. Any ssh
-        that could connect is still an offender."""
+        A query of ssh itself is exempt, and the exemption is narrow on
+        purpose: `ssh -G` (the effective configuration) and `ssh -Q` (what
+        this ssh supports) OPEN NO CONNECTION, so every option this guard
+        exists for -- BatchMode, ConnectTimeout, ControlMaster=no -- has
+        nothing to act on. _ssh_remote() asks -G what an ssh alias stands
+        for; _record_own_host_key() asks `-Q key` which key types this ssh
+        accepts. Any ssh that could connect is still an offender."""
         src = io.open(TOOL_SOURCE, encoding='utf-8').read()
         lines = src.splitlines()
         offenders = [f"line {n}" for n, line in enumerate(lines, 1)
                      if "['ssh'," in line.replace(" ", "")
                      and '_ssh_opts(' not in line
-                     and "'-G'" not in line.replace(" ", "")
+                     and "['ssh','-G'" not in line.replace(" ", "")
+                     and "['ssh','-Q'" not in line.replace(" ", "")
                      and not line.lstrip().startswith(('#', '"""', 'NEVER'))
                      and 'NEVER use' not in line]
         # The other way to build one by hand: a STRING -- `cmd = f"ssh {host} ..."`
@@ -22078,6 +22080,14 @@ class TestSortToken(unittest.TestCase):
         r, out = self._run('genre:romance', 'genre:comedy', 'unwatched', 'sort:title-')
         self.assertEqual(r.returncode, 0, out)
         self.assertEqual(self._titles(out), ['Zulu Love', 'Mid Love', 'Beta Love', 'Alpha Love'], out)
+
+    def test_sort_shows_the_column_its_filter_would_hide(self):
+        """rating>7 hides RATING (FILTER_HIDES_COLUMN); sort:rating shows it."""
+        r, out = self._run('-V', 'genre:comedy', 'rating>7', 'sort:rating')
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self._titles(out), ['Seen Love', 'Zulu Love', 'Mid Love'], out)
+        header = next((line for line in out.splitlines() if line.startswith('KEY')), '')
+        self.assertIn('RATING', header.split(), out)
 
     def test_an_unknown_field_is_an_error_naming_the_fields(self):
         r, out = self._run('genre:romance', 'sort:colour')
