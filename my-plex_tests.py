@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 MAIN_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'my-plex')
 TOOL_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'my_plex.py')
 BOOT_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'my_plex_boot.py')
+TERM_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'my_term.py')
 
 # No README beside a DEPLOYED copy: that is bin/my-plex, and the suite beside
 # its modules is lib/my-plex/my-plex_tests.py.  "Absent" is therefore a real
@@ -241,16 +242,17 @@ def _tool_import_snippet(argv: Iterable[str], path: str | None = None) -> str:
 
 
 def _tool_copy(d: str, edits: 'dict[str, list[tuple[str, str]]] | None' = None) -> str:
-    """Copy the tool -- launcher, boot module, tool module -- into directory
+    """Copy the tool -- launcher, boot module, tool module, key-prompt module -- into directory
     `d`, laid out as a checkout, and return the copy's launcher.
 
-    `edits` maps 'launcher', 'boot' or 'tool' to (old, new) replacements made
+    `edits` maps 'launcher', 'boot', 'tool' or 'term' to (old, new) replacements made
     in that file's copy, each of which must match exactly once: a test that
     injects a defect must know it injected it.  Everything else is byte for
     byte, and the launcher keeps its mode.
     """
     os.makedirs(d, exist_ok=True)
-    for key, path in (('launcher', MAIN_SCRIPT), ('boot', BOOT_SOURCE), ('tool', TOOL_SOURCE)):
+    for key, path in (('launcher', MAIN_SCRIPT), ('boot', BOOT_SOURCE), ('tool', TOOL_SOURCE),
+                      ('term', TERM_SOURCE)):
         dst = os.path.join(d, os.path.basename(path))
         with open(path, encoding='utf-8') as f:
             text = f.read()
@@ -272,7 +274,7 @@ def _deployed_copy(root: str, with_suite: bool) -> str:
     os.makedirs(lib, exist_ok=True)
     launcher = os.path.join(root, 'bin', 'my-plex')
     shutil.copy2(MAIN_SCRIPT, launcher)
-    for path in (BOOT_SOURCE, TOOL_SOURCE) + ((os.path.realpath(__file__),) if with_suite else ()):
+    for path in (BOOT_SOURCE, TOOL_SOURCE, TERM_SOURCE) + ((os.path.realpath(__file__),) if with_suite else ()):
         shutil.copy2(path, os.path.join(lib, os.path.basename(path)))
     return launcher
 
@@ -1044,6 +1046,44 @@ class TestResolveNoAudioLanguage(unittest.TestCase):
         if tool_name == 'mkvpropedit':
             args = [filepath, '--edit', 'track:a1', '--set', f'language={lang}']
         self.assertEqual(args, ['/path/to/Tenet.mkv', '--edit', 'track:a1', '--set', 'language=deu'])
+
+    def test_a_fix_applied_is_in_the_saved_cache_and_leaves_the_listing(self):
+        # --no-audio-language --resolve set 'deu' on a file listed 'unknown';
+        # the next --no-audio-language, without --update-cache, still listed it.
+        from unittest import mock
+        import types
+        mp = _main_module()
+        media = mp.PLEX_Media
+        cached, resolved = '/m/library1/A/a.mkv', '/Volumes/library1/A/a.mkv'
+        movie = _make_movie(1, 'A', cached)
+        version = next(iter(movie['files']))
+        movie['files'][version]['audio_languages'] = ['unknown']
+        movie['audio_languages'] = ['unknown']
+        op = {'cache_key': 'Movie:1', 'filepath': resolved, 'plex_id': 1, 'library': 'library1',
+              'tool_name': 'mkvpropedit', 'lang_code_2': 'de', 'lang_code_3': 'deu',
+              'remote_host': 'plexhost', 'title': 'A'}
+        tool = types.SimpleNamespace(returncode=0, stderr='')
+        plex = mock.MagicMock()
+        saved = media.OBJ_BY_ID
+        media.OBJ_BY_ID = {'Movie:1': movie}
+        try:
+            with mock.patch.object(mp, 'run_tool_on_PLEX_server', return_value=tool), \
+                 mock.patch.object(mp, 'ensure_plex_api', return_value=plex), \
+                 mock.patch.object(mp, 'update_and_save_cache') as save, \
+                 mock.patch.object(mp, 'READ_ONLY_MODE', False), \
+                 mock.patch.object(mp, '_write_resolve_log', return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                mp._apply_audio_language_operations([op], {'operations': []})  # pyright: ignore[reportArgumentType]  -- the keys an operation carries
+            listed = io.StringIO()
+            with contextlib.redirect_stdout(listed):
+                mp.PLEX_Media._list_no_audio_language(['Movie:1'], None)
+        finally:
+            media.OBJ_BY_ID = saved
+        save.assert_called_once()
+        plex.fetchItem.return_value.analyze.assert_called_once()
+        self.assertEqual(movie['files'][version]['audio_languages'], ['de'])
+        self.assertEqual(movie['audio_languages'], ['de'])
+        self.assertNotIn('Movie:1', listed.getvalue())
 
 
 class TestLongHelp(unittest.TestCase):
@@ -10282,7 +10322,7 @@ class TestMove(unittest.TestCase):
         self.assertIn("year", body)
 
     def test_cmd_move_interactive_prompt(self):
-        """cmd_move must offer s/o/S/O/q interactive choices for duplicates."""
+        """cmd_move must offer r/s/R/S/Q interactive choices for duplicates."""
         src = self._read_script()
         import re
         m = re.search(r'def cmd_move\(.*?\n(.*?)def cmd_sort_new', src, re.DOTALL)
@@ -10290,8 +10330,8 @@ class TestMove(unittest.TestCase):
         self.assertIsNotNone(m)
         body = m.group(1)
         self.assertIn("skip-all", body)
-        self.assertIn("overwrite-all", body)
-        self.assertIn("readchar.readchar()", body)
+        self.assertIn("replace-all", body)
+        self.assertIn("ask_key(", body)
 
     def test_cmd_move_force_overwrites(self):
         """cmd_move with force=True must skip the interactive prompt and overwrite."""
@@ -13033,11 +13073,11 @@ class TestVersionAndStamp(unittest.TestCase):
         self.assertNotEqual(before, after, "two different files must not report the same --version")
 
     def test_a_change_to_the_launcher_or_the_boot_module_alone_is_a_new_build(self):
-        """The build is three files, and each one runs: an install whose
+        """The build is four files, and each one runs: an install whose
         launcher or boot module differs is a different build, and has to
         say so -- the id once hashed my_plex.py alone."""
         before = self.run_tool('--version').stdout.splitlines()[0]
-        for name in ('my-plex', 'my_plex_boot.py'):
+        for name in ('my-plex', 'my_plex_boot.py', 'my_term.py'):
             with self.subTest(file=name):
                 with open(os.path.join(self.work, name), 'a') as f:
                     f.write('\n# changed\n')
@@ -13733,6 +13773,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         src, new = '/m/library1/A/a.mp4', '/m/library1/A/a.mkv'
         movie = _make_movie(1, 'A', src)
         version = next(iter(movie['files']))
+        movie['files'][version]['audio_languages'] = ['unknown', 'en']
         self._add('Movie:1', movie, src)
         self._add('Movie:9', _make_movie(9, 'A', src, library='library9'), src)
         ffmpeg = types.SimpleNamespace(returncode=0, stderr='')
@@ -13747,6 +13788,9 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(self._index().get(src), ['Movie:9'])
         self.assertEqual(self._index().get(new), ['Movie:1'])
+        # the remuxed track leads, 'unknown' leaves, the record takes the union
+        self.assertEqual(movie['files'][version]['audio_languages'], ['de', 'en'])
+        self.assertEqual(movie['audio_languages'], ['de', 'en'])
 
     def test_naming_resolve_single_file_rename_keeps_the_other_key(self):
         from unittest import mock
@@ -14146,12 +14190,11 @@ class TestLabelTargetIsMedia(unittest.TestCase):
 class TestDuplicateResolverAutoTrash(unittest.TestCase):
     """--duplicates --resolve with AUTO_TRASH_DUPLICATES queues a byte-
     identical pair without asking.  When every pending operation came from
-    there, the final 'A' (apply) read remote_host, which only an operation
+    there, the final 'Q' (quit, applying them) read remote_host, which only an operation
     run by hand binds, and the resolver died with UnboundLocalError instead
     of applying them."""
 
     def test_apply_after_only_auto_trashed_pairs(self):
-        from types import SimpleNamespace as NS
         from unittest import mock
         mp = _main_module()
         media = mp.PLEX_Media
@@ -14172,11 +14215,131 @@ class TestDuplicateResolverAutoTrash(unittest.TestCase):
              mock.patch.object(mp, 'determine_remote_host', return_value=(None, True, '/lib/a/film.mkv')), \
              mock.patch.object(mp, 'apply_pending_operations', side_effect=_apply), \
              mock.patch.object(mp, '_write_resolve_log', return_value=None), \
-             mock.patch.object(mp, 'readchar', NS(readchar=lambda: 'A')), \
+             mock.patch.object(mp, 'ask_key', return_value='Q'), \
              contextlib.redirect_stdout(io.StringIO()):
             media._resolve_duplicates_interactively([('movie:film:2023', ['Movie:1', 'Movie:2'])])
         self.assertEqual(len(applied), 1)
 
+
+class TestKeyPrompts(unittest.TestCase):
+    """Every key prompt is my_term.Prompt (py/my-term), with the house keys:
+    s skip, u undo, A apply and continue, Q quit applying what is pending,
+    C cancel -- asking first when something would be discarded.  Input that
+    is no terminal answers one key per line, as a pipe or a test gives it."""
+
+    def setUp(self):
+        self.mp = _main_module()
+
+    def _answer(self, lines: str, call: 'Callable[[], object]') -> 'tuple[object, str]':
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(sys, 'stdin', io.StringIO(lines)), contextlib.redirect_stdout(out):
+            got = call()
+        return got, out.getvalue()
+
+    def test_enter_is_no_and_y_is_yes(self):
+        """The old [y/N]: an empty line declines, as Enter did."""
+        self.assertIs(self._answer("\n", lambda: self.mp.confirmed("Go?"))[0], False)
+        self.assertIs(self._answer("y\n", lambda: self.mp.confirmed("Go?"))[0], True)
+        self.assertIs(self._answer("n\n", lambda: self.mp.confirmed("Go?"))[0], False)
+
+    def test_a_key_not_offered_is_refused_and_the_next_one_counts(self):
+        """input() took 'yes' as a word and anything else as no; a key line
+        offers y and n only, so 'x' rings and the next line answers."""
+        got, out = self._answer("x\ny\n", lambda: self.mp.confirmed("Go?"))
+        self.assertIs(got, True)
+        self.assertIn("\a", out)
+
+    def test_the_end_of_the_input_is_eoferror(self):
+        with self.assertRaises(EOFError):
+            self._answer("", lambda: self.mp.confirmed("Go?"))
+
+    def test_nothing_to_discard_quits_without_asking(self):
+        """C with nothing pending quits at once: no line is read (an empty
+        input would raise EOFError if one were)."""
+        self.assertIs(self._answer("", lambda: self.mp.discard_confirmed(0))[0], True)
+
+    def test_discarding_asks_with_the_count(self):
+        got, out = self._answer("n\n", lambda: self.mp.discard_confirmed(2))
+        self.assertIs(got, False)
+        self.assertIn("discard 2 changes and quit?", out)
+        self.assertIs(self._answer("y\n", lambda: self.mp.discard_confirmed(2))[0], True)
+
+    def test_audio_language_q_applies_and_c_discards(self):
+        from unittest import mock
+        applied: list[object] = []
+        ops: list[Any] = [{'key': 'Movie:1'}]
+
+        def _apply(o: list[object], _log: object) -> None:
+            applied.extend(o)
+
+        with mock.patch.object(self.mp, '_apply_audio_language_operations', side_effect=_apply):
+            _got, out_q = self._answer("", lambda: self.mp._quit_audio_language('Q', ops, {}))
+            _got, out_c = self._answer("", lambda: self.mp._quit_audio_language('C', ops, {}))
+        self.assertEqual(applied, ops)
+        self.assertIn("Discarded 1 pending operation(s).", out_c)
+        self.assertNotIn("Discarded", out_q)
+
+    # --duplicates --resolve, one key per line on stdin
+    def _resolve(self, lines: str, pairs: int = 1) -> 'tuple[list[object], str]':
+        from unittest import mock
+        media: Any = self.mp.PLEX_Media
+        saved = (media.OBJ_BY_ID, self.mp.AUTO_TRASH_DUPLICATES)
+        self.addCleanup(lambda: (setattr(media, 'OBJ_BY_ID', saved[0]),
+                                 setattr(self.mp, 'AUTO_TRASH_DUPLICATES', saved[1])))
+        objects: dict[str, object] = {}
+        groups: list[tuple[str, list[str]]] = []
+        for p in range(pairs):
+            a, b = 2 * p + 1, 2 * p + 2
+            objects[f'Movie:{a}'] = _make_movie(a, f'Film {p}', f'/lib/a/film{p}.mkv')
+            objects[f'Movie:{b}'] = _make_movie(b, f'Film {p}', f'/lib/b/film{p}.mkv')
+            groups.append((f'movie:film {p}:2023', [f'Movie:{a}', f'Movie:{b}']))
+        media.OBJ_BY_ID = objects
+        self.mp.AUTO_TRASH_DUPLICATES = False
+        applied: list[object] = []
+
+        def _apply(ops: list[object], _log: object, _host: object = None) -> bool:
+            applied.extend(ops)
+            return True
+
+        def _remote(filepath: str) -> 'tuple[None, bool, str]':
+            return None, True, filepath
+
+        with mock.patch.object(self.mp, 'determine_remote_host', side_effect=_remote), \
+             mock.patch.object(self.mp, 'display_duplicate_details', return_value=None), \
+             mock.patch.object(self.mp, 'apply_pending_operations', side_effect=_apply), \
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None):
+            _got, out = self._answer(lines, lambda: media._resolve_duplicates_interactively(groups))
+        return applied, out
+
+    def test_duplicates_q_applies_the_pending_actions(self):
+        """3 trashes [1] (pending); at the end Q applies it."""
+        applied, out = self._resolve("3\nQ\n")
+        self.assertEqual(len(applied), 1, out[-900:])
+        self.assertIn("All 1 operation(s) successfully applied", out)
+
+    def test_duplicates_c_discards_after_asking(self):
+        applied, out = self._resolve("3\nC\ny\n")
+        self.assertEqual(applied, [], out[-900:])
+        self.assertIn("discard 1 changes and quit?", out)
+        self.assertIn("1 pending operation(s) were NOT applied", out)
+
+    def test_duplicates_c_declined_asks_again(self):
+        applied, out = self._resolve("3\nC\nn\nQ\n")
+        self.assertEqual(len(applied), 1, out[-900:])
+
+    def test_duplicates_a_applies_and_stays_on_the_pair(self):
+        """A applies what is pending and shows the same pair again; the old A
+        applied and quit, so the rest of the walk was lost."""
+        applied, out = self._resolve("3\nA\ns\n", pairs=2)
+        self.assertEqual(len(applied), 1, out[-1200:])
+        self.assertEqual(out.count("RESOLVING DUPLICATES FOR: movie:film 1 (2023)"), 2, out[-1200:])
+        self.assertNotIn("were NOT applied", out)
+
+    def test_duplicates_end_of_input_ends_the_walk(self):
+        applied, out = self._resolve("")
+        self.assertEqual(applied, [])
+        self.assertIn("RESOLUTION MODE COMPLETE", out)
 
 class TestUncollectedResolveOutcome(unittest.TestCase):
     """--uncollected --resolve counts a group as fixed only when every movie
@@ -14275,7 +14438,7 @@ class TestTypeCheck(unittest.TestCase):
     none of them ever showed up in ordinary use."""
 
     # The checker's environment, not the code: without my-plex's venv pyright
-    # cannot see plexapi or readchar, and says so once per import.
+    # cannot see plexapi, and says so once per import.
     ENVIRONMENT_RULES = ('reportMissingImports', 'reportMissingModuleSource',
                          'reportMissingTypeStubs')
 
@@ -15274,7 +15437,7 @@ class TestForcePlexAsksBeforeItWrites(unittest.TestCase):
     so the likely writer was another process.  This pins the half that is
     this command's: from start to answer, the cache directory is untouched."""
 
-    _QUESTION = 'Are you sure you want to continue? (yes/no): '
+    _QUESTION = 'Are you sure you want to continue? [y]es [n]o (Enter): '
 
     @staticmethod
     def _state(d: str) -> dict[str, tuple[int, int, bytes]]:
@@ -16119,7 +16282,7 @@ class TestVenvDetection(unittest.TestCase):
     """Whether this run is already inside my-plex's own venv.
 
     Answer it wrongly in the "yes" direction and the run continues with none
-    of the venv's site-packages: `import readchar` raises and the tool is dead
+    of the venv's site-packages: `import plexapi` raises and the tool is dead
     on that machine.  The old test compared sys.executable with VENV_PYTHON
     through realpath(), and a venv's bin/python3 is a SYMLINK to the
     interpreter it was built from -- so on a machine whose venv was built from
@@ -16171,7 +16334,7 @@ class TestVenvDetection(unittest.TestCase):
         in a job's PATH -- that interpreter runs with -S: sys.prefix is the
         venv (read from pyvenv.cfg), but site never ran, so none of the venv's
         packages are importable.  "Inside" there meant no re-exec and a
-        ModuleNotFoundError on `import readchar`."""
+        ModuleNotFoundError on `import plexapi`."""
         self.assertTrue(self.venv_built, "could not build the probe venv")
         self._ask(self.venv_python, False, '-I', '-S')
 
@@ -16215,7 +16378,7 @@ class TestVenvDetection(unittest.TestCase):
         """The marker means "a re-exec is in flight", and an environment
         variable is inherited by every child process.  Left set, a my-plex
         started from inside a my-plex run reads a marker that was never about
-        it, refuses to re-exec, and dies on `import readchar` -- which is the
+        it, refuses to re-exec, and dies on `import plexapi` -- which is the
         very failure the marker was added to prevent, moved one process along.
         The suite spawns my-plex constantly, so this is the ordinary case.
 
@@ -16240,7 +16403,7 @@ class TestVenvDetection(unittest.TestCase):
         # so sys.prefix never becomes vdir
         os.symlink(self.shebang_python or '/usr/bin/python3',
                    os.path.join(vdir, 'bin', 'python3'))
-        for dep in ('readchar', 'plexapi'):          # satisfy _venv_has_deps()
+        for dep in ('plexapi',):          # satisfy _venv_has_deps()
             os.makedirs(os.path.join(vdir, 'lib', 'python3.x',
                                      'site-packages', dep), exist_ok=True)
         r = subprocess.run([MAIN_SCRIPT, '--list-libraries'],
@@ -16272,7 +16435,7 @@ class TestVenvRebuildOnPythonMinor(unittest.TestCase):
             venv = os.path.join(d, 'venv')
             os.makedirs(os.path.join(venv, 'bin'))
             open(os.path.join(venv, 'bin', 'python3'), 'w').close()
-            for dep in ('plexapi', 'readchar'):
+            for dep in ('plexapi',):
                 os.makedirs(os.path.join(venv, 'lib', f'python{venv_minor}', 'site-packages', dep))
             with open(os.path.join(venv, 'pyvenv.cfg'), 'w') as f:
                 f.write(f"home = /nowhere\nversion = {venv_minor}.1\n")
@@ -16306,7 +16469,7 @@ class TestVenvRebuildOnPythonMinor(unittest.TestCase):
         calls, stderr = self._boot(['my-plex', '--install'], '3.9')
         self.assertTrue(calls, f"a 3.9 venv was kept under python {here}:\n{stderr[-600:]}")
         self.assertEqual(calls[0][:4], [sys.executable, '-m', 'venv', '--clear'], calls)
-        self.assertEqual(calls[1][1:], ['install', 'plexapi', 'readchar'], calls)
+        self.assertEqual(calls[1][1:], ['install', 'plexapi'], calls)
         self.assertRegex(stderr, rf'rebuilding .*3\.9.*{re.escape(here)}')
 
     def test_only_install_rebuilds_and_only_on_another_minor(self):
@@ -22158,6 +22321,7 @@ _UNITTEST_SCOPES = {
                    TestUpdateCacheSplit, TestCacheUpdateLog,
                    TestObjByLibraryDedup, TestFilepathIndexIsAList,
                    TestFilepathIndexKeepsTheOtherKeys, TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
+    'prompts':    [TestKeyPrompts],
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,

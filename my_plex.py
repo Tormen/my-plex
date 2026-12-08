@@ -96,6 +96,7 @@ import sys
 from typing import IO, Any, Callable, Final, Literal, NoReturn, TYPE_CHECKING, TypedDict, cast
 
 import my_plex_boot as _boot
+import my_term  # every key prompt: the house key line (py/my-term), a tracked copy
 from my_plex_boot import err
 
 # Started as a script (`python3 my_plex.py ...`, the way the old my-plex.py
@@ -114,13 +115,15 @@ _AS_ROOT = _boot.as_root()
 # --- Early --version / --stamp-version handling (no venv / no Plex needed) ---
 def _tool_files() -> "list[str]":
     """The files this build IS, in the order they run: the launcher, the boot
-    module, this module.  The launcher is the one main() was given; a module
-    imported without it (a test) has none, and its build reads 'unknown'."""
-    return [_boot.LAUNCHER, os.path.realpath(_boot.__file__), os.path.realpath(__file__)]
+    module, this module, the key-prompt module.  The launcher is the one main()
+    was given; a module imported without it (a test) has none, and its build
+    reads 'unknown'."""
+    return [_boot.LAUNCHER, os.path.realpath(_boot.__file__), os.path.realpath(__file__),
+            os.path.realpath(my_term.__file__)]
 
 
 def _script_build_id() -> str:
-    """Hash of the bytes of all three files: the authoritative identity of the
+    """Hash of the bytes of all its files: the authoritative identity of the
     build.  It cannot be stale -- two copies that differ in any of them report
     different ids.  Each file is length-prefixed, so a byte moved across a
     file boundary is a new build too."""
@@ -205,8 +208,8 @@ def _stamp_fail(code: str, msg: str) -> NoReturn:
 def _stamp_version_and_exit(go: bool) -> NoReturn:
     """--stamp-version [go] -- record the commit this build is released from.
 
-    The stamp is written into this module, but the build is all three files
-    (_tool_files()), so every guard below asks about all three.
+    The stamp is written into this module, but the build is all its files
+    (_tool_files()), so every guard below asks about all of them.
 
     Four guards, each for a failure that has actually happened somewhere:
       * refuse when anything is STAGED, or one of the tool's files has edits
@@ -599,7 +602,7 @@ _my-plex() {
         '--plex2disk[Sync Plex metadata to disk markers]'
         '--disk2plex[Sync disk markers to Plex metadata]'
         '--remux[Stream-copy outdated-container files (e.g. .avi) to .mkv with audio language metadata. Default: PREVIEW. Use --yes to execute.]'
-        '(--mv-to --move-to)'{--mv-to,--move-to}'[Move media files (Movies/Episodes) to another Plex library. Usage: --mv-to DEST_LIB \[SCOPE...\] — first arg is destination, rest is universal scope. Default: PREVIEW. Use --yes to execute. Use --force to overwrite duplicates.]'
+        '(--mv-to --move-to)'{--mv-to,--move-to}'[Move media files (Movies/Episodes) to another Plex library. Usage: --mv-to DEST_LIB \[SCOPE...\] — first arg is destination, rest is universal scope. Default: PREVIEW. Use --yes to execute. Use --force to replace duplicates.]'
         '(--unrecognized --alien)'{--unrecognized,--alien}'[List top-level entries in each library rootpath that Plex DB does NOT index (no matching media_part). Optional LIB scope. Synonyms.]'
         '(--plex-disk-sync --sync)'{--plex-disk-sync,--sync}'[Bidirectional sync (disk2plex then plex2disk)]'
         '--strip[With --plex2disk: strip all markers from disk]'
@@ -921,7 +924,6 @@ class ScrapedSeries(TypedDict):
 # beside the call still reaches the top-level handler.  Root has no plexapi,
 # and nothing it runs calls one: the empty tuple catches nothing.
 if TYPE_CHECKING:
-    import readchar
     import urllib3.exceptions
     import requests.exceptions
     import plexapi.exceptions
@@ -938,7 +940,6 @@ if TYPE_CHECKING:
                                                  requests.exceptions.RequestException, _XMLParseError)
 else:
     try:
-        import readchar
         import urllib3.exceptions
         import requests.exceptions
         import plexapi.exceptions
@@ -954,7 +955,7 @@ else:
         # neither needs a package: root never enters the venv.
         if not (_PRINT_ONLY_RUN or _AS_ROOT):
             raise
-        readchar = urllib3 = requests = None
+        urllib3 = requests = None
         PlexServer = Playlist = Collection = None
         PLEX_ERRORS = ()
 
@@ -4173,6 +4174,25 @@ def _normalize_audio_languages(langs: list[str] | None) -> list[str]:
     return out or [_AUDIO_LANG_UNKNOWN]
 
 
+def _record_first_audio_language(obj: MediaRecord, filepath: str, lang_2: str) -> None:
+    """Record in the cache record OBJ that FILEPATH's first audio track now
+    says LANG_2, as a tag tool or a remux just wrote it: LANG_2 leads that
+    version's audio_languages, 'unknown' leaves it, and OBJ's own
+    audio_languages becomes the union over its versions."""
+    for file_info in obj['files'].values():
+        if file_info.get('filepath') == filepath:
+            rest = [a for a in file_info.get('audio_languages') or []
+                    if a not in (lang_2, _AUDIO_LANG_UNKNOWN, '')]
+            file_info['audio_languages'] = [lang_2, *rest]
+    union: list[str] = []
+    for file_info in obj['files'].values():
+        for a in file_info.get('audio_languages') or []:
+            if a and a not in union:
+                union.append(a)
+    if union:
+        obj['audio_languages'] = union
+
+
 HELP_SUFFIX="""
 usage:  my-plex [SCOPE] COMMAND [OPTIONS]    (order does not matter)
 
@@ -4503,7 +4523,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex --no-audio-language --resolve")
             print()
             print("  Interactive wizard to fix missing audio language tags:")
-            print("  - For each item, choose a language (E=English, D=German, F=French, etc.)")
+            print("  - For each item, one key: a language (E=English, D=German, F=French, etc.),")
+            print("    [w] a custom ISO 639-2 code, [s]kip, [u]ndo the last pending choice,")
+            print("    [A] apply the pending choices and continue, [Q]uit applying them,")
+            print("    [C]ancel discarding them (asks first when any are pending)")
+            print("  - A file that needs a remux first: [r]emux it, [s]kip, [Q]uit, [C]ancel")
             print("  - Sets the language tag in the file container using:")
             print("    - mp4box (GPAC) for MP4/M4V files")
             print("    - mkvpropedit (MKVToolNix) for MKV files")
@@ -4631,6 +4655,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("RESOLVE MODE (--resolve):")
             print("  my-plex --duplicates --resolve")
             print("  Interactive wizard to resolve duplicates (trash, move, rename files).")
+            print("  One key per pair: a digit for an action the menu lists (play, trash,")
+            print("  trash-and-move, rename; with 4+ files the digit opens a file submenu,")
+            print("  Escape goes back), [s]kip the pair, [u]ndo the last pending action,")
+            print("  [A] apply the pending actions and continue, [Q]uit applying them,")
+            print("  [C]ancel discarding them (asks first when any are pending).")
             print()
             print("CONFIG OPTIONS (in ~/.my-plex.conf):")
             print()
@@ -5856,7 +5885,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("      - wrapper hosts >=2 distinct Movies (--multi-movie-folder)")
             print("      - on-disk video file already exists at the target level")
             print("      - filename collision when promoting siblings")
-            print("    Conflicts prompt interactively (f / s / ? / q).  Episode handling")
+            print("    Conflicts prompt, one key: [f]latten anyway, [s]kip, [v]iew")
+            print("    (ls -la of the wrapper), [Q]uit (flattens done stay).  Episode handling")
             print("    is deferred (season-aware logic comes in a later revision) —")
             print("    all flagged Episodes fall through to the prompt with reason.")
             print()
@@ -6789,8 +6819,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  per-value breakdown).  Then:")
             print("    --dry-run / --try / -n   Stop after Phase 1.  Nothing is mutated.")
             print("    --yes / -Y               Run Phase 2 unconditionally (no prompt).")
-            print("    (default)                Prompt 'Apply N changes? [y/N]' before")
-            print("                             running Phase 2.")
+            print("    (default)                Ask 'Apply N changes?', [y]es / [n]o")
+            print("                             (Enter is no), before running Phase 2.")
             print("    -V                       Also dump the per-item diff (old → new)")
             print("                             before the prompt.")
             print("    -DD (DEEPDBG)            Print per-item rule resolution chain")
@@ -7046,7 +7076,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("Usage: my-plex --mv DEST_LIB [SCOPE]              # PREVIEW only (default)")
             print("       my-plex --mv DEST_LIB [SCOPE] --yes        # commit (after preview)")
-            print("       my-plex --mv DEST_LIB [SCOPE] --force --yes  # auto-overwrite duplicates")
+            print("       my-plex --mv DEST_LIB [SCOPE] --force --yes  # auto-replace duplicates")
             print("       my-plex --mv DEST_LIB [SCOPE] --try        # dry-run preview only")
             print()
             print("Moves Plex media — Movies, whole Series, whole Seasons, individual")
@@ -7106,12 +7136,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("DUPLICATE DETECTION (in destination library):")
             print("  Matches by (Plex title + originalTitle + year).  When a match exists:")
+            print("  one key, no Enter:")
+            print("    [r]  replace this one (rm dst, then mv)")
             print("    [s]  skip this one")
-            print("    [o]  overwrite this one (rm dst, then mv)")
+            print("    [R]  replace ALL remaining duplicates")
             print("    [S]  skip ALL remaining duplicates")
-            print("    [O]  overwrite ALL remaining duplicates")
-            print("    [q]  quit (no further moves)")
-            print("  --force        : auto-overwrite all duplicates (no prompts)")
+            print("    [Q]  quit: the moves done stay, no further moves (Ctrl-C too)")
+            print("  --force        : auto-replace all duplicates (no prompts)")
             print()
             print("SIBLINGS:")
             print("  Files in the same directory sharing the same basename (e.g. foo.nfo,")
@@ -8015,6 +8046,37 @@ def _graceful_shutdown_handler(signum: int, _frame: object) -> None:
 signal.signal(signal.SIGINT, _graceful_shutdown_handler)
 signal.signal(signal.SIGTERM, _graceful_shutdown_handler)
 
+def ask_key(question: str, keys: Sequence[str], labels: Mapping[str, str] | None = None, *,
+            quiet: Sequence[str] = (), mark: Mapping[str, str] | None = None,
+            submenu: bool = False) -> str:
+    """One of KEYS, read without Enter on the house key line (my_term.Prompt:
+    shared labels for the house keys, LABELS for the others), QUESTION first on
+    the same line; the key read is echoed so the line ends.  Input that is no
+    terminal gives one key per line.  Ctrl-C raises KeyboardInterrupt, the end
+    of the input EOFError -- the caller decides what either means."""
+    if question:
+        print(question, end=' ', flush=True)
+    key = my_term.Prompt(keys, labels, quiet=quiet, mark=mark, submenu=submenu).read()
+    assert key is not None  # read() without a wait returns a key
+    print(key, flush=True)
+    return key
+
+
+def confirmed(question: str) -> bool:
+    """QUESTION answered [y]es or [n]o; Enter is no (the old [y/N])."""
+    return ask_key(question, ['y', 'n', my_term.KEY_RETURN], {my_term.KEY_RETURN: 'no'},
+                   quiet=[my_term.KEY_RETURN], mark={'n': '(Enter)'}) == 'y'
+
+
+def discard_confirmed(pending: int) -> bool:
+    """C (cancel): may the PENDING unapplied changes be thrown away?  With none
+    it quits at once; else the house question decides."""
+    if not pending:
+        return True
+    return ask_key(f"Are you sure that you want to discard {pending} changes and quit?",
+                   ['y', 'n']) == 'y'
+
+
 def prompt_yes_no(question: str) -> bool:
     """
     Prompt user with a yes/no question, respecting AUTO_YES and AUTO_NO global flags.
@@ -8045,7 +8107,7 @@ def prompt_yes_no(question: str) -> bool:
             f"  - drop -Q (or add -V, which overrides it) to answer it yourself\n"
             f"  - add --try to see what the command would do and ask nothing")
     try:
-        response = input(f"{question} (yes/no): ").strip().lower()
+        answer = confirmed(question)
     except EOFError:
         # No terminal (a job, a rollout step, a pipe that ran dry): no answer
         # is a refusal, and nothing has been done yet -- not a crash.
@@ -8057,7 +8119,7 @@ def prompt_yes_no(question: str) -> bool:
             f"  - run without a terminal (a job, a rollout step): pass -Y/--yes or\n"
             f"    -N/--no to answer it in advance\n"
             f"  - add --try to see what the command would do and ask nothing")
-    return response in ['yes', 'y']
+    return answer
 
 
 # The keys api_key_missing() has already reported in this run.  The scrapers
@@ -14871,8 +14933,9 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
          to the expected wrapper level.
       2. Remove the now-empty nested dir.
 
-    Conflict path (another movie/video found): prompt interactively per
-    item — flatten anyway / skip / ls / quit.
+    Conflict path (another movie/video found): one key per item —
+    [f]latten anyway, [s]kip, [v]iew (ls -la of the wrapper), [Q]uit (the
+    flattens done stay and the cache is saved).
 
     --auto       skip the interactive prompt when conflicts arise — those
                  candidates are reported and skipped.
@@ -15164,10 +15227,12 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     # ---------- 5.  Confirm + execute auto plan -----------------------
     total_auto = len(plan_auto) + len(plan_episode) + len(plan_wrap)
     if total_auto and not auto and not yes:
-        resp = input(f"\nResolve {total_auto} item(s) "
-                     f"({len(plan_auto)} flatten / {len(plan_episode)} season-relocate / {len(plan_wrap)} wrap)? "
-                     f"[y/N] ").strip().lower()
-        if resp != 'y':
+        try:
+            resolve_them = confirmed(f"\nResolve {total_auto} item(s) "
+                                     f"({len(plan_auto)} flatten / {len(plan_episode)} season-relocate / {len(plan_wrap)} wrap)?")
+        except EOFError:
+            resolve_them = False
+        if not resolve_them:
             print(">>> Skipped auto-resolve.")
             plan_auto = []
             plan_episode = []
@@ -15285,20 +15350,11 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                     for v in others:
                         print(f"        - {v}")
                 print()
-                print("  f) flatten anyway (move my src_dir contents up; aborts on filename collision)")
-                print("  s) skip")
-                print("  ?) ls -la wrapper")
-                print("  q) quit")
-                _picked = False
-                while not _picked:
-                    pick = input("  pick> ").strip().lower()
-                    if pick == 'q':
-                        print(">>> Quit interactive resolve.")
-                        return
-                    if pick == 's' or pick == '':
-                        _picked = True
-                        break
-                    if pick == '?':
+                print("  flatten = move src_dir's contents up into the wrapper (aborts on a filename collision);")
+                print("  view = ls -la of the wrapper")
+                while True:
+                    pick = ask_key("  Flatten it?", ['f', 's', 'v', 'Q'], {'f': 'flatten anyway'})
+                    if pick == 'v':
                         _host, _, _ = determine_remote_host(filepath)
                         _ls = _shlex.quote(wrapper)
                         if _host:
@@ -15306,20 +15362,23 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                         else:
                             _sp.call(['ls', '-la', wrapper])
                         continue
-                    if pick == 'f':
-                        _host, _, _ = determine_remote_host(filepath)
-                        ok = _bad_structure_flatten(_host, src, wrapper)
-                        if ok:
-                            flattened += 1
-                            new_fp = f'{wrapper}/{_os.path.basename(filepath)}'
-                            _bad_structure_update_cache(key, filepath, new_fp)
-                            print(f"  ✓ flattened → {new_fp}")
-                        else:
-                            failed += 1
-                            print(f"  ✗ flatten failed (see error above)")
-                        _picked = True
-                        break
-                    print("  Invalid — pick one of: f, s, ?, q")
+                    break
+                if pick == 'Q':
+                    # every flatten so far is done already: the summary and
+                    # the cache save below keep them
+                    print(">>> Quit interactive resolve.")
+                    break
+                if pick == 'f':
+                    _host, _, _ = determine_remote_host(filepath)
+                    ok = _bad_structure_flatten(_host, src, wrapper)
+                    if ok:
+                        flattened += 1
+                        new_fp = f'{wrapper}/{_os.path.basename(filepath)}'
+                        _bad_structure_update_cache(key, filepath, new_fp)
+                        print(f"  ✓ flattened → {new_fp}")
+                    else:
+                        failed += 1
+                        print(f"  ✗ flatten failed (see error above)")
         except (KeyboardInterrupt, EOFError):
             print("\n>>> Interrupted.")
 
@@ -16181,19 +16240,18 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
         # consecutive lines (SRC then DEST, both absolute paths).  Lines
         # starting with '#' are ignored.  Delete a SRC+DEST pair to skip
         # that rename; edit DEST to change the target.
-        # Prompt accepts single letters (y/n/e) or full words (yes/no/edit);
-        # case-insensitive; default on EOF/Ctrl-C is no.
+        # One key: [y]es, [n]o or [e]dit; the end of the input or Ctrl-C is no.
         while True:
             try:
-                confirm = input(f"Execute {len(rename_queue)} rename(s) via SSH? [Y(es) / N(o) / E(dit)] ").strip().lower()
+                confirm = ask_key(f"Execute {len(rename_queue)} rename(s) via SSH?", ['y', 'n', 'e'])
             except (EOFError, KeyboardInterrupt):
-                confirm = 'no'
-            if confirm in ('y', 'yes'):
+                confirm = 'n'
+            if confirm == 'y':
                 break
-            if confirm in ('n', 'no'):
+            if confirm == 'n':
                 print("Aborted.")
                 return
-            if confirm in ('e', 'edit'):
+            if confirm == 'e':
                 import tempfile, subprocess as _sp
                 editor = EDITOR or os.environ.get('EDITOR') or 'vim'
                 with tempfile.NamedTemporaryFile('w', suffix='.my-plex-renames', delete=False) as tf:
@@ -17158,12 +17216,12 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
             continue
         if not yes:
             try:
-                conf = input(f"  Proceed with moves + delete Plex Series:{rk}? [y/N] ").strip().lower()
+                proceed = confirmed(f"  Proceed with moves + delete Plex Series:{rk}?")
             except (EOFError, KeyboardInterrupt):
                 print("\n  (quit)")
                 quit_early = True
                 break
-            if conf != 'y':
+            if not proceed:
                 print(f"  Skipped at confirmation.")
                 skipped += 1
                 log_payload['actions'].append({'key': key, 'status': 'skip', 'reason': 'user-declined'})
@@ -17354,12 +17412,12 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 continue
             if not yes:
                 try:
-                    c = input(f"  Proceed? [y/N] ").strip().lower()
+                    proceed = confirmed("  Proceed?")
                 except (EOFError, KeyboardInterrupt):
                     print("\n  (quit)")
                     quit_early = True
                     break
-                if c != 'y':
+                if not proceed:
                     skipped += 1
                     log_payload['actions'].append({'key': key, 'phase': 'B', 'status': 'skip', 'reason': 'user-declined'})
                     continue
@@ -20916,19 +20974,15 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
                     _lang_3 = ISO_639_1_TO_2.get(_auto_lang, _auto_lang)
                     print(f"\n[{item_idx}/{total_items}] {title} — unsupported container '{container}' for in-place tagging,")
                     print(f"   but qualifies for --remux to .{REMUX_TARGET_CONTAINER} (codecs OK; lang '{_lang_3}' from {_resolve_source}).")
-                    print(f"   r = Remux this one file now")
-                    print(f"   s = Skip this item")
-                    print(f"   q = Quit resolve")
-                    print(f"\n   Your choice: ", end='', flush=True)
-                    _choice = readchar.readchar()
-                    print(_choice)
-                    if _choice.lower() == 'r':
+                    while True:
+                        _choice = ask_key("   Remux it?", ['r', 's', 'Q', 'C'], {'r': 'remux this file'})
+                        if _choice != 'C' or discard_confirmed(len(pending_operations)):
+                            break
+                    if _choice == 'r':
                         cmd_remux(key, yes=True)
-                        continue
-                    if _choice.lower() == 'q':
-                        print("Exiting resolution mode.")
+                    elif _choice in ('Q', 'C'):
+                        _quit_audio_language(_choice, pending_operations, resolution_log_data)
                         return
-                    # default: skip
                     continue
                 # Original skip path (no remux option available)
                 print(f"\n[{item_idx}/{total_items}] Skipping {title} — unsupported container '{container}'")
@@ -20973,68 +21027,45 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
                 continue
 
             # Interactive prompt
+            language_labels = {key_char: f"{desc} ({ISO_639_1_TO_2.get(code, code)})"
+                               for key_char, (code, desc) in LANGUAGE_CHOICES.items()}
             while True:
-                print("\nSet audio language to:")
-                for key_char, (code, desc) in LANGUAGE_CHOICES.items():
-                    lang_3 = ISO_639_1_TO_2.get(code, code)
-                    print(f"  {key_char} = {desc} ({lang_3})")
-                print(f"  C = Custom (enter 3-letter ISO 639-2 code)")
-                print(f"  N = Skip this item")
+                keys = [*LANGUAGE_CHOICES, 'w', 's', *(('u', 'A') if pending_operations else ()), 'Q', 'C']
+                mark = {'w': '(custom ISO 639-2 code)'}
                 if pending_operations:
-                    print(f"  U = Undo last pending ({len(pending_operations)} pending)")
-                    print(f"  A = Apply all {len(pending_operations)} pending operation(s) and quit")
-                print(f"  Q = Quit")
+                    mark['u'] = f"({len(pending_operations)} pending)"
+                print("\nSet audio language to:")
+                choice = ask_key("", keys, language_labels, mark=mark)
 
-                print("\nYour choice: ", end='', flush=True)
-                choice = readchar.readchar()
-                print(choice)
-
-                choice_upper = choice.upper()
-
-                if choice_upper == 'Q':
-                    if pending_operations:
-                        print(f"\n  Warning: {len(pending_operations)} pending operation(s) will NOT be applied!", file=sys.stderr)
-                        print("  Y = Yes, quit without applying", file=sys.stderr)
-                        print("  N = No, go back", file=sys.stderr)
-                        print("\nYour choice: ", end='', flush=True, file=sys.stderr)
-                        confirm = readchar.readchar()
-                        print(confirm)
-                        if confirm.upper() != 'Y':
-                            continue
-                    print("Exiting resolution mode.")
-                    return
-
-                if choice_upper == 'A':
-                    if not pending_operations:
-                        print("  No pending operations.")
+                if choice in ('Q', 'C'):
+                    if choice == 'C' and not discard_confirmed(len(pending_operations)):
                         continue
-                    _apply_audio_language_operations(pending_operations, resolution_log_data)
+                    _quit_audio_language(choice, pending_operations, resolution_log_data)
                     return
 
-                if choice_upper == 'N':
+                if choice == 'A':
+                    _apply_audio_language_operations(pending_operations, resolution_log_data)
+                    pending_operations.clear()
+                    continue  # applied: this item is still to answer
+
+                if choice == 's':
                     break  # next item
 
-                if choice_upper == 'U':
-                    if pending_operations:
-                        removed = pending_operations.pop()
-                        print(f"  Undone: {removed['lang_code_3']} on {os.path.basename(removed['filepath'])}")
-                    else:
-                        print("  Nothing to undo.")
+                if choice == 'u':
+                    removed = pending_operations.pop()
+                    print(f"  Undone: {removed['lang_code_3']} on {os.path.basename(removed['filepath'])}")
                     continue
 
-                if choice_upper == 'C':
+                if choice == 'w':
                     print("Enter 3-letter ISO 639-2 language code (e.g. 'kor', 'zho', 'por'): ", end='', flush=True)
                     lang_3 = input().strip().lower()
                     if len(lang_3) != 3 or not lang_3.isalpha():
                         print("  Invalid code. Must be exactly 3 letters.")
                         continue
                     lang_2 = lang_3  # custom: use 3-letter as-is
-                elif choice_upper in LANGUAGE_CHOICES:
-                    lang_2, _ = LANGUAGE_CHOICES[choice_upper]
-                    lang_3 = ISO_639_1_TO_2.get(lang_2, lang_2)
                 else:
-                    print("  Invalid choice.")
-                    continue
+                    lang_2, _ = LANGUAGE_CHOICES[choice]
+                    lang_3 = ISO_639_1_TO_2.get(lang_2, lang_2)
 
                 # Record pending operation
                 pending_operations.append({
@@ -21051,24 +21082,32 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
                 print(f"  Queued: Set audio language to '{lang_3}'")
                 break  # next item
 
-        # End of loop — apply if any pending
+        # End of loop: Q applies what is pending, C throws it away
         if pending_operations:
             print(f"\n{'='*76}")
             print(f"All items reviewed. {len(pending_operations)} operation(s) pending.")
-            print("  A = Apply all pending operations")
-            print("  Q = Quit without applying")
-            print("\nYour choice: ", end='', flush=True)
-            final = readchar.readchar()
-            print(final)
-            if final.upper() == 'A':
-                _apply_audio_language_operations(pending_operations, resolution_log_data)
-            else:
-                print("Discarded all pending operations.")
+            while True:
+                final = ask_key("Apply them?", ['Q', 'C'])
+                if final == 'Q' or discard_confirmed(len(pending_operations)):
+                    break
+            _quit_audio_language(final, pending_operations, resolution_log_data)
         else:
             print("\nNo operations to apply.")
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        # Ctrl-C cancels, as C does; no input left asks nobody: nothing applied
         print("\n\nInterrupted. No operations applied.")
+
+
+def _quit_audio_language(key: str, pending_operations: list[AudioLanguageOperation],
+                         resolution_log_data: dict[str, Any]) -> None:  # Any: the log, written out as JSON
+    """End --no-audio-language --resolve by KEY: Q applies what is pending,
+    C (already confirmed) throws it away."""
+    if key == 'Q' and pending_operations:
+        _apply_audio_language_operations(pending_operations, resolution_log_data)
+    elif pending_operations:
+        print(f"Discarded {len(pending_operations)} pending operation(s).")
+    print("Exiting resolution mode.")
 
 
 def _apply_audio_language_operations(pending_operations: list[AudioLanguageOperation], resolution_log_data: dict[str, Any]) -> None:  # Any: the log, written out as JSON
@@ -21142,14 +21181,14 @@ def _apply_audio_language_operations(pending_operations: list[AudioLanguageOpera
             "result": "success",
         })
 
-    # Update cache for successful operations
-    for plex_id, title, cache_key, lang_2 in items_to_analyze:
+    # Update and save the cache, so that the next --no-audio-language no longer
+    # lists a fixed item without an --update-cache.  The record names the cache
+    # path (obj['file']), not the resolved path the tool ran on.
+    for _, _, cache_key, lang_2 in items_to_analyze:
         if (obj := media_record(cache_key)) is not None:
-            lang_3 = ISO_639_1_TO_2.get(lang_2, lang_2)
-            if lang_3 and lang_3 not in obj.get('audio_languages', []):
-                if 'audio_languages' not in obj:
-                    obj['audio_languages'] = []
-                obj['audio_languages'].append(lang_3)
+            _record_first_audio_language(obj, obj['file'], lang_2)
+    if items_to_analyze and not READ_ONLY_MODE:
+        update_and_save_cache(CACHE)
 
     # API required: item.analyze() triggers Plex server-side media analysis
     if items_to_analyze:
@@ -30333,10 +30372,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         if not yes:
             try:
-                resp = input(f"\n  Trash {len(flagged)} junk file(s)? [y/N]: ").strip().lower()
+                trash_them = confirmed(f"\n  Trash {len(flagged)} junk file(s)?")
             except EOFError:
-                resp = ''
-            if resp != 'y':
+                trash_them = False
+            if not trash_them:
                 print(f"  Aborted — no files trashed.")
                 return len(flagged)
 
@@ -30543,12 +30582,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 break
             if not yes:
                 try:
-                    resp = input(f"\n  Trash {len(files)} file(s), remove "
-                                 f"{len(sidecars)} sidecar(s), rmdir "
-                                 f"{len(dirs)} empty dir(s)? [y/N]: ").strip().lower()
+                    clean_them = confirmed(f"\n  Trash {len(files)} file(s), remove "
+                                           f"{len(sidecars)} sidecar(s), rmdir "
+                                           f"{len(dirs)} empty dir(s)?")
                 except EOFError:
-                    resp = ''
-                if resp != 'y':
+                    clean_them = False
+                if not clean_them:
                     print("  Aborted — no changes.")
                     break
                 yes = True
@@ -30680,10 +30719,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             return len(renames)
         if not yes:
             try:
-                response = input(f"\n  Apply {len(renames)} rename(s)? [y/N]: ").strip().lower()
+                apply_them = confirmed(f"\n  Apply {len(renames)} rename(s)?")
             except EOFError:
-                response = ''
-            if response != 'y':
+                apply_them = False
+            if not apply_them:
                 print("  Aborted — no changes.")
                 return 0
 
@@ -30798,10 +30837,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             return len(candidates)
         if not yes:
             try:
-                response = input(f"\n  Revert {len(candidates)} rename(s)? [y/N]: ").strip().lower()
+                revert_them = confirmed(f"\n  Revert {len(candidates)} rename(s)?")
             except EOFError:
-                response = ''
-            if response != 'y':
+                revert_them = False
+            if not revert_them:
                 print("  Aborted — no changes.")
                 return 0
 
@@ -34086,6 +34125,15 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         operations_all_succeeded = True  # Track if all applied operations succeeded
         remote_host: str | None = None   # set by the first action run here; an auto-trash queues without one
 
+        def _drop_synthetic_objects() -> None:
+            """Remove the multi-version expansions from OBJ_BY_ID: they are
+            temporary, and a cache save must never write them."""
+            print("\nCleaning up synthetic objects...", end=' ', flush=True)
+            synthetic = [k for k, o in PLEX_Media.OBJ_BY_ID.items() if o.get('_is_synthetic')]
+            for k in synthetic:
+                del PLEX_Media.OBJ_BY_ID[k]
+            print(f"✓ (removed {len(synthetic)} synthetic objects)" if synthetic else "✓ (none found)")
+
         # DEBUG: Show how many duplicates we're going to process
         total_duplicates = len(sorted_duplicates)
         if DBG:
@@ -34247,100 +34295,89 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         else:
                             undo_desc = f"Remove operation"
 
-                        print(f"  U = Undo last pending operation ({len(pending_operations)} pending): {undo_desc}")
-                    print("  N = Next (skip this pair)")
+                        print(f"  u = Undo the last pending operation ({len(pending_operations)} pending): {undo_desc}")
+                    print("  s = Skip this pair")
                     if pending_operations:
-                        print(f"  A = Apply all {len(pending_operations)} pending operation(s) and quit")
-                    print("  Q = Quit resolution mode (without applying pending operations)")
+                        print(f"  A = Apply the {len(pending_operations)} pending operation(s) and continue")
+                        print(f"  Q = Quit, applying the {len(pending_operations)} pending operation(s)")
+                        print(f"  C = Cancel, discarding the {len(pending_operations)} pending operation(s)")
+                    else:
+                        print("  Q = Quit")
+                        print("  C = Cancel")
+
+                    # The digits this group offers, each with its short label; the menu above says the rest
+                    digit_labels: dict[str, str] = {}
+                    if num_files <= 3:
+                        for i in range(1, num_files + 1):
+                            digit_labels[str(i)] = f"play [{i}]"
+                        for i in range(1, num_files + 1):
+                            digit_labels[str(num_files + i)] = f"trash [{i}]"
+                    else:
+                        digit_labels = {'1': 'play…', '2': 'trash…'}
+                    if len(keys) == 2 and not same_file and not is_multi_version:
+                        digit_labels['5'] = 'trash [1], move [2]'
+                        digit_labels['6'] = 'trash [2], move [1]'
+                    if show_rename_option:
+                        digit_labels['7'] = 'rename'
                     try:
-                        print("\nYour choice: ", end='', flush=True)
-                        choice = readchar.readchar()
-                        # Echo the choice as entered (user must type uppercase)
-                        print(choice)
+                        print()
+                        choice = ask_key("Your choice:",
+                                         [*digit_labels, 's', *(('u', 'A') if pending_operations else ()), 'Q', 'C'],
+                                         digit_labels)
 
-                        if choice == 'Q':
-                            if pending_operations:
-                                print(f"\n⚠ Warning: You have {len(pending_operations)} pending operation(s) that will NOT be applied!")
-                                print("Are you sure you want to quit without applying them?")
-                                print("  Y = Yes, quit without applying")
-                                print("  N = No, go back")
-                                print("\nYour choice: ", end='', flush=True)
-                                confirm = readchar.readchar()
-                                print(confirm)
-                                if confirm != 'Y':
-                                    print("Cancelled. Returning to resolution mode.")
-                                    continue
-
-                            # CRITICAL: Clean up ALL synthetic objects from OBJ_BY_ID before exiting
-                            # Synthetic objects are temporary and should NEVER be saved to cache
-                            print(f"\nCleaning up synthetic objects...", end=' ', flush=True)
-                            synthetic_keys_to_remove = [
-                                key for key, obj in PLEX_Media.OBJ_BY_ID.items()
-                                if obj.get('_is_synthetic')
-                            ]
-                            for key in synthetic_keys_to_remove:
-                                del PLEX_Media.OBJ_BY_ID[key]
-                            if synthetic_keys_to_remove:
-                                print(f"✓ (removed {len(synthetic_keys_to_remove)} synthetic objects)")
-                            else:
-                                print("✓ (none found)")
-
-                            print("Exiting resolution mode without applying pending operations.")
+                        if choice in ('Q', 'C'):
+                            if choice == 'C' and not discard_confirmed(len(pending_operations)):
+                                print("Not cancelled. Returning to resolution mode.")
+                                continue
+                            # Synthetic objects are temporary and must never reach the cache a save writes
+                            _drop_synthetic_objects()
+                            if choice == 'Q' and pending_operations:
+                                print(f"\n{'='*76}")
+                                print(f"APPLYING {len(pending_operations)} PENDING OPERATION(S)")
+                                print(f"{'='*76}")
+                                all_success = apply_pending_operations(pending_operations, resolution_log_data, remote_host)
+                                if not all_success:
+                                    operations_all_succeeded = False
+                                num_ops = len(pending_operations)
+                                pending_operations.clear()
+                                if all_success:
+                                    print(f"\n✓ All {num_ops} operation(s) successfully applied.")
+                                else:
+                                    print(f"\n⚠ Some operations failed. Check output above for details.")
+                            print("Exiting resolution mode.")
                             return
 
                         if choice == 'A':
-                            if not pending_operations:
-                                print("No pending operations to apply.")
-                                continue
-
-                            # First, clean up synthetic objects for the CURRENT duplicate being displayed
-                            # (before applying operations)
-                            if is_multi_version and keys:
-                                for key in keys:
-                                    if key in PLEX_Media.OBJ_BY_ID and PLEX_Media.OBJ_BY_ID[key].get('_is_synthetic'):
-                                        del PLEX_Media.OBJ_BY_ID[key]
-
+                            # A save writes OBJ_BY_ID: this group's synthetic objects go first, and are built again after
+                            _drop_synthetic_objects()
                             print(f"\n{'='*76}")
                             print(f"APPLYING {len(pending_operations)} PENDING OPERATION(S)")
                             print(f"{'='*76}")
-                            # Apply all pending operations
                             all_success = apply_pending_operations(pending_operations, resolution_log_data, remote_host)
                             if not all_success:
                                 operations_all_succeeded = False
                             num_ops = len(pending_operations)
-                            # Clear pending operations since they've been applied
                             pending_operations.clear()
-
-                            # CRITICAL: Clean up ALL synthetic objects from OBJ_BY_ID before exiting
-                            # Synthetic objects are temporary and should NEVER be saved to cache
-                            print(f"\n  Cleaning up synthetic objects...", end=' ', flush=True)
-                            synthetic_keys_to_remove = [
-                                key for key, obj in PLEX_Media.OBJ_BY_ID.items()
-                                if obj.get('_is_synthetic')
-                            ]
-                            for key in synthetic_keys_to_remove:
-                                del PLEX_Media.OBJ_BY_ID[key]
-                            if synthetic_keys_to_remove:
-                                print(f"✓ (removed {len(synthetic_keys_to_remove)} synthetic objects)")
-                            else:
-                                print("✓ (none found)")
-
                             if all_success:
                                 print(f"\n✓ All {num_ops} operation(s) successfully applied.")
                             else:
                                 print(f"\n⚠ Some operations failed. Check output above for details.")
-                            print("Exiting resolution mode.")
-                            return
+                            regrouped = PLEX_Media._duplicate_group(dup_idx, dup_key, sorted_duplicates[dup_idx - 1][1])
+                            if regrouped is None:
+                                break  # this group is no duplicate any more
+                            (keys, is_multi_version, original_key, same_file, show_rename_option,
+                             file1_path, file2_path, lib1_dir, lib2_dir, file1_folder, file2_folder,
+                             num_files) = (regrouped.keys, regrouped.is_multi_version, regrouped.original_key,
+                                           regrouped.same_file, regrouped.show_rename_option, regrouped.file1_path,
+                                           regrouped.file2_path, regrouped.lib1_dir, regrouped.lib2_dir,
+                                           regrouped.file1_folder, regrouped.file2_folder, regrouped.num_files)
+                            continue
 
-                        if choice == 'N':
+                        if choice == 's':
                             print("Skipping this duplicate pair.")
                             break
 
-                        if choice == 'U':
-                            if not pending_operations:
-                                print("No pending operations to undo.")
-                                continue
-
+                        if choice == 'u':
                             # Remove the last pending operation
                             last_pending = pending_operations.pop()
                             operation_counter -= 1
@@ -34360,44 +34397,17 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                             # Don't break - stay on current duplicate pair
                             continue
 
-                        # Build list of valid choices based on number of files
-                        valid_choices: list[str] = []
-                        if num_files <= 3:
-                            # Direct options: 1-N for play, (N+1)-(2N) for trash
-                            for i in range(1, num_files + 1):
-                                valid_choices.append(str(i))  # Play options
-                            for i in range(num_files + 1, 2 * num_files + 1):
-                                valid_choices.append(str(i))  # Trash options
-                        else:
-                            # Two-stage menu: 1 = play, 2 = trash
-                            valid_choices = ['1', '2']
-
-                        if len(keys) == 2 and not same_file:
-                            valid_choices.extend(['5', '6'])
-                        if show_rename_option:
-                            valid_choices.append('7')
-
-                        if choice not in valid_choices:
-                            valid_str = ', '.join(valid_choices)
-                            print(f"Invalid choice. Please enter {valid_str}, N, or Q.")
-                            continue
-
-                        # Handle two-stage menu for 4+ files
+                        # Handle two-stage menu for 4+ files: a submenu, ⎋ goes back
                         if num_files > 3 and choice in ['1', '2']:
                             action = 'play' if choice == '1' else 'trash'
-                            print(f"\nSelect file to {action} (1-{min(num_files, 9)}):")
-                            for i in range(min(num_files, 9)):
-                                file_path = PLEX_Media.OBJ_BY_ID[keys[i]].get('file', 'N/A')
-                                print(f"  {i+1} = {os.path.basename(file_path)}")
+                            shown = min(num_files, 9)
                             if num_files > 9:
                                 print(f"  (Only showing first 9 of {num_files} files)")
-
-                            print("\nYour selection: ", end='', flush=True)
-                            file_choice = readchar.readchar()
-                            print(file_choice)
-
-                            if file_choice not in [str(i) for i in range(1, min(num_files, 9) + 1)]:
-                                print(f"Invalid selection. Please enter 1-{min(num_files, 9)}.")
+                            file_labels = {str(i + 1): os.path.basename(PLEX_Media.OBJ_BY_ID[keys[i]].get('file', 'N/A'))
+                                           for i in range(shown)}
+                            file_choice = ask_key(f"\nSelect file to {action}:",
+                                                  [*file_labels, my_term.KEY_ESC], file_labels, submenu=True)
+                            if file_choice == my_term.KEY_ESC:
                                 continue
 
                             # Map to direct choice number
@@ -34405,8 +34415,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                             if action == 'play':
                                 choice = file_choice  # Play is 1-9
                             else:
-                                # Trash: need to map to appropriate choice
-                                # For now, we'll handle this differently
                                 choice = str(num_files + file_idx + 1)
 
                         # Handle choices for pairs only (5 and 6 require exactly 2 files)
@@ -34570,54 +34578,33 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print(f"{'='*139}")
                 print(f"\nYou have {len(pending_operations)} pending operation(s) that need to be applied.")
                 print("Choose final action:")
-                print(f"  A = Apply all {len(pending_operations)} pending operation(s) and quit")
-                print("  Q = Quit without applying pending operations")
+                print(f"  Q = Quit, applying the {len(pending_operations)} pending operation(s)")
+                print(f"  C = Cancel, discarding the {len(pending_operations)} pending operation(s)")
 
-                while True:
-                    try:
-                        print("\nYour choice: ", end='', flush=True)
-                        final_choice = readchar.readchar()
-                        print(final_choice)
-
-                        if final_choice == 'A':
-                            print(f"\n{'='*76}")
-                            print(f"APPLYING {len(pending_operations)} PENDING OPERATION(S)")
-                            print(f"{'='*76}")
-                            # Apply all pending operations
-                            all_success = apply_pending_operations(pending_operations, resolution_log_data, remote_host)
-                            if not all_success:
-                                operations_all_succeeded = False
-                            num_ops = len(pending_operations)
-                            # Clear pending operations since they've been applied
-                            pending_operations.clear()
-                            if all_success:
-                                print(f"\n✓ All {num_ops} operation(s) successfully applied.")
-                            else:
-                                print(f"\n⚠ Some operations failed. Check output above for details.")
+                try:
+                    final_choice = ''
+                    while final_choice != 'Q':
+                        final_choice = ask_key("\nYour choice:", ['Q', 'C'])
+                        if final_choice == 'C' and discard_confirmed(len(pending_operations)):
                             break
-                        elif final_choice == 'Q':
-                            print(f"\n⚠ Warning: {len(pending_operations)} pending operation(s) will NOT be applied!")
-                            print("Are you sure you want to quit without applying them?")
-                            print("  Y = Yes, quit without applying")
-                            print("  N = No, go back")
-                            print("\nYour choice: ", end='', flush=True)
-                            confirm = readchar.readchar()
-                            print(confirm)
-                            if confirm == 'Y':
-                                print("Exiting without applying pending operations.")
-                                break
-                            else:
-                                print("Cancelled. Choose A or Q.")
-                                continue
+                    if final_choice == 'Q':
+                        print(f"\n{'='*76}")
+                        print(f"APPLYING {len(pending_operations)} PENDING OPERATION(S)")
+                        print(f"{'='*76}")
+                        all_success = apply_pending_operations(pending_operations, resolution_log_data, remote_host)
+                        if not all_success:
+                            operations_all_succeeded = False
+                        num_ops = len(pending_operations)
+                        pending_operations.clear()
+                        if all_success:
+                            print(f"\n✓ All {num_ops} operation(s) successfully applied.")
                         else:
-                            print(f"Invalid choice. Please enter A or Q.")
-                            continue
-                    except KeyboardInterrupt:
-                        print("\n\nInterrupted by user.")
-                        break
+                            print(f"\n⚠ Some operations failed. Check output above for details.")
+                except (KeyboardInterrupt, EOFError):
+                    print("\n\nInterrupted by user.")
 
-        except KeyboardInterrupt:
-            # Ctrl+C pressed during resolution
+        except (KeyboardInterrupt, EOFError):
+            # Ctrl+C, or the end of the input, during resolution
             print("\n\n⚠ Resolution interrupted by user.")
         finally:
             # DEBUG: Show loop completion info
@@ -34639,7 +34626,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             # Series summary
             if pending_operations:
                 print(f"\n⚠ Warning: {len(pending_operations)} pending operation(s) were NOT applied.")
-                print(f"   To apply them, re-run resolution mode and press 'A' to apply and quit.")
+                print(f"   To apply them, re-run resolution mode, choose them again and press 'Q' (or 'A').")
             elif operation_counter > 0:
                 if operations_all_succeeded:
                     print(f"\n✓ All {operation_counter} operation(s) were successfully applied.")
@@ -39051,10 +39038,10 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
 
     if not yes:
         try:
-            ans = input(f"\nApply these {len(flat)} change(s) to Plex? [y/N] ").strip().lower()
+            apply_them = confirmed(f"\nApply these {len(flat)} change(s) to Plex?")
         except (EOFError, KeyboardInterrupt):
-            ans = ''
-        if ans not in ('y', 'yes'):
+            apply_them = False
+        if not apply_them:
             print("Aborted.")
             return
 
@@ -39379,29 +39366,16 @@ def _remux_one_file(cache_key: str, obj: MediaRecord, version: str, classificati
             print(f"    WARNING: failed to trash original {server_src}", file=sys.stderr)
 
     # Update in-memory cache for this version: filepath flips to new_path,
-    # extension flips, audio_languages updated to include the new language,
+    # extension flips, audio_languages lead with the new language,
     # filesize/duration left for next --update-cache to refresh exactly.
     file_info['filepath'] = new_path
-    cur_al = list(file_info.get('audio_languages') or [])
-    if lang_2 in cur_al:
-        cur_al.remove(lang_2)
-    cur_al.insert(0, lang_2)
-    cur_al = [a for a in cur_al if a not in ('unknown', '')]
-    file_info['audio_languages'] = cur_al
     fmd = file_info.setdefault('file_metadata', {})
     fmd['file_type'] = REMUX_TARGET_CONTAINER
 
     # If this version is the canonical obj['file'], flip that too
     if obj.get('file') == src_path or obj.get('file') == resolved:
         obj['file'] = new_path
-    # Refresh top-level audio_languages with set-union of all version langs
-    union: list[str] = []
-    for fi in (obj.get('files') or {}).values():
-        for a in (fi.get('audio_languages') or []):
-            if a and a not in union:
-                union.append(a)
-    if union:
-        obj['audio_languages'] = union
+    _record_first_audio_language(obj, new_path, lang_2)
 
     # OBJ_BY_FILEPATH bookkeeping
     _unindex_filepath(src_path, cache_key)
@@ -41021,7 +40995,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                    via _get_disk_map_scope(), so e.g. `--mv lib5 Series:42`
                    moves every season + episode of that series in one invocation.
         dry_run:   preview only (no file changes, no cache changes)
-        force:     auto-overwrite duplicates in destination (skip interactive prompt)
+        force:     auto-replace duplicates in destination (skip interactive prompt)
         yes:       commit phase (without --yes, behaves like --remux: preview, then prompt to re-run)
 
     Strategy:
@@ -41032,8 +41006,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
          (parent Series / Season objects have no files of their own and are skipped;
          their child Episodes are what actually get moved).
       4. For each item, check for duplicates in DEST_LIB by (title + originalTitle + year).
-         If duplicate found and not --force: prompt user (skip / overwrite / skip-all /
-         overwrite-all / quit).
+         If duplicate found and not --force: prompt user ([r]eplace this, [s]kip,
+         [R]eplace all, [S]kip all, [Q]uit).
       5. Move each file with SSH `mv` to DEST_LIB rootpath, preserving the relative
          directory structure under the source library root.  Sibling files (.nfo, .srt
          etc., same basename) move alongside.
@@ -41180,7 +41154,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     print("=" * 76)
 
     locations_by_lib = CACHE.get('library_stats', {}).get('locations', {})
-    interactive_choice = None   # 'skip-all' or 'overwrite-all'
+    interactive_choice = None   # 'skip-all' or 'replace-all'
     n_moved = n_skipped = n_errors = 0
     affected_libs = {dest_lib}
 
@@ -41288,12 +41262,12 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
         if dup_keys:
             if force:
                 action = 'overwrite'
-                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — --force: OVERWRITING ({len(dup_keys)} match)")
+                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — --force: REPLACING ({len(dup_keys)} match)")
             elif interactive_choice == 'skip-all':
                 action = 'skip'
-            elif interactive_choice == 'overwrite-all':
+            elif interactive_choice == 'replace-all':
                 action = 'overwrite'
-                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — overwrite-all: OVERWRITING")
+                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — replace all: REPLACING")
             else:
                 print()
                 print(f"  ⚠  DUPLICATE in '{dest_lib}': '{title}' ({year}) matches:")
@@ -41302,31 +41276,26 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     print(f"      {k}   file: {o.get('file','?') if o is not None else '?'}")
                 if len(dup_keys) > 5:
                     print(f"      … and {len(dup_keys)-5} more")
-                print(f"    [s]kip this   [o]verwrite this   [S]kip-all   [O]verwrite-all   [q]uit")
-                print(f"    Your choice: ", end='', flush=True)
                 try:
-                    ch = readchar.readchar()
-                except Exception:  # readchar: raises termios' and the terminal's own errors
-                    ch = 's'
-                print(ch)
+                    ch = ask_key("    Replace the duplicate?", ['r', 's', 'R', 'S', 'Q'],
+                                 {'r': 'replace this', 'R': 'replace all', 'S': 'skip all'})
+                except (KeyboardInterrupt, EOFError):
+                    ch = 'Q'   # Ctrl-C or no input left: what moved stays, nothing more moves
                 if ch == 's':
                     action = 'skip'
-                elif ch == 'o':
+                elif ch == 'r':
                     action = 'overwrite'
                 elif ch == 'S':
                     interactive_choice = 'skip-all'
                     action = 'skip'
-                elif ch == 'O':
-                    interactive_choice = 'overwrite-all'
+                elif ch == 'R':
+                    interactive_choice = 'replace-all'
                     action = 'overwrite'
-                elif ch in ('q', 'Q', '\x03'):
-                    print(f"\nAborted at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
+                else:   # Q: every move so far is done already -- quit keeps them
+                    print(f"\nQuit at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
                     if n_moved > 0 and not READ_ONLY_MODE:
                         update_and_save_cache(CACHE)
                     return (n_moved, n_skipped, n_errors)
-                else:
-                    print(f"  (unrecognized choice {ch!r} — defaulting to skip)")
-                    action = 'skip'
 
         if action == 'skip':
             n_skipped += 1
@@ -41656,7 +41625,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     For each rule (ordered, first match wins) resolves the source-library
     scope through the filter grammar.  Computes a CLEAN destination
     wrapper basename (TVOON suffix stripped — see _strip_tvoon_suffix).
-    Shows a single plan, then asks Y/N/E.  Execution is ONE SSH session
+    Shows a single plan, then asks [y]es / [n]o / [e]dit.  Execution is ONE SSH session
     of `mv` commands (ControlMaster-multiplexed) — fast, atomic-ish,
     no per-item scan triggers.
 
@@ -41767,19 +41736,19 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         print("\n>>> --try / --dry-run: no moves performed.")
         return (0, 0, 0)
 
-    # Phase 3: Y/N/E.
+    # Phase 3: [y]es / [n]o / [e]dit.
     if not yes:
         while True:
             try:
-                confirm = input(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch? [Y(es) / N(o) / E(dit)] ").strip().lower()
+                confirm = ask_key(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch?", ['y', 'n', 'e'])
             except (EOFError, KeyboardInterrupt):
-                confirm = 'no'
-            if confirm in ('y', 'yes'):
+                confirm = 'n'
+            if confirm == 'y':
                 break
-            if confirm in ('n', 'no'):
+            if confirm == 'n':
                 print("Aborted.")
                 return (0, 0, 0)
-            if confirm in ('e', 'edit'):
+            if confirm == 'e':
                 import tempfile, subprocess as _sp
                 editor = EDITOR or os.environ.get('EDITOR') or 'vim'
                 with tempfile.NamedTemporaryFile('w', suffix='.my-plex-sort-new', delete=False) as tf:
@@ -42179,10 +42148,10 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
         return set()
     if not yes:
         try:
-            response = input(f"\n  Consolidate {len(candidates)} wrapper(s)? [y/N]: ").strip().lower()
+            consolidate_them = confirmed(f"\n  Consolidate {len(candidates)} wrapper(s)?")
         except EOFError:
-            response = ''
-        if response != 'y':
+            consolidate_them = False
+        if not consolidate_them:
             print("  Skipped — no wrappers consolidated.")
             return set()
 
@@ -48060,7 +48029,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--redo', action='store_true', dest='redo', default=False, help="(--sort-new) Un-sort first: strip SORT_NEW_SXXEYY_REGEX from filenames + move back to series root, then sort fresh. Requires an explicit SCOPE; refuses to run globally for safety.")
     GLOBAL_CMD_PARSER.add_argument('--plex2disk', metavar='SCOPE', nargs='*', default=None, help="Sync Plex metadata to disk markers (files + directories). SCOPE: library name or media item. Without SCOPE: all libraries. Use --dry-run to preview. Use --help plex2disk for details.")
     GLOBAL_CMD_PARSER.add_argument('--remux',     metavar='SCOPE', nargs='*', default=None, help="Stream-copy outdated-container files (e.g. .avi) to the configured target (default .mkv) and attach the resolved audio language as track metadata. SCOPE: library / cache key / Plex ID / type filter / lang filter / full filepath / no-audio-language filter — pass multiple tokens to AND-combine (e.g. `--remux lib1 country:france year>2020`). Default behavior: PREVIEW only. Re-run with --yes to execute. Combine with --no-audio-language to filter to items where Plex has no audio language yet. Use --help remux for details.")
-    GLOBAL_CMD_PARSER.add_argument('--mv-to', '--move-to', nargs='+', metavar='ARG', default=None, dest='mv', help="Move media files (Movies / Episodes) to another Plex library. Usage: --mv-to DEST_LIB [SCOPE...]. The `-to` suffix makes it explicit that the FIRST arg is the destination library. SCOPE: library / cache key / Plex ID / title / filepath / filter expression — multiple tokens AND-combine. On duplicate (title+originalTitle+year) matches in DEST_LIB, prompts interactively (skip/overwrite/skip-all/overwrite-all/quit). Use --force to auto-overwrite. Default: PREVIEW. Re-run with --yes to execute. Triggers Plex library scans on source AND destination libs. Use --help mv for details.")
+    GLOBAL_CMD_PARSER.add_argument('--mv-to', '--move-to', nargs='+', metavar='ARG', default=None, dest='mv', help="Move media files (Movies / Episodes) to another Plex library. Usage: --mv-to DEST_LIB [SCOPE...]. The `-to` suffix makes it explicit that the FIRST arg is the destination library. SCOPE: library / cache key / Plex ID / title / filepath / filter expression — multiple tokens AND-combine. On duplicate (title+originalTitle+year) matches in DEST_LIB, prompts interactively ([r]eplace this, [s]kip, [R]eplace all, [S]kip all, [Q]uit). Use --force to auto-replace. Default: PREVIEW. Re-run with --yes to execute. Triggers Plex library scans on source AND destination libs. Use --help mv for details.")
     GLOBAL_CMD_PARSER.add_argument('--unrecognized', '--alien', metavar='LIB', nargs='?', const=True, default=None, dest='unrecognized', help="List top-level entries in each library rootpath that Plex DB doesn't have a media_part for. Catches download leftovers, mis-classified folders, or content dropped at a library root that Plex never matched. Optional LIB scope (single library). Use --help unrecognized for details. Synonym: --alien.")
     GLOBAL_CMD_PARSER.add_argument('--disk2plex', metavar='SCOPE', nargs='*', default=None, help="Sync disk markers back to Plex metadata. Pushes writable fields (watched, rating, labels, collections). Use --dry-run to preview.")
     GLOBAL_CMD_PARSER.add_argument('--plex-disk-sync', metavar='SCOPE', nargs='*', default=None, help="Bidirectional sync: first --disk2plex (push disk changes to Plex), then --plex2disk (write unified state back to disk). Use --dry-run to preview. Use --help plex-disk-sync for details.")

@@ -315,12 +315,12 @@ def go_quiet() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Venv bootstrap: ensure we run inside a venv with plexapi+readchar installed.
+# Venv bootstrap: ensure we run inside a venv with plexapi installed.
 # If not, create the venv, install deps, and re-exec the launcher in it.
 # ---------------------------------------------------------------------------
 VENV_DIR = os.path.expanduser("~/.python.venv/my-plex")
 VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python3")
-VENV_DEPS = ["plexapi", "readchar"]
+VENV_DEPS = ["plexapi"]  # plexapi: the Plex server API (its REST calls and objects)
 
 # Set on the re-exec below, so a second one that lands nowhere is an error
 # rather than an endless loop.
@@ -340,7 +340,7 @@ def _inside_our_venv():
     same base interpreter whenever the venv was built from the python3 the
     shebang picks.  The comparison then says "already inside", nothing
     re-execs, and the run continues with none of the venv's site-packages --
-    a ModuleNotFoundError on the first `import readchar`.  It stayed hidden
+    a ModuleNotFoundError on the first `import plexapi`.  It stayed hidden
     because a machine whose venv is a DIFFERENT python version from its
     python3 compares two different paths and works by accident.
 
@@ -379,7 +379,7 @@ def _venv_has_deps():
     site_packages = os.path.join(VENV_DIR, "lib")
     if not os.path.isdir(site_packages):
         return False
-    # Check for plexapi AND readchar in site-packages
+    # Check for every VENV_DEPS package in site-packages
     found: "set[str]" = set()
     for d in os.listdir(site_packages):
         pkg_dir = os.path.join(site_packages, d, "site-packages")

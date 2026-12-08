@@ -58,7 +58,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - **Interactive resolve flows** — every `--resolve` writes a JSON log to `~/.my-plex/logs/<cmd>_<TS>.json`. Notable:
     - **`--mismatched --resolve [--auto] [--try]`** (v2.68) — for each title-vs-directory mismatched Series, queries Plex's own metadata agent. Picker exposes: `1-N` pick, `t<title>` re-query Plex agent, `T<title>` re-query online engines, `id:tvdb:NNNNN | id:tmdb:NNNNN | id:imdb:ttNNNNN` to force-match an external ID. In `--auto`, falls through Plex agent → TMDB/TVDB/fernsehserien.de online lookup → synthesizes a `searchResult` from the candidate's external ID → `series.fixMatch()` — without operator intervention when conf ≥ `UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT` (default 90%).
     - **`--unmatched --resolve [--auto] [--try]`** — renames wrappers to canonical title + year, then re-triggers Plex's matcher.
-    - **`--bad-structure --resolve [--auto]`** — flattens nested wrappers.
+    - **`--bad-structure --resolve [--auto]`** — flattens nested wrappers. A conflict asks one key: `[f]latten anyway / [s]kip / [v]iew / [Q]uit` (the flattens done stay).
     - **`--misplaced --resolve`** *(v2.69, in progress)* — disk-level transition between media types (Series-of-Movies → Movie library; Movie-with-SxxEyy → Series library).
 - **Managed-orphan cleanup during `--update-cache`** (v3) — every `--update-cache` run prunes the sidecar files it owns:
   - `disk_map.json` entries whose filepath no longer exists are removed.
@@ -79,7 +79,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - Every applied rename records the FIRST original name as `naming_original` in `disk_map.json`; `--naming --revert [SCOPE]` restores it even across multiple `--naming` runs.
   - Items whose template references an empty/missing field are skipped (listed with `-V`), never crashed. See `my-plex --help naming`.
 - **On-disk file labels** — `[label]` markers embedded in filenames/directories, read during `--update-cache`, indexed for instant offline lookup
-- **Interactive resolution** — guided duplicate/language cleanup with undo support
+- **Interactive resolution** — guided duplicate/language cleanup, one key per choice: `[s]kip`, `[u]ndo`, `[A]` apply the pending choices and continue, `[Q]uit` applying them, `[C]ancel` discarding them (asks first when any are pending)
 
 ### Episode Management
 - **Missing episode detection** (`--missing`) — compares what you have vs what should exist
@@ -117,7 +117,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - `--unrecognized` / `--alien` (v1.11) — list top-level entries in each library rootpath that Plex DB does NOT have a `media_part` for. Catches download leftovers (`.tmp`/`.part`), folders Plex couldn't match (wrong agent, name confusion), or content dropped at a library root that Plex never indexed. Particularly useful in Movie libraries that accidentally contain Series-shaped folders (`show.s01e0X.*` patterns) which Plex's movie matcher rejected. Detection rule: Plex DB authoritative (queries `media_parts.file`). Also integrated into `--problems`. Synonym: `--alien`.
   - **SCOPE is universal** (v1.9 → v2.0) — there is ONE scope syntax in my-plex, used identically by every SCOPE-taking command (`--list`, `--mv-to`, `--remux`, `--plex2disk`, `--disk2plex`, `--rename`, `--renumber`, `--reencode`, `--broken`, `--unmatched`, `--unsorted`, `--mismatched`, `--missing`, `--problems`, `--unrecognized` — and any future verb). SCOPE can be a library name (a bare word that names a library in the cache, unless it is a type shortcut — `movie`, `movies`, `series`, `show`, `shows` — `watched` / `unwatched` or a field name such as `title` or `year`: then write `library:NAME`; any other bare word is a title search), cache key, full filepath, title search, or filter expression (`type:series`, `layout:series`, `lang:fr`, `country:france`, `original_lang:de`, `year>2020`, `bitrate>2`, etc.). Multiple tokens **AND-combine**: e.g. `my-plex --mv-to lib4 lib1 original_lang:fr` resolves to "every originally-French movie currently in `lib1`" and moves them. Write your query once, plug it into the verb. See `my-plex --help scope`.
   - **Original-language backfill** (v1.8; folded into `--update-cache` in v3) — the tail of every `--update-cache` fills the `original_language` field on cached Movies / Series from the TMDB API, when `TMDB_API_KEY` is set; without the key it is skipped silently. Each item is fetched once: the value stays in the cache while Plex keeps the item matched to the same TMDB id, and is fetched again after a rematch to another. The backfill powers the `original_lang:` / `originallang:` / `original_language:` filter tokens, which distinguish "in French audio (possibly dubbed)" from "originally in French" — e.g. an Italian movie dubbed to French has `audio_languages=['fr']` but `original_language='it'`. Companion token `country:` (no backfill needed; data already in cache) accepts ISO 3166-1 alpha-2 codes (`country:fr`) AND English names (`country:france`, `country:united_states`). Language tokens accept ISO 639-1 codes (`original_lang:fr`) AND English names (`originallang:french`). Use `--help original-languages` for details.
-  - `--mv-to` / `--move-to` — move Plex media to another library. Usage: `--mv-to DEST_LIB [SCOPE]`; the `-to` suffix says the FIRST argument is the destination. Accepts every Plex type in the cache: **whole Series** (`Series:NNN` → expands to all seasons + episodes), **whole Season** (`Season:NNN` → expands to all its episodes), **single Episode** (`Episode:NNN`), **Movie** (`Movie:NNN` — all versions), **whole library** (library name), title search, full filepath, or omitted = global (every Movie / Episode currently in another library). Sibling files (`.nfo`, `.srt`, posters, …) move alongside the main video files. Duplicate detection in DEST_LIB by (Plex title + originalTitle + year) — interactive prompt with `[s]kip / [o]verwrite / [S]kip-all / [O]verwrite-all / [q]uit`, or `--force` to auto-overwrite. Default: PREVIEW only; `--yes` commits. After moving, triggers Plex library scans on source AND destination so Plex re-indexes the files (Plex assigns new IDs for cross-library moves; run `--update-cache` afterwards to repopulate cache).
+  - `--mv-to` / `--move-to` — move Plex media to another library. Usage: `--mv-to DEST_LIB [SCOPE]`; the `-to` suffix says the FIRST argument is the destination. Accepts every Plex type in the cache: **whole Series** (`Series:NNN` → expands to all seasons + episodes), **whole Season** (`Season:NNN` → expands to all its episodes), **single Episode** (`Episode:NNN`), **Movie** (`Movie:NNN` — all versions), **whole library** (library name), title search, full filepath, or omitted = global (every Movie / Episode currently in another library). Sibling files (`.nfo`, `.srt`, posters, …) move alongside the main video files. Duplicate detection in DEST_LIB by (Plex title + originalTitle + year) — interactive prompt, one key: `[r]eplace this / [s]kip / [R]eplace all / [S]kip all / [Q]uit` (the moves done stay), or `--force` to auto-replace. Default: PREVIEW only; `--yes` commits. After moving, triggers Plex library scans on source AND destination so Plex re-indexes the files (Plex assigns new IDs for cross-library moves; run `--update-cache` afterwards to repopulate cache).
 - **4 scopes**: media files, movie directories, series directories, season directories
 - **Python expressions** for marker values — fully configurable, no hardcoded labels
 - **Merge strategies**: `newer` (compare timestamps), `plex` (Plex wins), `disk` (disk wins)
@@ -292,12 +292,12 @@ my-plex --install
 ```
 
 Nothing else to install by hand: `my-plex` is a launcher of a few lines that
-finds its two modules beside itself -- `my_plex_boot.py`, which decides who
-runs and in what interpreter, and `my_plex.py`, the tool -- and on its first
-run it
+finds its three modules beside itself -- `my_plex_boot.py`, which decides who
+runs and in what interpreter, `my_plex.py`, the tool, and `my_term.py`, which
+draws every key prompt (a copy of py/my-term's) -- and on its first run it
 - creates its own virtualenv (`~/.python.venv/my-plex/`) with the stdlib
   `venv` module and re-executes itself inside it,
-- installs its two dependencies there (`plexapi`, `readchar`),
+- installs its one dependency there (`plexapi`),
 - writes its zsh completion to `~/.zsh/completions/_my-plex` and adds the
   `fpath` line to `~/.zshrc` once.
 
@@ -879,9 +879,9 @@ The suite lives in `my-plex_tests.py` and is loaded only by `--run-tests` /
 `--unittest` -- never at import time, which is what once killed every command
 on a deployed copy. It is looked for beside the modules: a checkout holds the
 launcher, the modules and the suite side by side, and a deployed copy is
-`bin/my-plex` with `my_plex_boot.py`, `my_plex.py` and `my-plex_tests.py` in
-`lib/my-plex/` -- one request in `.my-rollout.local`, `++my-plex +
-my_plex_boot.py my_plex.py my-plex_tests.py`, deploys them as one copy. The tool
+`bin/my-plex` with `my_plex_boot.py`, `my_plex.py`, `my-plex_tests.py` and
+`my_term.py` in `lib/my-plex/` -- one request in `.my-rollout.local`, `++my-plex +
+my_plex_boot.py my_plex.py my-plex_tests.py my_term.py`, deploys them as one copy. The tool
 tells the suite where the launcher and the modules are as it loads it, because
 the tests run the one and read the others.
 
@@ -892,8 +892,8 @@ pyright --pythonpath ~/.python.venv/my-plex/bin/python3
 ```
 
 `pyrightconfig.json` configures it.  The interpreter matters: my-plex runs
-inside its own venv, and without it pyright cannot resolve `plexapi` or
-`readchar` and reports those imports as errors.
+inside its own venv, and without it pyright cannot resolve `plexapi` and
+reports that import as an error.
 
 The mode is strict.  `my-plex --run-tests typecheck` fails on any finding in
 `my_plex_boot.py`, `my_plex.py` or `my-plex_tests.py`, and is skipped when
@@ -911,16 +911,16 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 - A release is a number: `my-rollout release py/my-plex` sets `SCRIPT_VERSION`
   and stamps `SCRIPT_COMMIT`, the commit the release builds on, in one commit.
   `--version` names that pair; a tag is the user's and changes nothing in it.
-- A checkout whose git holds `SCRIPT_COMMIT` counts the commits to the three
+- A checkout whose git holds `SCRIPT_COMMIT` counts the commits to the tool's
   files past the release: `v4+3 (commit a16da3b, 3 commit(s) past the v4
   release, unreleased, build ...)`. A copy anywhere else is the release it names.
-- The **build id** is a hash of the launcher `my-plex`, `my_plex_boot.py` and
-  `my_plex.py` together, so two installs that differ in any of them never
+- The **build id** is a hash of the launcher `my-plex`, `my_plex_boot.py`,
+  `my_plex.py` and `my_term.py` together, so two installs that differ in any of them never
   report the same `--version`; compare installs by diffing it.
 - `--stamp-version go` re-stamps `SCRIPT_COMMIT` alone by amending HEAD, so its
   sha lags HEAD by one. It refuses a commit that is already pushed, a HEAD
-  that touches none of the three files, anything staged, or uncommitted edits
-  to any of the three.
+  that touches none of those files, anything staged, or uncommitted edits
+  to any of them.
 
 ## Learned
 
