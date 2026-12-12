@@ -17291,6 +17291,20 @@ def _su_stub(d: str) -> None:
     os.chmod(stub, 0o755)
 
 
+def _python3_running(env: 'dict[str, str]') -> str:
+    """The interpreter the launcher runs under in environment ENV, by the
+    sys.executable it reports -- started as its #! line starts it, `python3
+    -I -S` found on ENV's PATH -- rather than the file `which` finds there:
+    a wrapper first on PATH (my-rollout's gate puts a recording shim there)
+    execs another python.  None on PATH, or it fails: '?'."""
+    try:
+        r = subprocess.run(['python3', '-I', '-S', '-c', 'import sys; print(sys.executable)'],
+                           capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return '?'
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else '?'
+
+
 def _listed_python(python3: str) -> str:
     """PYTHON3 as `my-little-snitch list` shows a rule naming it: the
     Python.app of its framework, Homebrew's version folder as `*` -- the
@@ -17377,7 +17391,7 @@ class _RootInstallCase(unittest.TestCase):
         named = [] if conf_in_env else ['--config', conf]
         r = subprocess.run([copy or self.copy, *named, *argv], capture_output=True,
                            text=True, timeout=120, env=e, stdin=subprocess.DEVNULL)
-        return _RootRun(r, d, home, conf, shutil.which('python3', path=e['PATH']) or '?')
+        return _RootRun(r, d, home, conf, _python3_running(e))
 
 
 class TestInstallAsRoot(_RootInstallCase):
