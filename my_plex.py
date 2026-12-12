@@ -6140,8 +6140,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  folder above it -- from the cache's on-disk label index, newest Plex")
             print("  addedAt first.  PATH instead: that file, or every video file under that")
             print("  folder, labelled or not, now (each in any ALTERNATIVE_ROOTPATHS form).")
-            print("  Each file:  my-handbrake file <FILE> -- encode reencode --output-fn <TMP>")
-            print(f"  on the Plex server (here when its database is here, else over ssh); TMP is")
+            print("  Each file:  nice -n 20 my-handbrake file <FILE> -- encode reencode --output-fn <TMP>")
+            print(f"  on the Plex server (here when its database is here, else over ssh), at the")
+            print(f"  lowest priority, so it takes only the cores nothing else wants; TMP is")
             print(f"  hidden beside it: .<name>{REENCODE_TEMP_SUFFIX}")
             print(f"  The check: duration within {REENCODE_DURATION_TOLERANCE_S:g}s of the original's and a clean end")
             print("  (ffprobe).  Failed: TMP trashed, the original kept and still labelled.")
@@ -39886,14 +39887,17 @@ def _reencode_signal(signum: int, _frame: object) -> None:
 
 
 def _start_encode(src: str, tmp: str, host: str | None, log: IO[bytes]) -> 'subprocess.Popen[bytes] | None':
-    """Start `my-handbrake file <SRC> -- encode reencode --output-fn <TMP>`
-    on the server, in a process group of its own, its output into LOG.  Over
-    ssh the server's shell runs it in the background and stops its group
-    when ssh's stdin closes, so stopping ssh stops the encode too."""
+    """Start `nice -n 20 my-handbrake file <SRC> -- encode reencode --output-fn
+    <TMP>` on the server, in a process group of its own, its output into LOG.
+    Niced to the lowest priority, which HandBrakeCLI inherits: an encode takes
+    the cores nothing else wants -- the LaunchDaemon's ProcessType Background
+    alone left it at ~280% of a core beside busy sessions.  Over ssh the
+    server's shell runs it in the background and stops its group when ssh's
+    stdin closes, so stopping ssh stops the encode too."""
     tool = server_tool_path('my-handbrake', host)
     if not tool:
         return None
-    args = [tool, 'file', src, '--', 'encode', 'reencode', '--output-fn', tmp]
+    args = ['nice', '-n', '20', tool, 'file', src, '--', 'encode', 'reencode', '--output-fn', tmp]
     if host is None:
         return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True)

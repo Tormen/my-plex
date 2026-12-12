@@ -251,8 +251,10 @@ $ my-plex --reencode --resolve --yes
 writes and loads the LaunchDaemon `REENCODE_DAEMON_LABEL`: it starts
 `my-plex --reencode --resolve --yes` at every time `REENCODE_SCHEDULE`
 expands to (launchd has no cron syntax: one `StartCalendarInterval` entry
-each), with `ProcessType Background`, so it gives way to Plex and everything
-else. Each run's output, stdout and stderr, appends to
+each), with `ProcessType Background`; each encode runs under `nice -n 20`,
+which HandBrakeCLI inherits, so it gives way to Plex and everything else (the
+job's background priority alone left HandBrakeCLI at ~280% of a core beside
+busy work). Each run's output, stdout and stderr, appends to
 `~/.my-plex/logs/reencode.launchd.log` of `RUN_AS_USER`, each run opening with
 `>>> --reencode --resolve <date time>, my-plex <version>`. launchd opens that
 file as root, so a file it creates is root's and the user can neither trash

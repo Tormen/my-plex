@@ -20555,6 +20555,13 @@ exit 1
 echo "$*" >> "$STUB_DIR/mail_calls"; cat >> "$STUB_DIR/mail_bodies"
 exit $(cat "$STUB_DIR/mail_rc" 2>/dev/null || echo 0)
 ''',
+    # nice: its argv logged, then the command run (unniced: a sandbox may
+    # refuse setpriority, and the priority is the OS's job, not the test's).
+    'nice': r'''#!/bin/dash
+echo "$*" >> "$STUB_DIR/nice_calls"
+shift 2
+exec "$@"
+''',
     # ssh for the server-over-ssh test: runs the remote command HERE, stdin
     # passed through -- the server's shell, minus the network.
     'ssh': r'''#!/bin/dash
@@ -20925,6 +20932,33 @@ class TestReencodeResolve(unittest.TestCase):
         finally:
             os.environ['PATH'] = os.environ['PATH'].split(os.pathsep, 1)[1]
         self.assert_stopped(code, out, src)
+
+    def niced_encode(self, host: str | None) -> None:
+        """One encode, here or over ssh, with the stubs first on PATH: it
+        ran, and through `nice -n 20` -- the case on ada 2026-12-10, where
+        HandBrakeCLI took ~280% of a core at the job's background priority
+        while my-ai held new work at its load max."""
+        if host:
+            self.m.PLEX_DB_PATH = os.path.join(self.d, 'no-such.db')
+            self.m.PLEX_DB_REMOTE_HOST = host
+        os.environ['PATH'] = self.stubs + os.pathsep + os.environ['PATH']
+        try:
+            src = self.put('Nice (2011)/nice [reencode].mkv')
+            self.cache('Movie:11', src)
+            code, out, errs = self.resolve()
+        finally:
+            os.environ['PATH'] = os.environ['PATH'].split(os.pathsep, 1)[1]
+        self.assertEqual(code, 0, out + errs)
+        self.assertEqual(len(self.lines('hb_calls')), 1, out + errs)
+        calls = self.lines('nice_calls')
+        self.assertEqual(len(calls), 1, f"the encode did not run through nice: {calls}")
+        self.assertTrue(calls[0].startswith(f"-n 20 {os.path.join(self.stubs, 'my-handbrake')} file "), calls[0])
+
+    def test_the_encode_runs_at_the_lowest_priority_here(self):
+        self.niced_encode(None)
+
+    def test_the_encode_runs_at_the_lowest_priority_over_ssh(self):
+        self.niced_encode('server')
 
     def test_a_half_written_encode_is_trashed_unless_a_process_has_it_open(self):
         """The plug's cut at 01:00 is how a late encode normally ends: it
