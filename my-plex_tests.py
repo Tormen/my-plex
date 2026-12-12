@@ -1086,6 +1086,95 @@ class TestResolveNoAudioLanguage(unittest.TestCase):
         self.assertEqual(movie['audio_languages'], ['de'])
         self.assertNotIn('Movie:1', listed.getvalue())
 
+    def _two_silent_movies(self) -> str:
+        """The fixture library with Movie:1 and Movie:2 both without an audio
+        language; return its config."""
+        import pickle
+        d = tempfile.mkdtemp(prefix='my-plex-no-audio-scope-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        cache_file = os.path.join(d, 'cache.pkl')
+        with open(cache_file, 'rb') as f:
+            cache = pickle.load(f)
+        for key in ('Movie:1', 'Movie:2'):
+            obj = cache['obj_by_id'][key]
+            obj['audio_languages'] = obj['audio_languages_plex'] = ['unknown']
+            for entry in obj['files'].values():
+                entry['audio_languages'] = ['unknown']
+        with open(cache_file, 'wb') as f:
+            pickle.dump(cache, f)
+        return conf
+
+    def _run_scoped(self, *args: str) -> str:
+        conf = self._two_silent_movies()
+        result = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *args],
+                                capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_a_key_scopes_the_listing(self):
+        # ada 2026-12-12: `my-plex Movie:125198 --no-audio-language` printed
+        # 5990 lines, as the unscoped command, under 'All media (...)'.
+        out = self._run_scoped('Movie:1', '--no-audio-language')
+        self.assertIn('Movie:1', out)
+        self.assertNotIn('Movie:2', out)
+        self.assertNotIn('All media', out)
+
+    def test_a_key_scopes_the_resolve(self):
+        # The same scope reaches --resolve: it offers that one item alone
+        # (its file is not on disk here, so the wizard skips it, item 1 of 1).
+        out = self._run_scoped('Movie:1', '--no-audio-language', '--resolve')
+        self.assertIn('[1/1] Skipping Some Movie', out)
+        self.assertNotIn('Another Movie', out)
+
+    def test_without_a_scope_every_item_is_listed(self):
+        out = self._run_scoped('--no-audio-language')
+        self.assertIn('Movie:1', out)
+        self.assertIn('Movie:2', out)
+
+
+class TestGlobalListScope(unittest.TestCase):
+    """`my-plex <key> --list` reaches the global --list branch (no media parser
+    takes the flag), which listed every item: the key must scope it, as
+    `my-plex [SCOPE] --list` promises."""
+
+    def _list(self, *args: str) -> str:
+        d = tempfile.mkdtemp(prefix='my-plex-list-scope-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        result = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *args],
+                                capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_a_key_scopes_the_list(self):
+        out = self._list('Movie:1', '--list')
+        self.assertIn('Movie:1', out)
+        self.assertNotIn('Movie:2', out)
+
+    def test_a_key_and_a_filter_scope_the_list(self):
+        out = self._list('Movie:1', 'year>1900', '--list')
+        self.assertIn('Movie:1', out)
+        self.assertNotIn('Movie:2', out)
+
+    def test_a_filter_alone_lists_what_it_matches(self):
+        out = self._list('year>2004', '--list')
+        self.assertIn('Movie:2', out)       # 2005
+        self.assertNotIn('Movie:1', out)    # 2001
+
+    def test_a_two_token_filter_is_no_scope(self):
+        """`genre:romance sort:rating` became `--list=genre=romance AND +rating`,
+        which argparse left positional (it holds a space): read as a scope, it
+        died on ERROR 00158 (the gate, 2026-12-12)."""
+        out = self._list('year>2004', 'year<2100')
+        self.assertIn('Movie:2', out)       # 2005
+        self.assertNotIn('Movie:1', out)    # 2001
+
+    def test_without_a_scope_every_item_is_listed(self):
+        out = self._list('--list')
+        self.assertIn('Movie:1', out)
+        self.assertIn('Movie:2', out)
+
 
 class TestLongHelp(unittest.TestCase):
     """Tests for extended help text availability."""
@@ -22438,7 +22527,7 @@ _UNITTEST_SCOPES = {
     'refactor':   [TestRefactoredMethodNames, TestDeadCodeRemoval,
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
-    'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope],
+    'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope],
     'misc':       [TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,

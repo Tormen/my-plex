@@ -4499,7 +4499,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("NO AUDIO LANGUAGE HELP")
             print("=" * 76)
             print()
-            print("Usage: my-plex --no-audio-language [--resolve]")
+            print("Usage: my-plex [SCOPE] --no-audio-language [--resolve]")
+            print()
+            print("SCOPE (a key, a library, a title, a filter ...) limits the listing and")
+            print("its --resolve to the items it names; without one, every library.")
             print()
             print("Lists media items whose COMPLETED audio_languages view is empty or only")
             print("contains 'unknown'.  The completed view is built during --update-cache as:")
@@ -4597,6 +4600,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  # Fix missing audio language interactively")
             print("  my-plex --no-audio-language --resolve")
+            print()
+            print("  # Fix one item only")
+            print("  my-plex Movie:123 --no-audio-language --resolve")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -28795,7 +28801,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     @staticmethod
     def _print_list_header(library_name: str | None, media_type: str | None, broken_only: bool,
                            duplicates_only: bool, watched_only: bool, unwatched_only: bool,
-                           audio_filter: str | None, no_audio_language: bool) -> None:
+                           audio_filter: str | None, no_audio_language: bool, scope_label: str = "") -> None:
         def _build_filters() -> list[str]:
             filters: list[str] = []
             if media_type:      filters.append(media_type)
@@ -28813,7 +28819,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             else:
                 filters = _build_filters()
                 filter_str = ", ".join(filters) if filters else "all"
-                print(f"\nAll media:" if not filters else f"\nAll media ({filter_str}):")
+                what = f"Media{scope_label}" if scope_label else "All media"
+                print(f"\n{what}:" if not filters else f"\n{what} ({filter_str}):")
         else:
             if broken_only:
                 lib_suffix = f" in library '{library_name}'"
@@ -32591,12 +32598,14 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     @staticmethod
     def _list_filtered(expr: str | None = None, library_name: str | None = None, media_type: str | None = None,
                        watched_only: bool = False, unwatched_only: bool = False,
-                       audio_filter: str | None = None) -> None:
+                       audio_filter: str | None = None, scope: list[str] | None = None) -> None:
         """List media items matching filter expressions joined by AND.
 
         expr: one or more sub-expressions separated by ' AND ', e.g.:
               'bitrate>2' or 'resolution:1080p AND codec:h265 AND year>2015'
               None or '' means no expression filter — list all (subject to other params).
+        scope: the SCOPE tokens (a key, a title ...), resolved by
+              resolve_scope_to_keys; only the items they name are listed.
         library_name: restrict to one library (None = all).
         media_type:   restrict to 'Movie' or 'Series' (None = all).
         watched_only / unwatched_only: filter by viewCount.
@@ -32671,14 +32680,17 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if combined_label:
             label_parts.append(combined_label)
         label_parts.extend(extra_labels)
-        scope = f" in '{library_name}'" if library_name else ""
+        in_library = f" in '{library_name}'" if library_name else ""
         # Metadata goes to stderr — keeps stdout clean for piping/head/grep
-        if VRB and label_parts: print(f" >>> Filter: {' AND '.join(label_parts)}{scope}")
+        if VRB and label_parts: print(f" >>> Filter: {' AND '.join(label_parts)}{in_library}")
+        scope_keys = set(resolve_scope_to_keys(scope, media_type=media_type)[0]) if scope else None
 
         rows: list[PLEX_Media._FilteredRow] = []
         for key, obj in PLEX_Media.OBJ_BY_ID.items():
             obj_type = obj.get('type', '')
             if obj_type not in ('Movie', 'Movie*', 'Episode', 'Episode*'):
+                continue
+            if scope_keys is not None and key not in scope_keys:
                 continue
             if obj['type'] == 'Collection':     # never, after the line above: narrows obj
                 continue
@@ -33872,7 +33884,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return filtered_keys
 
     @staticmethod
-    def list(args: argparse.Namespace, obj_args: object, library_name: str | None, media_type: str | None, duplicates_only: bool = False, resolve_mode: bool = False, broken_only: bool = False, watched_only: bool = False, unwatched_only: bool = False, audio_filter: str | None = None, no_audio_language: bool = False, excess_versions: int | None = None, audio_lang_field: Literal['audio_languages', 'audio_languages_plex'] = 'audio_languages') -> None:
+    def list(args: argparse.Namespace, obj_args: object, library_name: str | None, media_type: str | None, duplicates_only: bool = False, resolve_mode: bool = False, broken_only: bool = False, watched_only: bool = False, unwatched_only: bool = False, audio_filter: str | None = None, no_audio_language: bool = False, excess_versions: int | None = None, audio_lang_field: Literal['audio_languages', 'audio_languages_plex'] = 'audio_languages', scope: list[str] | None = None) -> None:
+        """scope: the SCOPE tokens (a key, a title, a filter expression ...),
+        resolved by resolve_scope_to_keys; the filter listing and its --resolve
+        then cover only the items they name.  The duplicate, broken and excess
+        searches compare against every library and take no scope."""
         global FORMAT
         if DBG: print(f"{DBGPFX}PLEX_Media.list( library_name = {library_name}', media_type = '{media_type}', duplicates_only = {duplicates_only}, resolve_mode = {resolve_mode}, broken_only = {broken_only}, watched_only = {watched_only}, unwatched_only = {unwatched_only}, audio_filter = {audio_filter}, no_audio_language = {no_audio_language}, excess_versions = {excess_versions} )")
 
@@ -33884,14 +33900,23 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if not should_continue:
             return
 
-        PLEX_Media._print_list_header(library_name, media_type, broken_only, duplicates_only, watched_only, unwatched_only, audio_filter, no_audio_language)
+        compares_all = bool(duplicates_only or broken_only or excess_versions)
+        scope_keys: list[str] | None = None
+        scope_label = ""
+        if scope and not compares_all:
+            scope_keys, _scope_library, scope_label = resolve_scope_to_keys(scope, media_type=media_type)
+
+        PLEX_Media._print_list_header(library_name, media_type, broken_only, duplicates_only, watched_only, unwatched_only, audio_filter, no_audio_language, scope_label)
 
         # Collect keys
         # When checking duplicates, broken files, or excess versions, always collect from ALL libraries so we can filter properly
-        if duplicates_only or broken_only or excess_versions:
+        if compares_all:
             obj_keys = collect_library_keys(library_name=None, media_type=media_type)
         else:
             obj_keys = collect_library_keys(library_name=library_name, media_type=media_type)
+            if scope_keys is not None:
+                in_libraries = set(obj_keys)
+                obj_keys = [k for k in dict.fromkeys(scope_keys) if k in in_libraries]
 
         if DBG: print(f"{DBGPFX}PLEX_Media.list(): obj_keys = {obj_keys}")
 
@@ -46809,15 +46834,29 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         no_audio_language = no_audio_language or no_plex_audio_language
         audio_lang_field = 'audio_languages_plex' if no_plex_audio_language else 'audio_languages'
 
+        # The SCOPE: the object named before the flags (`Movie:123 --list`,
+        # `Movie:123 --no-audio-language`: no media parser takes them, so they
+        # land here). The `--list=EXPR` the argv normalisation wrote is no
+        # scope: argparse leaves an option holding a space positional
+        # (`genre:romance sort:rating`), and filter_expr already carries it.
+        _scope_arg: list[str] | str | None = safe_getattr(args, 'CMD_OR_PLEXOBJECT', None)
+        scope = [t for t in ([_scope_arg] if isinstance(_scope_arg, str) else list(_scope_arg or []))
+                 if not t.startswith('--list=')]
+
         # Special cases that need the full PLEX_Media.list() engine
         needs_full_list = duplicates_only or broken_only or resolve_mode or no_audio_language or excess_versions
         if needs_full_list:
-            if DBG: print(f"{DBGPFX}execute_global_commands(): full list mode: duplicates={duplicates_only} broken={broken_only} resolve={resolve_mode} no_audio_lang={no_audio_language} field={audio_lang_field} excess={excess_versions}")
-            PLEX_Media.list(args, [], None, media_type, duplicates_only, resolve_mode, broken_only, watched_only, unwatched_only, audio_filter, no_audio_language, excess_versions, audio_lang_field=audio_lang_field)  # pyright: ignore[reportUnknownMemberType]  # list() leaves its args parameter unannotated
+            # list() takes no filter expression of its own: the one the argv
+            # normalisation turned into --list=EXPR joins the scope.
+            if filter_expr:
+                scope.append(filter_expr)
+            if DBG: print(f"{DBGPFX}execute_global_commands(): full list mode: duplicates={duplicates_only} broken={broken_only} resolve={resolve_mode} no_audio_lang={no_audio_language} field={audio_lang_field} excess={excess_versions} scope={scope}")
+            PLEX_Media.list(args, [], None, media_type, duplicates_only, resolve_mode, broken_only, watched_only, unwatched_only, audio_filter, no_audio_language, excess_versions, audio_lang_field=audio_lang_field, scope=scope)  # pyright: ignore[reportUnknownMemberType]  # list() leaves its args parameter unannotated
         else:
             # All simple listing (with or without filter expr) → clean KEY|cols|FILEPATH format
             PLEX_Media._list_filtered(filter_expr, library_name=None, media_type=media_type,
-                watched_only=watched_only, unwatched_only=unwatched_only, audio_filter=audio_filter)
+                watched_only=watched_only, unwatched_only=unwatched_only, audio_filter=audio_filter,
+                scope=scope)
             return
 
 ###########################################################################################
