@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import unittest
+import argparse
 import os
 import sys
 import ast
@@ -15897,6 +15898,40 @@ class TestSecretArgs(unittest.TestCase):
                                      argv=['my-plex', '--problems'])
         self.assertEqual(out, 'token-from-config')
         self.assertEqual(warning, "", "a config value must not be reported as a leak")
+
+    def test_a_debug_run_prints_no_token(self):
+        """ada 2026-12-12: `my-plex -D Movie:125198 --no-audio-language` printed
+        the execute_plex_cmd(args=Namespace(...)) line with PLEX_TOKEN's value
+        in clear.  Every debug dump of a Namespace goes through
+        _namespace_text, which shows a secret only as its length."""
+        d = tempfile.mkdtemp(prefix='my-plex-secret-')
+        try:
+            canary = 'canary' + os.urandom(8).hex()
+            path = os.path.join(d, 'token')
+            with open(path, 'w') as f:
+                f.write(canary + '\n')
+            r = subprocess.run([MAIN_SCRIPT, '--config', _fixture_conf(), '--plex-token', f'@{path}',
+                                '-D', 'Movie:4', '--no-audio-language'],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT,
+                               env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+            out = r.stdout + r.stderr
+            self.assertIn('execute_plex_cmd(args=Namespace(', out,
+                          "the control: the dump the leak was in must be printed")
+            self.assertIn(f'plex_token=<redacted, {len(canary)} chars>', out)
+            self.assertNotIn(canary, out)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a_namespace_dump_redacts_every_secret_name(self):
+        names = ('plex_token', 'smtp_password', 'TVDB_API_KEY', 'ssh_key', 'client_secret')
+        values = {n: 'canary' + os.urandom(8).hex() for n in names}
+        url_canary = 'canary' + os.urandom(8).hex()
+        ns = argparse.Namespace(**values, url=f'http://h/x?X-Plex-Token={url_canary}', title='plain')
+        text = self._mod()._namespace_text(ns)
+        for name, value in values.items():
+            self.assertNotIn(value, text, name)
+        self.assertNotIn(url_canary, text, "a token inside a URL")
+        self.assertIn("title='plain'", text, "the control: a plain value is shown")
 
     def test_the_xml_url_is_treated_as_a_secret_too(self):
         """Its value carries X-Plex-Token=... inside it."""

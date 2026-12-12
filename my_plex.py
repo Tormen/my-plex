@@ -8166,7 +8166,7 @@ def api_key_missing(key: str, service: str, steps: list[str], alternative: str) 
     print()
 
 
-_SECRET_KEY_RE = re.compile(r'TOKEN|PASSWORD|SECRET|API_KEY', re.IGNORECASE)
+_SECRET_KEY_RE = re.compile(r'TOKEN|PASSWORD|SECRET|_KEY\b', re.IGNORECASE)
 
 # A Plex token in a URL, in any case and with its '=' plain or
 # percent-encoded: Plex reads the parameter whatever its case, so every
@@ -9200,6 +9200,12 @@ def _config_value_text(key: str, value: Any) -> str:
                     for k, x in v.items()}
         return v
     return repr(scrub(value))
+
+
+def _namespace_text(ns: argparse.Namespace) -> str:
+    """NS as a debug line prints it, never a secret: Namespace(name=value, ...),
+    each value as _config_value_text shows a config value."""
+    return "Namespace(" + ", ".join(f"{k}={_config_value_text(k, v)}" for k, v in vars(ns).items()) + ")"
 
 
 def config_applied_line(key: str, value: Any) -> str:
@@ -46002,7 +46008,7 @@ def _refuse_words_rewritten_beside(flag: str, takes: str) -> None:
 
 def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespace) -> None:
     # args, cmd_args: the Namespace of the main and of the global parser
-    if DBG: print( f"{DBGPFX}execute_global_commands(): cmd_args=\"{cmd_args}\"" )
+    if DBG: print( f"{DBGPFX}execute_global_commands(): cmd_args=\"{_namespace_text(cmd_args)}\"" )
     #init_plex(args, all=False, server=True, library=True)
 
     # Handle --info/--find/--search command (shows system info or item info)
@@ -46839,7 +46845,7 @@ def detect_PLEX_OBJ_TYPE(args: argparse.Namespace, obj: str) -> str | None: # de
 def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args_list: list[str]) -> list[str]:
     """ obj_args_list will be all remaining_args when PLEX_OBJ was found.
         --> we will try parse ALL. If this fails pop off last one, try again, ... until we might succeed."""
-    if DBG: print( f"{DBGPFX}execute_plex_cmd(args={args}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
+    if DBG: print( f"{DBGPFX}execute_plex_cmd(args={_namespace_text(args)}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
     if obj_type not in PLEXOBJ[PARSER]: err("00204", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     if obj_type not in PLEXOBJ[FN]: err("00205", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     obj_parser: argparse.ArgumentParser = PLEXOBJ[PARSER][obj_type]
@@ -46864,7 +46870,7 @@ def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args
 
     if DBG: print( f"{DBGPFX}SUCCEEDED PARSING! --> remaining_args = {remaining_args}, obj_args = {obj_args}" )
     if DBG: print( f"{DBGPFX}Executing on [{obj_type}] '{obj}' with {obj_args_list}" )
-    if DBG: print( f"{DBGPFX}PLEX_{obj_type.capitalize()}.execute_cmd( args={args}, obj={obj}, obj_args={obj_args}):" )
+    if DBG: print( f"{DBGPFX}PLEX_{obj_type.capitalize()}.execute_cmd( args={_namespace_text(args)}, obj={obj}, obj_args={obj_args}):" )
     PLEXOBJ[FN][obj_type] (args, obj, obj_args)
     return remaining_args
 
@@ -46935,7 +46941,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                         err("00207", f"Invalid flag '{arg}'. Not a recognized global command flag."
                                      + _flag_hint(arg))
                     if cmd_args is not None: # if we found GLOBAL_CMD: execute && continue
-                        if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {cmd_args}" )
+                        if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {_namespace_text(cmd_args)}" )
                         # Update remaining_args to only contain unparsed args
                         remaining_args = unparsed
                         execute_global_commands(args, cmd_args)
@@ -48251,7 +48257,7 @@ def main():
     args.plex_token = PLEX_TOKEN
 
     READ_ONLY_MODE = args.verify_cache  # Enable read-only mode for --verify-cache (--info is handled in execute_global_commands)
-    if DBG: print(f"{DBGPFX}args : { {k: _redact(k, v) for k, v in vars(args).items()} }\n{DBGPFX}remaining_args : {remaining_args}")
+    if DBG: print(f"{DBGPFX}args : {_namespace_text(args)}\n{DBGPFX}remaining_args : {remaining_args}")
     # ensuring remaining_args has ALL the potential [GLOBAL_CMDs] + [PLEXOBJECTs] + [PLEXOBJ_CMDS]:
     # Re-inject --info (consumed by main_parser to protect its value from CMD_OR_PLEXOBJECT)
     if safe_getattr(args, 'info', None) is not None:
@@ -48274,15 +48280,14 @@ def main():
     if has_scan:
         remaining_args.insert(0, '--scan')
     if args.CMD_OR_PLEXOBJECT is not None: remaining_args.insert(0, args.CMD_OR_PLEXOBJECT)
-    if DBG: print(f"{DBGPFX}args : { {k: _redact(k, v) for k, v in vars(args).items()} }\n{DBGPFX}remaining_args : {remaining_args}")
+    if DBG: print(f"{DBGPFX}args : {_namespace_text(args)}\n{DBGPFX}remaining_args : {remaining_args}")
 
     # DEBUG: Print all configuration variables after command-line parsing
     if DBG:
         print(f"\n{DBGPFX}=== ALL CONFIGURATION VARIABLES ===")
         for key in sorted(CONFIG_DEFAULTS.keys()):
             value = globals().get(key, '<not set>')
-            display_value = _redact(key, value) if value != '<not set>' else value
-            print(f"{DBGPFX}  {key} = {display_value!r}")
+            print(f"{DBGPFX}  {key} = {_config_value_text(key, value)}")
         print(f"{DBGPFX}=== END CONFIGURATION VARIABLES ===\n")
 
     # Validation: Check that all required variables have sensible values
