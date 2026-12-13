@@ -20592,7 +20592,7 @@ class TestBadStructureResolve(unittest.TestCase):
         name, payload = written[0]
         self.assertEqual(name, 'bad_structure_resolve')
         self.assertEqual(payload['summary'],
-                         {'episode_moves': 0, 'movie_flattens': 0, 'conflicts': 1})
+                         {'episode_moves': 0, 'movie_flattens': 0, 'conflicts': 1, 'not_checked': 0})
         self.assertEqual(payload['folders_scanned'], {})
         self.assertFalse(payload['dry_run'])
 
@@ -20648,6 +20648,105 @@ class TestBadStructureResolve(unittest.TestCase):
         self.assertEqual(scans, [('library1', '/lib/library1/wrapper')], out[-800:])
         self.assertIn("    > Plex scans /lib/library1/wrapper in 'library1'", out)
         self.assertEqual(written[0][1]['folders_scanned'], {'library1': ['/lib/library1/wrapper']})
+
+    def _dry_run(self, objs: dict[str, dict[str, Any]], look: subprocess.CompletedProcess[str]
+                 ) -> tuple[str, str]:   # Any: a cache record's values
+        """A --resolve --auto --try over OBJS, every on-disk look answered by
+        LOOK; its (stdout, stderr)."""
+        from unittest import mock
+        m = self._mod()
+        saved = (m.PLEX_Media.OBJ_BY_ID, m.CACHE, m._write_resolve_log, m.determine_remote_host,
+                 m.PLEX_DB_REMOTE_HOST, m._ssh_args)
+
+        def _no_log(_name: str, _payload: dict[str, Any]) -> None:   # Any: the log's JSON payload
+            return None
+
+        def _on_ada(filepath: str) -> tuple[str | None, bool, str]:
+            return 'ada', True, filepath
+
+        def _ssh(host: str, multiplex: bool = True) -> list[str]:
+            return ['ssh', host]
+        m._write_resolve_log = _no_log
+        m.determine_remote_host = _on_ada
+        m.PLEX_DB_REMOTE_HOST = 'ada'
+        m._ssh_args = _ssh
+        try:
+            m.PLEX_Media.OBJ_BY_ID = objs
+            m.CACHE = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+            out, errs = io.StringIO(), io.StringIO()
+            with mock.patch.object(m.subprocess, 'run', return_value=look), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(errs):
+                m.cmd_bad_structure_resolve(scope=None, auto=True, dry_run=True, yes=True)
+        finally:
+            (m.PLEX_Media.OBJ_BY_ID, m.CACHE, m._write_resolve_log, m.determine_remote_host,
+             m.PLEX_DB_REMOTE_HOST, m._ssh_args) = saved
+        return out.getvalue(), errs.getvalue()
+
+    # ada, 2026-12-13: in a sandbox with no ~/.ssh, `my-plex Movie:123762
+    # --bad-structure --resolve --auto --try` said 'AUTO-RESOLVABLE Movies: 1'
+    # -- outside it the same run said 'SKIP Movie:123762 [other-video-on-disk]',
+    # the wrapper holding a second .mkv.  ssh failed (rc 255, empty stdout) and
+    # the empty stdout was read as "no other video".
+    _SSH_REFUSED = subprocess.CompletedProcess(
+        [], 255, stdout='', stderr='ssh: connect to host ada port 22: Operation not permitted\n')
+
+    def test_a_find_that_failed_is_not_checked_never_auto_resolvable(self):
+        movie = {'Movie:123762': {'type': 'Movie', 'title': 'Some Movie', 'library': 'library1',
+                                  'files': {'v1': {'filepath': '/lib/library1/wrapper/deeper/some.movie.mkv'}}}}
+        out, errs = self._dry_run(movie, self._SSH_REFUSED)
+        self.assertIn('AUTO-RESOLVABLE Movies:   0', out, out)
+        self.assertIn('--- NOT CHECKED: 1 item(s)', out, out)
+        self.assertIn('  Movie:123762\n', out, out)
+        self.assertIn('WARNING: Movie:123762 NOT CHECKED: find in /lib/library1/wrapper failed (rc 255: ssh:',
+                      errs, errs)
+
+    def test_an_episode_whose_test_e_failed_is_not_checked_never_auto_resolvable(self):
+        episode = {'Episode:7': {'type': 'Episode', 'title': 'Pilot', 'series': 'Tagesschau', 'library': 'library1',
+                                 'season': 1, 'episode': 1,
+                                 'file': '/lib/library1/Tagesschau/extra/S01/tagesschau.s01e01.mkv'}}
+        out, errs = self._dry_run(episode, self._SSH_REFUSED)
+        self.assertIn('AUTO-RESOLVABLE Episodes: 0', out, out)
+        self.assertIn('  Episode:7\n', out, out)
+        self.assertIn('WARNING: Episode:7 NOT CHECKED: test -e /lib/library1/Tagesschau/S01 failed (rc 255',
+                      errs, errs)
+
+    def test_a_bare_movie_whose_wrapper_test_failed_is_not_checked_never_wrapped(self):
+        bare = {'Movie:5': {'type': 'Movie', 'title': 'Bare', 'library': 'library1',
+                            'files': {'v1': {'filepath': '/lib/library1/bare.movie.mkv'}}}}
+        out, errs = self._dry_run(bare, self._SSH_REFUSED)
+        self.assertNotIn('Auto-wrap queue', out, out)
+        self.assertIn('  Movie:5\n', out, out)
+        self.assertIn('NOT CHECKED: test -e of 1 wrapper(s) failed (rc 255', errs, errs)
+
+    def test_the_wrapper_look_is_no_failure_when_its_last_wrapper_is_absent(self):
+        """The real look, run by the real sh: two bare Movies, the wrapper of
+        the first exists (a conflict), the second's -- the script's last
+        test -- does not.  A false last `[ -e ]` must not end the script
+        with rc 1, which would make every bare Movie NOT CHECKED."""
+        m = self._mod()
+        saved = (m.PLEX_Media.OBJ_BY_ID, m.CACHE, m._write_resolve_log, m.PLEX_DB_REMOTE_HOST)
+
+        def _no_log(_name: str, _payload: dict[str, Any]) -> None:   # Any: the log's JSON payload
+            return None
+        m._write_resolve_log = _no_log
+        m.PLEX_DB_REMOTE_HOST = None
+        try:
+            with tempfile.TemporaryDirectory() as lib:
+                os.mkdir(os.path.join(lib, 'a.movie'))
+                m.PLEX_Media.OBJ_BY_ID = {
+                    f'Movie:{n}': {'type': 'Movie', 'title': stem, 'library': 'library1',
+                                   'files': {'v1': {'filepath': f'{lib}/{stem}.mkv'}}}
+                    for n, stem in ((1, 'a.movie'), (2, 'b.movie'))}
+                m.CACHE = {'library_stats': {'locations': {'library1': [lib]}}}
+                out, errs = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errs):
+                    m.cmd_bad_structure_resolve(scope=None, auto=True, dry_run=True, yes=True)
+        finally:
+            m.PLEX_Media.OBJ_BY_ID, m.CACHE, m._write_resolve_log, m.PLEX_DB_REMOTE_HOST = saved
+        self.assertNotIn('NOT CHECKED', out.getvalue() + errs.getvalue(), errs.getvalue())
+        self.assertIn('Auto-wrap queue (bare Movies — mkdir wrapper + mv file into it) (1 item(s))',
+                      out.getvalue(), out.getvalue())
+        self.assertIn('Movie:2  b.movie', out.getvalue(), out.getvalue())
 
 
 class TestLegacyInlineBlock(unittest.TestCase):

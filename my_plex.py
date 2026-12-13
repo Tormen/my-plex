@@ -5891,6 +5891,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("      - wrapper hosts >=2 distinct Movies (--multi-movie-folder)")
             print("      - on-disk video file already exists at the target level")
             print("      - filename collision when promoting siblings")
+            print("    An item whose on-disk check failed (ssh, find, test -e: any rc")
+            print("    but 0) is NOT CHECKED: skipped, with a WARNING naming the rc.")
             print("    Conflicts prompt, one key: [f]latten anyway, [s]kip, [v]iew")
             print("    (ls -la of the wrapper), [Q]uit (flattens done stay).  Episode handling")
             print("    is deferred (season-aware logic comes in a later revision) —")
@@ -14945,6 +14947,31 @@ def _print_candidate_row(idx: int | str, cand: Candidate, score: float) -> None:
         print(f"       {ov}")
 
 
+def _bad_structure_probe(label: str, what: str, script: str, remote_host: str | None,
+                         timeout: float = 20) -> str | None:
+    """--bad-structure --resolve's on-disk look: SCRIPT run by sh on
+    REMOTE_HOST over ssh (here when None); its stdout when it exited 0.
+
+    A look that failed -- ssh refused (rc 255), find unable to read a folder,
+    a timeout -- prints a WARNING naming LABEL, WHAT was looked at and the rc,
+    and returns None: the caller skips the item.  Its empty stdout is no
+    answer -- read as one, a find that never ran said "no other video" and
+    the Movie was AUTO-RESOLVABLE."""
+    argv = [*_ssh_args(remote_host), 'sh', '-s'] if remote_host else ['sh', '-s']
+    try:
+        proc = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  > WARNING: {label} NOT CHECKED: {what} could not run ({e!r}) -- skipped.", file=sys.stderr)
+        return None
+    if proc.returncode != 0:
+        stderr_lines = (proc.stderr or '').strip().splitlines()
+        why = f": {stderr_lines[-1]}" if stderr_lines else ''
+        print(f"  > WARNING: {label} NOT CHECKED: {what} failed (rc {proc.returncode}{why}) -- skipped.",
+              file=sys.stderr)
+        return None
+    return proc.stdout or ''
+
+
 def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool = False,
                               dry_run: bool = False, yes: bool = False) -> None:
     """v2.38: --bad-structure --resolve — flatten nested wrappers.
@@ -14959,6 +14986,9 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     Conflict path (another movie/video found): one key per item —
     [f]latten anyway, [s]kip, [v]iew (ls -la of the wrapper), [Q]uit (the
     flattens done stay and the cache is saved).
+
+    An item whose on-disk check failed (ssh, find, test -e) is NOT
+    CHECKED: skipped with a WARNING naming the rc, never called safe.
 
     --auto       skip the interactive prompt when conflicts arise — those
                  candidates are reported and skipped.
@@ -15055,6 +15085,8 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     # Plan a separate queue for Episode atomic season-dir relocations.
     # (key, obj, filepath, src_dir, target_season_dir, intermediates, host)
     plan_episode: list[tuple[str, MediaRecord, str, str, str, list[str], str | None]] = []
+    # Items whose on-disk check failed: neither safe nor a conflict, skipped.
+    not_checked: list[str] = []
 
     for key, obj, filepath, lib_root, overrun, wrapper_dir, src_dir in candidates:
         # ---------- Episode path ---------- v2.39
@@ -15115,12 +15147,13 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                 cur = _os.path.dirname(cur)
             remote_host, _, _ = determine_remote_host(filepath)
             # Check target doesn't already exist.
-            check = _sp.run(_ssh_args(remote_host) + [f'test -e {_shlex.quote(target_season_dir)} && echo EXISTS || echo MISSING'],
-                            capture_output=True, text=True, timeout=15) if remote_host else \
-                    _sp.run(['sh', '-c', f'test -e {_shlex.quote(target_season_dir)} && echo EXISTS || echo MISSING'],
-                            capture_output=True, text=True, timeout=15)
-            exists = 'EXISTS' in (check.stdout or '')
-            if exists:
+            found = _bad_structure_probe(key, f'test -e {target_season_dir}',
+                                         f'if test -e {_shlex.quote(target_season_dir)}; then echo EXISTS; fi',
+                                         remote_host)
+            if found is None:
+                not_checked.append(key)
+                continue
+            if found.strip() == 'EXISTS':
                 plan_conflict.append((key, obj, filepath, target_season_dir, src_dir,
                                       [f"target {target_season_dir} already exists — would need file-by-file merge"],
                                       'episode-target-exists'))
@@ -15145,28 +15178,16 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
 
         # On-disk check: any OTHER video file inside the wrapper?  Need SSH.
         remote_host, _exists, _resolved = determine_remote_host(filepath)
-        # `find wrapper -type f -iname '*.ext'` to enumerate videos.
-        find_cmd = (
-            f'find {_shlex.quote(wrapper_dir)} -type f '
-            + ' -o '.join([f"-iname '*{ext}'" for ext in VIDEO_EXTS]).replace('-o', '\\( -iname', 1)
-            + ' \\)'
-        )
-        # Simpler: globstar via -regex
         find_cmd = (
             f"find {_shlex.quote(wrapper_dir)} -type f \\( "
             + ' -o '.join(f"-iname '*{ext}'" for ext in VIDEO_EXTS)
             + " \\) -print"
         )
-        videos_on_disk: list[str] = []
-        try:
-            if remote_host:
-                rc = _sp.run(_ssh_args(remote_host) + [find_cmd], capture_output=True, text=True, timeout=20)
-            else:
-                rc = _sp.run(['sh', '-c', find_cmd], capture_output=True, text=True, timeout=20)
-            videos_on_disk = [v for v in (rc.stdout or '').splitlines() if v.strip()]
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"  ⚠ {key}: could not scan {wrapper_dir} ({e!r}) — skipping.")
+        found = _bad_structure_probe(key, f'find in {wrapper_dir}', find_cmd, remote_host)
+        if found is None:
+            not_checked.append(key)
             continue
+        videos_on_disk = [v for v in found.splitlines() if v.strip()]
 
         other_videos = [v for v in videos_on_disk if v != filepath]
         if other_videos:
@@ -15216,14 +15237,19 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
         # Detect dest-exists conflicts (multi-key SSH stat in one call).
         targets = sorted({tw for (_k, _o, _fp, _lr, tw) in candidates_shallow})
         existing: set[str] = set()
-        if targets:
-            import shlex as _shlex, subprocess as _sp
-            check_script = "\n".join(f"[ -e {_shlex.quote(t)} ] && echo 'EXISTS|'{_shlex.quote(t)}" for t in targets)
-            proc = _sp.run(_ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s'],
-                           input=check_script, capture_output=True, text=True)
-            for line in (proc.stdout or '').splitlines():
-                if line.startswith('EXISTS|'):
-                    existing.add(line[len('EXISTS|'):])
+        # `if`, not `&&`: a script ending in a false `[ -e ]` exits 1, and
+        # any rc but 0 means the look itself failed.
+        check_script = "\n".join(f"if [ -e {_shlex.quote(t)} ]; then echo 'EXISTS|'{_shlex.quote(t)}; fi"
+                                 for t in targets)
+        found = _bad_structure_probe(f'{len(candidates_shallow)} bare Movie(s)',
+                                     f'test -e of {len(targets)} wrapper(s)', check_script,
+                                     PLEX_DB_REMOTE_HOST, timeout=120)
+        if found is None:
+            not_checked.extend(k for (k, _o, _fp, _lr, _tw) in candidates_shallow)
+            candidates_shallow = []
+        for line in (found or '').splitlines():
+            if line.startswith('EXISTS|'):
+                existing.add(line[len('EXISTS|'):])
         for key, obj, filepath, _lr, target_wrapper in candidates_shallow:
             if target_wrapper in existing:
                 plan_conflict.append((key, obj, filepath, target_wrapper, '',
@@ -15239,6 +15265,13 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
             print(f"  {key}  {(obj.get('title') or '?')[:50]}")
             print(f"      file:   {filepath}")
             print(f"      wrap →  {target_wrapper}/")
+        print()
+
+    if not_checked:
+        print(f"--- NOT CHECKED: {len(not_checked)} item(s) skipped, their on-disk check failed "
+              f"(the WARNING on stderr says why) ---")
+        for key in not_checked:
+            print(f"  {key}")
         print()
 
     if dry_run:
@@ -15410,6 +15443,8 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     print(f"\n--- SUMMARY ---")
     print(f"  flattened : {flattened}")
     print(f"  failed    : {failed}")
+    if not_checked:
+        print(f"  not checked: {len(not_checked)}")
     if flattened > 0:
         update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID})
         print(f"  cache updated.")
@@ -15430,8 +15465,9 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
             'episode_moves':     len(plan_episode),
             'movie_flattens':    len(plan_auto),
             'conflicts':         len(plan_conflict),
+            'not_checked':       len(not_checked),
         },
-        'folders_scanned':       {lib: sorted(paths) for lib, paths in sorted(folders.items())},
+        'folders_scanned':      {lib: sorted(paths) for lib, paths in sorted(folders.items())},
     })
     print()
 
