@@ -926,6 +926,14 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2026-12-13 11:05  #FROM:Plex Media Server.log (Plex Media Server v1.43.6.11212-fa660d0cd, a night of `--reencode --resolve`)
+
+- Each new file Plex scans in a series gets an intro detection job (`Scheduling an intro detection job for <show> S<n>`) and a credits detection job: one short-lived `Plex Transcoder` each, a new PID every time, minutes apart -- 27 encodes in one night gave 27 intro detection jobs.
+- Such a job's arguments name an output under `.../Transcode/Detection/<uuid>` (`-f flac`, `-f null`) and a `-progressurl .../video/:/transcode/session/<uuid>/<uuid>/progress`; it runs in a `Transcode/Sessions/plex-transcode-*` directory, which is not in its arguments.
+- Butler's loudness analysis (`LoudnessJobManager`) runs `-af loudnorm ... -f null -` with a `-progressurl .../video/:/transcode/session/job/...`.
+
+So a reencode that waited on every `Plex Transcoder` waited on the detection jobs its own encodes caused, all night; `_is_plex_background_transcode` tells them from a stream by these arguments.
+
 ### 2026-11-30 13:28  #FROM:plexapi 4.18.3 (my-plex's venv, plexapi/base.py, plexapi/mixins/rating.py, plexapi/mixins/played_unplayed.py, plexapi/media.py)
 
 - `updateProgress(time, state='stopped')` sets a video's progress in milliseconds; 0 does not work (`markPlayed` / `markUnplayed` instead).
