@@ -20649,6 +20649,48 @@ class TestBadStructureResolve(unittest.TestCase):
         self.assertIn("    > Plex scans /lib/library1/wrapper in 'library1'", out)
         self.assertEqual(written[0][1]['folders_scanned'], {'library1': ['/lib/library1/wrapper']})
 
+    def test_the_help_states_what_a_too_deep_season_dir_gets(self):
+        """`my-plex --help bad-structure` said 'Episode handling is deferred
+        ... all flagged Episodes fall through to the prompt with reason',
+        while the resolve queued an Episode in a season dir one level too
+        deep as a season relocation ('AUTO-RESOLVABLE Episodes: 1').  The
+        behaviour and the help page are asserted side by side."""
+        import argparse, contextlib
+        from unittest import mock
+        m = self._mod()
+        deep = '/lib/library1/Some Series/Pack/S01/some.series.s01e01.mkv'
+        saved = (m.PLEX_Media.OBJ_BY_ID, m.CACHE, m.determine_remote_host)
+
+        def _here(filepath: str) -> tuple[str | None, bool, str]:
+            return None, True, filepath
+        m.determine_remote_host = _here
+        try:
+            m.PLEX_Media.OBJ_BY_ID = {
+                'Episode:1': {'type': 'Episode', 'title': 'Pilot', 'series': 'Some Series',
+                              'library': 'library1', 'season': 1, 'episode': 1, 'file': deep},
+            }
+            m.CACHE = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+            missing = subprocess.CompletedProcess([], 0, stdout='MISSING\n', stderr='')
+            buf = io.StringIO()
+            with mock.patch.object(m.subprocess, 'run', return_value=missing), \
+                 contextlib.redirect_stdout(buf):
+                m.cmd_bad_structure_resolve(scope=None, auto=True, dry_run=True, yes=True)
+            out = buf.getvalue()
+        finally:
+            m.PLEX_Media.OBJ_BY_ID, m.CACHE, m.determine_remote_host = saved
+        self.assertIn('AUTO-RESOLVABLE Episodes: 1', out, out[-800:])
+        self.assertIn('/lib/library1/Some Series/S01', out, out[-800:])
+
+        args = argparse.Namespace(help='bad-structure', verify_cache=False)
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['my-plex', '--help', 'bad-structure']), \
+             contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            m.main_print_help(args, [], argparse.ArgumentParser())
+        page = ' '.join(buf.getvalue().split())
+        self.assertNotIn('deferred', page)
+        self.assertIn('that whole dir moves up to <series>/S<NN>', page)
+        self.assertIn('Bails when the target season dir exists already', page)
+
     def _dry_run(self, objs: dict[str, dict[str, Any]], look: subprocess.CompletedProcess[str]
                  ) -> tuple[str, str]:   # Any: a cache record's values
         """A --resolve --auto --try over OBJS, every on-disk look answered by

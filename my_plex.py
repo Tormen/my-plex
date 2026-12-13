@@ -5885,18 +5885,27 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  to the expected level, then trigger --update-cache.")
             print()
             print("  Or auto: my-plex --bad-structure --resolve")
-            print("    For each Movie with depth-overrun=1 and no conflicting sibling,")
-            print("    move every entry from the deeper dir up to the wrapper level,")
-            print("    then rmdir the now-empty subdir.  Safety bails:")
+            print("    Movies: for each Movie with depth-overrun=1 and no conflicting")
+            print("    sibling, move every entry from the deeper dir up to the wrapper")
+            print("    level, then rmdir the now-empty subdir.  Safety bails:")
             print("      - wrapper hosts >=2 distinct Movies (--multi-movie-folder)")
             print("      - on-disk video file already exists at the target level")
             print("      - filename collision when promoting siblings")
+            print("    Bare Movies at the library root: wrapped into <library_root>/<stem>/")
+            print("    (bails when that dir exists).")
+            print("    Episodes, by the dir the file sits in:")
+            print("      - a season dir (S1, S01, Season 1; [tags] ignored) too deep:")
+            print("        that whole dir moves up to <series>/S<NN> (Specials for season 0),")
+            print("        the emptied dirs in between are removed.  Bails when the")
+            print("        target season dir exists already.")
+            print("      - a dir one level below <series>/<season>/: flattened up into")
+            print("        the season dir, like a Movie.")
+            print("      - anything else (no season in Plex, no season dir to anchor on):")
+            print("        a conflict.")
             print("    An item whose on-disk check failed (ssh, find, test -e: any rc")
             print("    but 0) is NOT CHECKED: skipped, with a WARNING naming the rc.")
             print("    Conflicts prompt, one key: [f]latten anyway, [s]kip, [v]iew")
-            print("    (ls -la of the wrapper), [Q]uit (flattens done stay).  Episode handling")
-            print("    is deferred (season-aware logic comes in a later revision) —")
-            print("    all flagged Episodes fall through to the prompt with reason.")
+            print("    (ls -la of the wrapper), [Q]uit (flattens done stay).")
             print()
             print("    --auto  flatten safe candidates silently; skip conflicts.")
             print("    --try   preview only.  --yes  skip the auto-flatten batch confirm.")
@@ -14977,11 +14986,16 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     """v2.38: --bad-structure --resolve — flatten nested wrappers.
 
     For each item flagged by --bad-structure (Movie/Episode file nested
-    deeper than Plex's expected flat layout), if the wrapper contains
-    NO other indexed movie and NO other on-disk video, automatically:
-      1. Move the indexed file (and every sibling in the deeper dir) up
-         to the expected wrapper level.
-      2. Remove the now-empty nested dir.
+    deeper than Plex's expected flat layout, or a bare Movie at the
+    library root), automatically:
+      - Movie one level too deep, wrapper with NO other indexed movie and
+        NO other on-disk video: move the deeper dir's entries up to the
+        wrapper, remove the emptied dir.
+      - bare Movie: wrap it into <library_root>/<stem>/.
+      - Episode whose own dir is a season dir: move that dir up to
+        <series>/SNN (Specials for season 0) when that is absent.
+      - Episode one level below <series>/<season>/: flatten into it.
+    `--help bad-structure` states the same rules.
 
     Conflict path (another movie/video found): one key per item —
     [f]latten anyway, [s]kip, [v]iew (ls -la of the wrapper), [Q]uit (the
