@@ -13837,7 +13837,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              mock.patch.object(mp.subprocess, 'run', return_value=moved), \
              mock.patch.object(mp, 'READ_ONLY_MODE', True), \
              contextlib.redirect_stdout(io.StringIO()):
-            mp._run_unmatched_renames([('Movie:1', movie, '/m/library1/A', '/m/library1/A (2001)', 2001, None)], [])
+            mp._run_unmatched_renames([('Movie:1', movie, '/m/library1/A', '/m/library1/A (2001)', 2001, None)])
         self.assertEqual(self._index().get(fp), ['Movie:9'])
         self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
 
@@ -13970,7 +13970,10 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
         self.assertEqual(self._index().get(fp), ['Movie:9'])
 
-    def test_sort_new_movies_phase_5_keeps_the_other_key(self):
+    def _route_movie_1(self) -> tuple[object, str, list[tuple[str, str | None]]]:
+        """_sort_new_movies() routing Movie:1 (/m/library1/A/a.mkv) to
+        library2, ssh answering MOVED, under a Plex whose 'Scan my library
+        automatically' is on; its result, its stdout and Plex's folder scans."""
         from unittest import mock
         import types
         mp = self.mp
@@ -13982,6 +13985,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         buf = io.StringIO()
         fake_lib = types.SimpleNamespace()
         moved = subprocess.CompletedProcess([], 0, stdout='MOVED\n', stderr='')
+        plex, scans = _watching_plex(watches_the_disk=True)
         try:
             with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
                  mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
@@ -13989,7 +13993,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', {'library1': fake_lib, 'library2': fake_lib}), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1'], 'library2': ['/m/library2']}}}), \
                  mock.patch.object(mp, '_ssh_args', return_value=['ssh', 'plexhost']), \
-                 mock.patch.object(mp, '_detect_plex_auto_scan_enabled', return_value=True), \
+                 mock.patch.object(mp, 'ensure_plex_api', plex), \
                  mock.patch.object(subprocess, 'run', return_value=moved), \
                  contextlib.redirect_stdout(buf):
                 result = mp._sort_new_movies(yes=True)
@@ -13997,9 +14001,23 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             m = re.search(r'log\s*:\s*(/tmp/my-plex\.sort-new\.\S+\.json)', buf.getvalue())
             if m and os.path.exists(m.group(1)):
                 os.remove(m.group(1))
+        return result, buf.getvalue(), scans
+
+    def test_sort_new_movies_phase_5_keeps_the_other_key(self):
+        result, _out, _scans = self._route_movie_1()
         self.assertEqual(result, (1, 0, 0))
-        self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
-        self.assertEqual(self._index().get(fp), ['Movie:9'])
+        self.assertNotIn('Movie:1', self.mp.PLEX_Media.OBJ_BY_ID)
+        self.assertEqual(self._index().get('/m/library1/A/a.mkv'), ['Movie:9'])
+
+    def test_sort_new_movies_has_Plex_scan_both_folders_even_when_it_watches_the_disk(self):
+        """ada, 2026-11-25: 'Scan my library automatically' on, 0 FSEvent
+        scans on /Volumes/2 -- and phase 6 skipped its scan for that very
+        setting, so a routed movie stayed at its old path until the daily
+        scan.  Plex now scans the folder it left and the one it reached."""
+        result, out, scans = self._route_movie_1()
+        self.assertEqual(result, (1, 0, 0))
+        self.assertEqual(sorted(scans), [('library1', '/m/library1'), ('library2', '/m/library2')], out)
+        self.assertIn("    > Plex scans /m/library2 in 'library2'", out)
 
 
 class TestListPrinters(unittest.TestCase):
@@ -20504,6 +20522,37 @@ class TestReadmeInstallOutput(_RootInstallCase):
                          "README.md, 'What it prints': the ssh half's block is not what it prints")
 
 
+def _watching_plex(watches_the_disk: bool = True) -> tuple[Callable[..., object], list[tuple[str, str | None]]]:
+    """A stand-in for ensure_plex_api: its Plex's 'Scan my library
+    automatically' (FSEventLibraryUpdatesEnabled) is WATCHES_THE_DISK, and
+    each section.update(path=) lands as (library, path) in the list returned
+    beside it."""
+    scans: list[tuple[str, str | None]] = []
+
+    class Section:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def update(self, path: str | None = None) -> None:
+            scans.append((self.name, path))
+
+    class Library:
+        def section(self, name: str) -> Section:
+            return Section(name)
+
+    class Settings:
+        def get(self, _key: str) -> bool:
+            return watches_the_disk
+
+    class Plex:
+        library = Library()
+        settings = Settings()
+
+    def plex(required: bool = True) -> Plex:
+        return Plex()
+    return plex, scans
+
+
 class TestBadStructureResolve(unittest.TestCase):
     """cmd_bad_structure_resolve() had no test, and its resolve log raised
     NameError (plan_movie) for as long as it existed: the except around the
@@ -20544,8 +20593,61 @@ class TestBadStructureResolve(unittest.TestCase):
         self.assertEqual(name, 'bad_structure_resolve')
         self.assertEqual(payload['summary'],
                          {'episode_moves': 0, 'movie_flattens': 0, 'conflicts': 1})
-        self.assertEqual(payload['libraries_scanned'], [])
+        self.assertEqual(payload['folders_scanned'], {})
         self.assertFalse(payload['dry_run'])
+
+    def test_a_flatten_has_Plex_scan_its_folder_even_when_it_watches_the_disk(self):
+        """ada, 2026-11-25: 'Scan my library automatically' was on, yet no
+        disk event ever came from /Volumes/2, and a moved Movie stayed at its
+        old path for hours, because the resolve skipped its own scan whenever
+        that setting was on.  A Movie one level too deep is flattened: Plex
+        must be told to scan the wrapper it now sits in, that folder alone."""
+        import contextlib
+        from unittest import mock
+        m = self._mod()
+        saved = (m.PLEX_Media.OBJ_BY_ID, m.PLEX_Media.OBJ_BY_FILEPATH, m.CACHE, m._write_resolve_log,
+                 m.update_and_save_cache, m._bad_structure_flatten_batch, m.determine_remote_host,
+                 m.ensure_plex_api)
+        written: list[tuple[str, dict[str, Any]]] = []
+
+        def _record_log(name: str, payload: dict[str, Any]) -> None:   # Any: the log's JSON payload
+            return written.append((name, payload))
+        def _no_save(_cache: dict[str, Any]) -> None:   # Any: the cache's values
+            return None
+
+        def _all_moved(moves: list[tuple[str, str]]) -> dict[int, tuple[bool, str]]:
+            return {i: (True, '') for i in range(len(moves))}
+
+        def _here(filepath: str) -> tuple[str | None, bool, str]:
+            return None, True, filepath
+        deep = '/lib/library1/wrapper/deeper/some.movie.mkv'
+        plex, scans = _watching_plex(watches_the_disk=True)
+        m._write_resolve_log = _record_log
+        m.update_and_save_cache = _no_save
+        m._bad_structure_flatten_batch = _all_moved
+        m.determine_remote_host = _here
+        m.ensure_plex_api = plex
+        try:
+            m.PLEX_Media.OBJ_BY_ID = {
+                'Movie:1': {'type': 'Movie', 'title': 'Some Movie', 'library': 'library1',
+                            'files': {'v1': {'filepath': deep}}},
+            }
+            m.PLEX_Media.OBJ_BY_FILEPATH = {deep: ['Movie:1']}
+            m.CACHE = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+            found = subprocess.CompletedProcess([], 0, stdout=deep + '\n', stderr='')
+            buf = io.StringIO()
+            with mock.patch.object(m.subprocess, 'run', return_value=found), \
+                 contextlib.redirect_stdout(buf):
+                m.cmd_bad_structure_resolve(scope=None, auto=True, dry_run=False, yes=True)
+            out = buf.getvalue()
+        finally:
+            (m.PLEX_Media.OBJ_BY_ID, m.PLEX_Media.OBJ_BY_FILEPATH, m.CACHE, m._write_resolve_log,
+             m.update_and_save_cache, m._bad_structure_flatten_batch, m.determine_remote_host,
+             m.ensure_plex_api) = saved
+        self.assertIn('flattened : 1', out, out[-800:])
+        self.assertEqual(scans, [('library1', '/lib/library1/wrapper')], out[-800:])
+        self.assertIn("    > Plex scans /lib/library1/wrapper in 'library1'", out)
+        self.assertEqual(written[0][1]['folders_scanned'], {'library1': ['/lib/library1/wrapper']})
 
 
 class TestLegacyInlineBlock(unittest.TestCase):
@@ -20961,31 +21063,9 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(PLEX_Media.OBJ_BY_ONDISK_LABEL.get('reencode'), ['Episode:12'])
 
     def fake_plex(self, watches_the_disk: bool) -> list[tuple[str, str | None]]:
-        """A Plex whose 'Scan my library automatically' is WATCHES_THE_DISK;
-        returns the list its sections' update(path=) calls land in."""
-        scans: list[tuple[str, str | None]] = []
-
-        class Section:
-            def __init__(self, name: str) -> None:
-                self.name = name
-
-            def update(self, path: str | None = None) -> None:
-                scans.append((self.name, path))
-
-        class Library:
-            def section(self, name: str) -> Section:
-                return Section(name)
-
-        class Settings:
-            def get(self, _key: str) -> bool:
-                return watches_the_disk
-
-        class Plex:
-            library = Library()
-            settings = Settings()
-
-        def plex(required: bool = True) -> Plex:
-            return Plex()
+        """ensure_plex_api answers _watching_plex(WATCHES_THE_DISK); returns
+        the list its sections' update(path=) calls land in."""
+        plex, scans = _watching_plex(watches_the_disk)
         self.m.ensure_plex_api = plex
         return scans
 
@@ -21916,18 +21996,18 @@ class TestStrictTypingBugs(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(mp.subprocess, 'run', return_value=done), \
              contextlib.redirect_stdout(out):
-            libs = mp._run_unmatched_renames(rename_queue, [])
+            libs = mp._run_unmatched_renames(rename_queue)
         return libs, out.getvalue()
 
     def test_unmatched_renames_drop_the_moved_item(self):
         """Characterisation: a moved item leaves every cache index, and its
-        library is the one to scan."""
+        folder is the one Plex scans: the parent both names share."""
         mp = self.mp
         obj = {'id': 5, 'type': 'Movie', 'title': 'Title', 'library': 'library1',
                'file': '/lib/library1/Title/t.mkv'}
         libs, out = self._run_renames([('Movie:5', obj, '/lib/library1/Title',
                                         '/lib/library1/Title (2001)', 2001, None)])
-        self.assertEqual(libs, {'library1'}, out)
+        self.assertEqual(libs, {'library1': {'/lib/library1'}}, out)
         self.assertNotIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
         self.assertNotIn('/lib/library1/Title/t.mkv', mp.PLEX_Media.OBJ_BY_FILEPATH)
         self.assertEqual(mp.PLEX_Media.OBJ_BY_LIBRARY['library1']['Movie'], [])
@@ -21941,7 +22021,7 @@ class TestStrictTypingBugs(unittest.TestCase):
         libs, out = self._run_renames([('?', None, '/lib/library1/Other',
                                         '/lib/library1/Other (1999)', None, None),
                                        ('?', None, '/elsewhere/X', '/elsewhere/X (1999)', None, None)])
-        self.assertEqual(libs, {'library1'}, out)
+        self.assertEqual(libs, {'library1': {'/lib/library1'}}, out)
         self.assertIn('/elsewhere/X: under no library root', out)
         self.assertIn('Movie:5', mp.PLEX_Media.OBJ_BY_ID)
 

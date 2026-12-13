@@ -1722,11 +1722,11 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # before they execute.  Defaults to $EDITOR env var if set, else 'vim'.
     'EDITOR': None,
 
-    # UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME — after the bulk rename, run
-    # `library.update()` on each affected library so Plex re-scans the
-    # renamed wrappers.  Detection of Plex's own "auto update on disk
-    # change" setting suppresses the manual scan when it's enabled (no
-    # point firing two scans).  Set False to never trigger.
+    # UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME — after the bulk rename, Plex
+    # scans each folder a rename changed (section.update(path=)) and
+    # re-matches the renamed items -- also when Plex's own "Scan my library
+    # automatically" is on, whose disk events may never come.  Set False to
+    # never trigger.
     'UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME': True,
 
     # Per-library episode source for --missing
@@ -3285,8 +3285,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # Default:
 # UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT = {CONFIG_DEFAULTS['UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT']}
 
-# After --unmatched --resolve renames a file, trigger a Plex scan of
-# the affected library so Plex picks up the new name immediately.
+# After --unmatched --resolve renames a file, Plex scans the folder the
+# rename changed and re-matches the item, so it picks up the new name at once.
 #
 # Default:
 # UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME = {CONFIG_DEFAULTS['UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME']!r}
@@ -5415,11 +5415,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("POST-RENAME SCAN:")
             print("  CONF: UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME (default True)")
-            print("  After successful renames, triggers library.update() on each")
-            print("  affected library — UNLESS Plex's filesystem watcher is")
-            print("  enabled (server setting 'FSEventLibraryUpdatesEnabled'),")
-            print("  in which case Plex auto-scans on disk change and the")
-            print("  manual trigger is skipped (no duplicate scans).")
+            print("  After successful renames, Plex scans each folder a rename")
+            print("  changed ('> Plex scans <folder> in <library>'), then")
+            print("  re-matches each renamed item -- also when 'Scan my library")
+            print("  automatically' is on: its disk events may never come (an")
+            print("  external volume), and the item would keep its old path.")
             print()
             print("DETECTION (LIST mode):")
             print("  Checks the 'guid' field in the Plex database.")
@@ -14893,28 +14893,38 @@ def _add_year_to_wrapper(wrapper_path: str, year: int | str | None, canonical_ti
     return f'{parent}/{new_base}' if parent else new_base
 
 
-def _detect_plex_auto_scan_enabled():
-    """Returns True iff Plex's filesystem watcher will auto-scan on disk
-    changes (i.e. my-plex doesn't need to trigger a manual library.update).
+def _note_moved(folders: dict[str, set[str]], library: str, src: str, dst: str,
+                dst_library: str | None = None) -> None:
+    """Note in FOLDERS ({library: folders}) the folder Plex must scan once
+    SRC (in LIBRARY) moved to DST: the one folder holding both, so the scan
+    sees the old path gone and the new one there; when DST lies in another
+    library (DST_LIBRARY), each one's own folder."""
+    if dst_library and dst_library != library:
+        folders.setdefault(library, set()).add(os.path.dirname(src))
+        folders.setdefault(dst_library, set()).add(os.path.dirname(dst))
+        return
+    folders.setdefault(library, set()).add(os.path.commonpath([os.path.dirname(src), os.path.dirname(dst)]))
 
-    The Plex setting is `FSEventLibraryUpdatesEnabled` (label: "Scan my
-    library automatically") — on macOS this is wired to FSEvents and
-    triggers a partial scan whenever a watched folder changes.
 
-    A periodic scheduled scan (`ScheduledLibraryUpdatesEnabled`) is NOT
-    enough on its own — it runs on a timer (default 24h), not on disk
-    change, so we still want the manual trigger if only the scheduled
-    scan is on."""
+def _rescan_folders(folders: dict[str, set[str]]) -> None:
+    """Have Plex scan each changed folder of FOLDERS ({library: folders}),
+    that folder alone (section.update(path=)), after a move, a rename or an
+    encode.  Asked even when Plex's 'Scan my library automatically' is on:
+    on ada its FSEvents never reported a change on /Volumes/2, and an item
+    stayed under its old path until the daily scheduled scan."""
+    if not folders:
+        return
     plex = ensure_plex_api(required=False)
-    if not plex:
-        return False
-    try:
-        v = plex.settings.get('FSEventLibraryUpdatesEnabled')
-        if v is not None and bool(getattr(v, 'value', v)):
-            return True
-    except PLEX_ERRORS as e:
-        print(f"WARNING: Plex's setting FSEventLibraryUpdatesEnabled could not be read ({e}) -- a scan is requested", file=sys.stderr)
-    return False
+    if plex is None:
+        print(f"    > Plex not reachable: `my-plex <LIBRARY> --scan` for {', '.join(sorted(folders))}")
+        return
+    for name in sorted(folders):
+        for folder in sorted(folders[name]):
+            try:
+                plex.library.section(name).update(path=folder)
+                print(f"    > Plex scans {folder} in '{name}'")
+            except PLEX_ERRORS as e:
+                print(f"WARNING: the scan of {folder} in '{name}' failed: {e}", file=sys.stderr)
 
 
 def _print_candidate_row(idx: int | str, cand: Candidate, score: float) -> None:
@@ -15253,6 +15263,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
 
     flattened = 0
     failed = 0
+    folders: dict[str, set[str]] = {}   # per library, the folders the flattens changed
 
     # v2.46: wrap bare Movies — one batched SSH call.
     if plan_wrap:
@@ -15264,7 +15275,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
             if ok:
                 flattened += 1
                 new_fp = f'{target_wrapper}/{_os.path.basename(filepath)}'
-                _bad_structure_update_cache(key, filepath, new_fp)
+                _bad_structure_update_cache(key, filepath, new_fp, folders)
                 print(f"  ✓ {key}: wrapped → {new_fp}")
             else:
                 failed += 1
@@ -15294,7 +15305,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                 for key, obj, filepath, _w, _s, _h in group:
                     flattened += 1
                     new_fp = f'{wrapper}/{_os.path.basename(filepath)}'
-                    _bad_structure_update_cache(key, filepath, new_fp)
+                    _bad_structure_update_cache(key, filepath, new_fp, folders)
                     print(f"  ✓ {key}: flattened → {new_fp}")
             else:
                 for _entry in group:
@@ -15326,7 +15337,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                 for key, obj, filepath, _s, _t, _i, _h in group:
                     flattened += 1
                     new_fp = f'{target}/{_os.path.basename(filepath)}'
-                    _bad_structure_update_cache(key, filepath, new_fp)
+                    _bad_structure_update_cache(key, filepath, new_fp, folders)
                 print(f"  ✓ season relocated: {src}  →  {target}  ({len(group)} episode(s))")
             else:
                 for _ in group:
@@ -15387,7 +15398,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                     if ok:
                         flattened += 1
                         new_fp = f'{wrapper}/{_os.path.basename(filepath)}'
-                        _bad_structure_update_cache(key, filepath, new_fp)
+                        _bad_structure_update_cache(key, filepath, new_fp, folders)
                         print(f"  ✓ flattened → {new_fp}")
                     else:
                         failed += 1
@@ -15399,38 +15410,13 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
     print(f"\n--- SUMMARY ---")
     print(f"  flattened : {flattened}")
     print(f"  failed    : {failed}")
-    # Bound here, not inside the branch below: the resolve log at the end of
-    # this function reports it whether or not anything was flattened.
-    libs_affected: set[str] = set()
     if flattened > 0:
         update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID})
         print(f"  cache updated.")
-        # v2.49: trigger Plex lib.update() on every library we touched so
-        # Plex re-walks disk and updates its media_parts paths — without
-        # this Plex still points at the OLD nested paths and the next
-        # --update-cache would happily overwrite our cache fixes with
-        # Plex's stale view.  Same pattern cmd_unmatched_resolve uses.
-        # Cache was already updated in _bad_structure_update_cache; rescan
-        # all objects we operated on to pick up their library names.
-        for _entries in (plan_auto, plan_episode, plan_wrap):
-            for _entry in _entries:
-                _ko = _entry[1] if len(_entry) > 1 else None
-                if isinstance(_ko, dict):
-                    _lib = _ko.get('library')
-                    if _lib:
-                        libs_affected.add(_lib)
-        if libs_affected:
-            _plex = ensure_plex_api(required=False)
-            if _plex:
-                if _detect_plex_auto_scan_enabled():
-                    print(">>> Plex auto-update-on-disk-change is enabled — skipping manual lib.update().")
-                else:
-                    for _lib_name in sorted(libs_affected):
-                        try:
-                            _plex.library.section(_lib_name).update()
-                            print(f"  ✓ triggered Plex scan of '{_lib_name}'")
-                        except PLEX_ERRORS as e:
-                            print(f"  ⚠ scan of '{_lib_name}' failed: {e}")
+        # Plex scans each folder a flatten changed -- without it Plex still
+        # points at the OLD nested paths and the next --update-cache would
+        # overwrite the cache's fixes with Plex's stale view.
+        _rescan_folders(folders)
 
     # v2.69: write a JSON resolve log for parity with every other --resolve command.
     import datetime as _dt
@@ -15445,7 +15431,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
             'movie_flattens':    len(plan_auto),
             'conflicts':         len(plan_conflict),
         },
-        'libraries_scanned':     sorted(libs_affected) if libs_affected else [],
+        'folders_scanned':       {lib: sorted(paths) for lib, paths in sorted(folders.items())},
     })
     print()
 
@@ -15788,10 +15774,14 @@ def _bad_structure_relocate_season_batch(moves: list[tuple[str, str, list[str]]]
     return results
 
 
-def _bad_structure_update_cache(key: str, old_filepath: str, new_filepath: str) -> None:
-    """After a successful flatten, update cache indices for `key`."""
+def _bad_structure_update_cache(key: str, old_filepath: str, new_filepath: str,
+                                folders: dict[str, set[str]]) -> None:
+    """After a successful flatten, update cache indices for `key` and note
+    in FOLDERS ({library: folders}) the folder Plex must scan."""
     obj = media_record(key)
     if not obj: return
+    if obj.get('library'):
+        _note_moved(folders, obj['library'], old_filepath, new_filepath)
     if obj.get('file') == old_filepath:
         obj['file'] = new_filepath
     # Multi-version: update files dict entry whose filepath matches.
@@ -15812,15 +15802,14 @@ def _bad_structure_update_cache(key: str, old_filepath: str, new_filepath: str) 
 _UnmatchedRename = tuple[str, MediaRecord | None, str, str, int | None, str | None]
 
 
-def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
-                           refresh_only: list[tuple[str, MediaRecord]]) -> set[str] | None:
+def _run_unmatched_renames(rename_queue: list[_UnmatchedRename]) -> dict[str, set[str]] | None:
     """Run --unmatched --resolve's renames in one ssh session, drop the moved
-    items from the cache, and return the libraries to scan; None when ssh
-    itself failed, so nothing is to be scanned."""
+    items from the cache, and return the folders Plex must scan ({library:
+    folders}); None when ssh itself failed, so nothing is to be scanned."""
     # Build a single bulk SSH command of MV statements, separated by `;`.
     # ControlMaster multiplexing keeps this to one connection.
     # Skip entirely if rename_queue is empty (refresh-only path).
-    libs_affected: set[str] = set()
+    folders: dict[str, set[str]] = {}
     if rename_queue:
         bulk_cmds: list[str] = []
         for _key, _obj, src, dst, _yr, _tmdb in rename_queue:
@@ -15852,9 +15841,16 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
         # Plex assigns NEW ratingKeys on rescan; --update-cache (or the
         # FSEvents-driven cache refresh) picks them up later.
         _moved_keys: list[str] = []
-        for (key, obj, _src, _dst, _yr, _tmdb), outcome in zip(rename_queue, outcomes):
+        for (key, obj, src, dst, _yr, _tmdb), outcome in zip(rename_queue, outcomes):
             if outcome.strip() != 'MOVED':
                 continue
+            # A pair typed in the editor has no record: its library is the
+            # one whose root holds its source.
+            lib = obj.get('library', '') if obj is not None else library_of_path(src)
+            if lib:
+                _note_moved(folders, lib, src, dst, library_of_path(dst))
+            else:
+                print(f"  ⚠ {src}: under no library root -- no library scanned for it")
             if obj is None:
                 # A pair typed in the editor has no cache record to drop.
                 continue
@@ -15886,20 +15882,7 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename],
                 del PLEX_Media.OBJ_BY_ID[key]
         if _moved_keys and not READ_ONLY_MODE:
             update_and_save_cache(CACHE)
-
-    # libs_affected: from both rename_queue and refresh_only — both need
-    # scan + refresh to actually update Plex state.
-    # A pair typed in the editor has no record: its library is the one whose
-    # root holds its source.
-    for _key, obj, src, _dst, _yr, _tmdb in rename_queue:
-        lib = obj.get('library', '') if obj is not None else library_of_path(src)
-        if lib:
-            libs_affected.add(lib)
-        else:
-            print(f"  ⚠ {src}: under no library root -- no library scanned for it")
-    for _key, obj in refresh_only:
-        libs_affected.add((obj or {}).get('library', ''))
-    return libs_affected
+    return folders
 
 
 def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = False,
@@ -15916,8 +15899,8 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
       4. Queue (src_wrapper, dest_wrapper) rename pairs.
       5. At end, print a confirmation table and execute all renames in one
          SSH session (using ControlMaster multiplexing — see v2.5).
-      6. Trigger Plex library scan(s) afterwards (unless Plex's own
-         auto-update-on-disk-change is on, or AUTO_SCAN_AFTER_RENAME=False).
+      6. Have Plex scan each folder a rename changed, then re-match the
+         items (unless AUTO_SCAN_AFTER_RENAME=False).
     """
     # Resolve scope to a list of object keys.  Without a scope, walk the
     # whole cache and let _list_unmatched-style logic filter.
@@ -16308,8 +16291,8 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
             print(f"  (didn't understand {confirm!r} — please answer y / n / e)")
             continue
 
-    libs_affected = _run_unmatched_renames(rename_queue, refresh_only)
-    if libs_affected is None:
+    folders = _run_unmatched_renames(rename_queue)
+    if folders is None:
         return
 
     # ----- Trigger Plex scan(s) + per-item metadata re-match -----
@@ -16323,17 +16306,8 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
         plex = None
         plex = ensure_plex_api(required=False)
         if plex:
-            # 1. library.update() once per affected library (unless Plex's
-            #    filesystem watcher will do it anyway).
-            if _detect_plex_auto_scan_enabled():
-                print(">>> Plex auto-update-on-disk-change is enabled — skipping manual lib.update().")
-            else:
-                for lib_name in sorted(libs_affected):
-                    try:
-                        plex.library.section(lib_name).update()
-                        print(f"  ✓ triggered Plex scan of '{lib_name}'")
-                    except PLEX_ERRORS as e:
-                        print(f"  ⚠ scan of '{lib_name}' failed: {e}")
+            # 1. Plex scans each folder a rename changed.
+            _rescan_folders(folders)
             # 2. item.fixMatch(auto=True) per renamed AND already-canonical
             #    item.  item.refresh() does NOT help here — its docstring
             #    explicitly says "refresh the metadata for the item" — for
@@ -16347,8 +16321,8 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
             )
             if _refresh_targets:
                 print(f">>> Re-matching {len(_refresh_targets)} item(s) via item.fixMatch(auto=True)…")
-                # When Plex's FSEvents watcher is on, our rename triggers a
-                # near-instant rescan that DELETES the old ratingKey and
+                # The folder scan of step 1 (or Plex's own watcher) may
+                # already have rescanned: that DELETES the old ratingKey and
                 # creates a new one for the renamed wrapper.  In that case
                 # fetchItem(old_rk) → HTTP 404; treat as "Plex already
                 # rescanned and the new entry will match on its own".
@@ -39952,27 +39926,6 @@ def _reencode_failed(code: str, message: str) -> str:
     return _nonfatal_err(code, message)
 
 
-def _rescan_folders(folders: dict[str, set[str]]) -> None:
-    """Have Plex scan each changed folder of FOLDERS ({library: folders}),
-    that folder alone (section.update(path=)).  Asked even when Plex's 'Scan
-    my library automatically' is on: on ada its FSEvents never reported a
-    change on /Volumes/2, and an encode stayed under its old path until the
-    daily scheduled scan."""
-    if not folders:
-        return
-    plex = ensure_plex_api(required=False)
-    if plex is None:
-        print(f"    > Plex not reachable: `my-plex <LIBRARY> --scan` for {', '.join(sorted(folders))}")
-        return
-    for name in sorted(folders):
-        for folder in sorted(folders[name]):
-            try:
-                plex.library.section(name).update(path=folder)
-                print(f"    > Plex scans {folder} in '{name}'")
-            except PLEX_ERRORS as e:
-                print(f"WARNING: the scan of {folder} in '{name}' failed: {e}", file=sys.stderr)
-
-
 class _ReencodeRun:
     """One --reencode --resolve run: the plan, what is done, what to log.
     State with an invariant: an item is in exactly one of todo, done and
@@ -40189,8 +40142,7 @@ class _ReencodeRun:
         # lost its label, the one holding that renamed folder.
         library = item.library or library_of_path(final)
         if library:
-            changed = os.path.commonpath([os.path.dirname(src), os.path.dirname(final)])
-            self.folders.setdefault(library, set()).add(changed)
+            _note_moved(self.folders, library, src, final)
         before = item.size or 0
         self.before += before
         self.after += size
@@ -41925,13 +41877,13 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     # Phase 5: cache invalidation.  Plex assigns NEW IDs on cross-library
     # re-scan; remove the OLD cache entries so --update-cache cleanly picks
     # up the destinations.  Pair each plan entry with its outcome line.
-    affected_libs: set[str] = set()
+    folders: dict[str, set[str]] = {}   # per library, the folders the moves changed
     moved_keys: list[str] = []
-    for (key, obj, src, dst, _sw, _dw, _ri), outcome in zip(plan, outcomes):
+    for (key, obj, src, dst, sw, dw, _ri), outcome in zip(plan, outcomes):
         if outcome.strip() != 'MOVED':
             continue
         moved_keys.append(key)
-        affected_libs.add(src); affected_libs.add(dst)
+        _note_moved(folders, src, sw, dw, dst)
         # Drop old cache entries (filepath / library / id / movie indices).
         if src in PLEX_Media.OBJ_BY_LIBRARY and 'Movie' in PLEX_Media.OBJ_BY_LIBRARY[src]:
             try: PLEX_Media.OBJ_BY_LIBRARY[src]['Movie'].remove(key)
@@ -41975,20 +41927,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             except OSError as _e:
                 print(f"  ⚠ state-file update {key}: {_e}")
 
-    # Phase 6: ONE library scan trigger per affected lib (unless Plex's
-    # filesystem watcher will pick it up automatically).
-    if moved_keys:
-        if _detect_plex_auto_scan_enabled():
-            print(">>> Plex auto-update-on-disk-change is enabled — skipping manual lib.update().")
-        else:
-            plex = ensure_plex_api(required=False)
-            if plex:
-                for lib_name in sorted(affected_libs):
-                    try:
-                        plex.library.section(lib_name).update()
-                        print(f"  ✓ triggered Plex scan of '{lib_name}'")
-                    except PLEX_ERRORS as e:
-                        print(f"  ⚠ scan of '{lib_name}' failed: {e}")
+    # Phase 6: Plex scans each folder a move changed.
+    _rescan_folders(folders)
 
     # v2.69: refresh cache in-process (CACHE INTEGRITY rule) so new
     # ratingKeys land in the cache, then drain pending state files so
