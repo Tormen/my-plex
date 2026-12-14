@@ -15915,7 +15915,8 @@ class TestTopLevelHandlers(unittest.TestCase):
         rc, out = self._interrupt_with(signal.SIGINT)
         self.assertNotIn('Traceback (most recent call last)', out,
                          f"Ctrl-C must not print a traceback:\n{out[-800:]}")
-        self.assertIn('SIGINT (Ctrl+C)', out, out[-800:])
+        self.assertIn('interrupted (Ctrl-C)', out, out[-800:])
+        self.assertNotIn('only read', out, "a Ctrl-C must not claim the command only read")
         self.assertEqual(rc, 130,
                          f"128+SIGINT, so a caller can tell it from success:\n{out[-400:]}")
 
@@ -15944,9 +15945,9 @@ class TestTopLevelHandlers(unittest.TestCase):
             except Exception:
                 proc.kill()
                 raise
-            self.assertIn('SIGINT (Ctrl+C)', stderr,
+            self.assertIn('interrupted (Ctrl-C)', stderr,
                           f"the reason it stopped belongs on stderr; stdout had: {stdout[-300:]!r}")
-            self.assertNotIn('SIGINT (Ctrl+C)', stdout)
+            self.assertNotIn('interrupted (Ctrl-C)', stdout)
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -15976,6 +15977,128 @@ class TestTopLevelHandlers(unittest.TestCase):
         src = io.open(BOOT_SOURCE, encoding='utf-8').read()
         self.assertIn('def err(err_code: str, err_msg: str = "", exit_code: int = 1)', src)
         self.assertIn('sys.exit(exit_code)', src)
+
+
+class TestCtrlCInAWritingCommand(unittest.TestCase):
+    """Task U: a Ctrl-C in a writing command printed 'this command only read,
+    so nothing is half-written' and left by os._exit(), so what it had done
+    was neither saved nor logged.  Each test sends a REAL SIGINT, through the
+    tool's own handler, at the point a person presses it."""
+
+    def setUp(self):
+        self.mp = _main_module()
+        before = signal.signal(signal.SIGINT, self.mp._graceful_shutdown_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
+        self.addCleanup(setattr, self.mp, '_interrupted', False)
+        self.addCleanup(setattr, self.mp, '_ctrl_c_between_items', False)
+        self.mp._interrupted = False
+
+    @staticmethod
+    def _press_ctrl_c() -> None:
+        """SIGINT to this process; the handler runs on the next bytecode, so
+        the wait only gives a handler that raises the place to do it."""
+        os.kill(os.getpid(), signal.SIGINT)
+        for _ in range(200):
+            time.sleep(0.01)
+
+    def _run(self, call: 'Callable[[], object]') -> 'tuple[int | str | None, str]':
+        """CALL's exit code (None when it returned) and its stdout + stderr."""
+        out = io.StringIO()
+        code: 'int | str | None' = None
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                call()
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def test_ctrl_c_at_the_unmatched_pick_prompt_exits_130(self):
+        """The real case: `my-plex --unmatched --resolve`, Ctrl-C at 'pick>'."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        saved = media.OBJ_BY_ID
+        self.addCleanup(setattr, media, 'OBJ_BY_ID', saved)
+        film = _make_movie(1, 'Film', '/lib/film.2020/film.mkv', version='v1')
+        film['guid'] = 'local://1'
+        media.OBJ_BY_ID = {'Movie:1': film}
+        candidates = [{'title': 'Film', 'year': 2020, 'engine': 'tmdb', 'popularity': 5.0},
+                      {'title': 'Film Two', 'year': 2021, 'engine': 'tmdb', 'popularity': 4.0}]
+
+        class _CtrlCAtThePrompt(io.StringIO):
+            def readline(self, *_a: object) -> str:
+                TestCtrlCInAWritingCommand._press_ctrl_c()
+                return ''               # the end of the input, should the handler not raise
+
+        with mock.patch.object(self.mp, '_derive_wrapper_path', return_value='/lib/film.2020'), \
+             mock.patch.object(self.mp, '_search_unmatched_candidates', return_value=candidates), \
+             mock.patch.object(self.mp, '_run_unmatched_renames') as renames, \
+             mock.patch.object(sys, 'stdin', _CtrlCAtThePrompt()):
+            code, out = self._run(lambda: self.mp.cmd_unmatched_resolve(scope=None))
+        self.assertEqual(code, 130, out[-900:])
+        self.assertIn('my-plex: interrupted (Ctrl-C) -- --unmatched --resolve', out)
+        self.assertNotIn('only read', out)
+        renames.assert_not_called()
+
+    def test_ctrl_c_in_naming_revert_finishes_the_item_then_saves_logs_and_exits_130(self):
+        """Ctrl-C during the first of two reverts: that one completes, the
+        second is not started, the cache and the sidecar are saved and the
+        log written, then exit 130."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        saved = (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH)
+        self.addCleanup(lambda: (setattr(media, 'OBJ_BY_ID', saved[0]),
+                                 setattr(media, 'OBJ_BY_FILEPATH', saved[1])))
+        media.OBJ_BY_ID = {'Movie:1': _make_movie(1, 'Film', '/lib/new1.mkv', version='v1'),
+                           'Movie:2': _make_movie(2, 'Other', '/lib/new2.mkv', version='v1')}
+        media.OBJ_BY_FILEPATH = {'/lib/new1.mkv': ['Movie:1'], '/lib/new2.mkv': ['Movie:2']}
+        sidecar = {'/lib/new1.mkv': {'naming_original': 'old1.mkv'},
+                   '/lib/new2.mkv': {'naming_original': 'old2.mkv'}}
+        renamed: list[str] = []
+
+        def _rename(path: str, *_a: object, **_k: object) -> 'tuple[bool, None]':
+            renamed.append(path)
+            if len(renamed) == 1:
+                self._press_ctrl_c()
+            return True, None
+
+        with mock.patch.object(self.mp, 'rename_file', side_effect=_rename), \
+             mock.patch.object(self.mp, 'rename_file_siblings'), \
+             mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
+             mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
+             mock.patch.object(self.mp, 'build_media_cache_dict'), \
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log:
+            code, out = self._run(lambda: media._naming_revert(sidecar, yes=True))
+        self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(len(renamed), 1, "the item after the Ctrl-C must not start")
+        save_sidecar.assert_called_once()
+        save_cache.assert_called_once()
+        log.assert_called_once()
+        self.assertIn('my-plex: interrupted (Ctrl-C) -- --naming --revert: 1 rename(s) done '
+                      'are saved and logged, 1 not reverted', out)
+        self.assertNotIn('only read', out)
+
+    def test_a_second_ctrl_c_stops_at_once_with_130(self):
+        """Inside a held loop the first Ctrl-C only asks it to stop; a second
+        one, while the loop still runs, ends the run at once -- 130, not 0."""
+        d = tempfile.mkdtemp(prefix='my-plex-second-ctrl-c-')
+        try:
+            copy = _tool_copy(d, {'tool': [('\ndef main():\n', '\ndef main():\n'
+                '    with ctrl_c_stops_between_items():\n'
+                '        os.kill(os.getpid(), signal.SIGINT)\n'
+                '        time.sleep(0.5)\n'
+                '        print("AFTER-THE-FIRST", flush=True)\n'
+                '        os.kill(os.getpid(), signal.SIGINT)\n'
+                '        time.sleep(30)\n')]})
+            r = subprocess.run([sys.executable, '-B', copy],
+                               capture_output=True, text=True, timeout=120)
+            out = r.stdout + r.stderr
+            self.assertIn('AFTER-THE-FIRST', r.stdout, "the first Ctrl-C must not stop a held loop")
+            self.assertIn('stopping after the item in hand', r.stderr, out[-600:])
+            self.assertIn('Ctrl+C again -- stopping at once', r.stderr, out[-600:])
+            self.assertEqual(r.returncode, 130, out[-600:])
+            self.assertNotIn('Traceback', out)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class TestNoSshWithoutAHost(unittest.TestCase):
@@ -22986,7 +23109,7 @@ _UNITTEST_SCOPES = {
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
     'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope],
-    'misc':       [TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
+    'misc':       [TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
                    TestBrokenCrossValidation, TestEndToEnd,

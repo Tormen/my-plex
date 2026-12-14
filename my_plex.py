@@ -228,7 +228,7 @@ def _stamp_version_and_exit(go: bool) -> NoReturn:
     here = os.path.dirname(self_path)
 
     def git(*a: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(['git', '-C', here, *a], capture_output=True, text=True)
+        return subprocess.run(['git', '-C', here, *a], capture_output=True, text=True, start_new_session=True)
 
     top = git('rev-parse', '--show-toplevel').stdout.strip()
     if not top:
@@ -934,7 +934,7 @@ if TYPE_CHECKING:
     import plexapi.library
     import plexapi.media
     import plexapi.video
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
     from typing import TypeAlias, TypeGuard
     PLEX_ERRORS: tuple[type[Exception], ...] = (plexapi.exceptions.PlexApiException,
                                                  requests.exceptions.RequestException, _XMLParseError)
@@ -8021,25 +8021,39 @@ _shutdown_requested = False
 # rather than guessing.  0 until one arrives.
 _shutdown_signum = 0
 
+# Outside --update-cache: set by the first Ctrl-C, so a second one forces the exit.
+_interrupted = False
+# True while a writing loop runs (ctrl_c_stops_between_items): the first
+# Ctrl-C is only recorded, and the loop stops at the next item.
+_ctrl_c_between_items = False
+
 def _graceful_shutdown_handler(signum: int, _frame: object) -> None:
-    """Handle SIGINT (Ctrl+C) and SIGTERM (kill) - set flag so workers exit gracefully.
-    For --update-cache: first Ctrl+C saves checkpoint, second forces exit.
-    For other operations: first Ctrl+C exits immediately.
+    """Handle SIGINT (Ctrl+C) and SIGTERM (kill).
+    For --update-cache: the first of either lets the workers finish and saves
+    the checkpoint, a second forces the exit.
+    For every other command the first Ctrl+C raises KeyboardInterrupt where
+    the main thread is, so the command's own stop path runs: a writing
+    command saves and logs what it did (wizard_stopped), anything else ends
+    in run()'s one line.  A second Ctrl+C, while that stop path still works,
+    and SIGTERM end at once.
 
     Every path exits 128 + signum -- 130 for Ctrl+C, 143 for SIGTERM -- which
     is what lets a caller tell an interrupt from a failure, and from success.
-    This used to exit 0 on the read-only path, so a wrapper that checked the
-    status was told the run had done its job.
     """
-    global _shutdown_requested, _shutdown_signum
+    global _shutdown_requested, _shutdown_signum, _interrupted
     _shutdown_signum = signum
 
-    # For read-only operations (not --update-cache), exit immediately on first Ctrl+C
-    # since there's no state to save and we may be stuck in blocking API calls
     if not FORCE_CACHE_UPDATE:
-        signal_name = "SIGINT (Ctrl+C)" if signum == signal.SIGINT else "SIGTERM"
-        print(f"\n\nReceived {signal_name}, exiting -- this command only read, "
-              f"so nothing is half-written.", file=sys.stderr)
+        if signum == signal.SIGINT and not _interrupted:
+            _interrupted = True
+            if _ctrl_c_between_items:
+                print("\nmy-plex: Ctrl-C -- stopping after the item in hand, then saving "
+                      "what was done (Ctrl-C again stops at once).", file=sys.stderr)
+                return
+            raise KeyboardInterrupt
+        what = "Ctrl+C again" if signum == signal.SIGINT else "SIGTERM"
+        print(f"\nmy-plex: {what} -- stopping at once; what the command had not "
+              f"saved yet is not saved.", file=sys.stderr)
         os._exit(128 + signum)
 
     # For --update-cache: handle graceful shutdown with checkpoint
@@ -8070,6 +8084,37 @@ def _graceful_shutdown_handler(signum: int, _frame: object) -> None:
 signal.signal(signal.SIGINT, _graceful_shutdown_handler)
 signal.signal(signal.SIGTERM, _graceful_shutdown_handler)
 
+
+@contextlib.contextmanager
+def _ctrl_c_mode(between_items: bool) -> Generator[None]:
+    global _ctrl_c_between_items
+    before = _ctrl_c_between_items
+    _ctrl_c_between_items = between_items
+    try:
+        yield
+    finally:
+        _ctrl_c_between_items = before
+
+
+def ctrl_c_stops_between_items() -> contextlib.AbstractContextManager[None]:
+    """Around a loop that writes item by item: the first Ctrl-C does not cut
+    an item in half (a file moved, its cache entry not), it is recorded and
+    the loop asks stop_requested() at the top of each item.  The SSH children
+    of an item run in their own session (start_new_session), so the
+    terminal's Ctrl-C does not reach them either."""
+    return _ctrl_c_mode(True)
+
+
+def ctrl_c_stops_now() -> contextlib.AbstractContextManager[None]:
+    """Around a prompt inside ctrl_c_stops_between_items: there Ctrl-C raises
+    KeyboardInterrupt at once, as everywhere else."""
+    return _ctrl_c_mode(False)
+
+
+def stop_requested() -> bool:
+    """A Ctrl-C came: a loop under ctrl_c_stops_between_items stops here."""
+    return _interrupted
+
 def ask_key(question: str, keys: Sequence[str], labels: Mapping[str, str] | None = None, *,
             quiet: Sequence[str] = (), mark: Mapping[str, str] | None = None,
             submenu: bool = False, discards: Callable[[], int] | None = None) -> str:
@@ -8094,6 +8139,14 @@ def confirmed(question: str) -> bool:
                    quiet=[my_term.KEY_RETURN], mark={'n': '(Enter)'}) == 'y'
 
 
+def ctrl_c_stopped(command: str, left: str) -> NoReturn:
+    """End COMMAND that a Ctrl-C stopped, once what it did is saved and
+    logged; LEFT says what that leaves.  One line on stderr, exit 130: an
+    interrupt, neither a failure nor a finished run."""
+    print(f"\nmy-plex: interrupted (Ctrl-C) -- {command}: {left}.", file=sys.stderr)
+    sys.exit(130)
+
+
 def wizard_stopped(err_code: str, stop: KeyboardInterrupt | EOFError, command: str, left: str) -> NoReturn:
     """End a wizard (COMMAND, e.g. '--duplicates --resolve') that STOP ended
     before its last answer; LEFT says what that leaves ('2 pending
@@ -8102,8 +8155,7 @@ def wizard_stopped(err_code: str, stop: KeyboardInterrupt | EOFError, command: s
     Ctrl-C is Q -- the one line on stderr, exit 130 -- and the end of the
     input is the error ERR_CODE, the call site's, exit 1."""
     if isinstance(stop, KeyboardInterrupt):
-        print(f"\nmy-plex: interrupted (Ctrl-C) -- {command}: {left}.", file=sys.stderr)
-        sys.exit(130)
+        ctrl_c_stopped(command, left)
     err(err_code, f"{command}: the input ended before an answer -- {left}.\n"
               f"  Answer at a terminal, or give the input an answer for every question.")
 
@@ -8515,7 +8567,7 @@ def _run_firewall_tool(argv: list[str]) -> tuple[int, str]:
     """One my-little-snitch call: (rc, its stdout and stderr together).  A
     tool that cannot be started at all is an ERROR naming LITTLE_SNITCH_CLI."""
     try:
-        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True)
     except OSError as e:
         err("00040", f"LITTLE_SNITCH_CLI = {argv[0]!r} is there but cannot be run: {e.strerror}"
                      f" -- no rule written, nothing handed over")
@@ -8986,9 +9038,9 @@ def _record_own_host_key(alias: str, host: str, port: int) -> int:
                      f"Possible reasons:\n"
                      f"  - Remote Login (sshd) was never enabled here: it creates the keys\n"
                      f"  - this system keeps them elsewhere")
-    found = subprocess.run(['ssh-keygen', '-F', name, '-f', known], capture_output=True, text=True).stdout
+    found = subprocess.run(['ssh-keygen', '-F', name, '-f', known], capture_output=True, text=True, start_new_session=True).stdout
     there = {tuple(ln.split()[1:3]) for ln in found.splitlines() if ln.strip() and not ln.startswith('#')}
-    accepted = set(subprocess.run(['ssh', '-Q', 'key'], capture_output=True, text=True).stdout.split())
+    accepted = set(subprocess.run(['ssh', '-Q', 'key'], capture_output=True, text=True, start_new_session=True).stdout.split())
     print(f"    > host key  {name} is this machine: {len(keys)} key(s) in {SSH_HOST_KEYS_DIR},"
           f" {sum(1 for k in keys if tuple(k) in there)} already in {known}")
     for kind, _blob in keys:
@@ -10396,7 +10448,7 @@ def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'fi
         for check_path in paths_to_check:
             escaped_path = shlex.quote(check_path)
             cmd = [*_ssh_args(remote_host), f'[ -e {escaped_path} ] && echo EXISTS || echo NOTFOUND']
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode == 0 and result.stdout.strip() == 'EXISTS':
                 if DEEPDBG: print(f"{DBGPFX}  -> FOUND on remote {remote_host}: {check_path}")
                 return (check_path, True)
@@ -10788,7 +10840,7 @@ def get_trash_dir(remote_host: str | None = None, file_path: str | None = None) 
                 # Get the UID on the remote server and create .Trashes/<uid> directory
                 # This follows macOS convention for volume-specific trash
                 cmd = [*_ssh_args(remote_host), 'id -u']
-                result = subprocess.run(cmd, capture_output=True, text=True)
+                result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
                 if result.returncode == 0:
                     uid = result.stdout.strip()
@@ -10797,7 +10849,7 @@ def get_trash_dir(remote_host: str | None = None, file_path: str | None = None) 
                     # Create the trash directory if it doesn't exist
                     # Note: .Trashes directory should already exist on the volume, we just create the UID subdirectory
                     cmd = [*_ssh_args(remote_host), f'mkdir -p {shlex.quote(volume_trash)} && echo {shlex.quote(volume_trash)}']
-                    result = subprocess.run(cmd, capture_output=True, text=True)
+                    result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
                     if result.returncode == 0 and volume_trash in result.stdout:
                         trash_path = result.stdout.strip()
@@ -10811,7 +10863,7 @@ def get_trash_dir(remote_host: str | None = None, file_path: str | None = None) 
         # Fall back to home directory trash
         cmd = [*_ssh_args(remote_host),
                'if [ -d ~/.Trash ]; then echo ~/.Trash; elif [ -d ~/.local/share/Trash ]; then echo ~/.local/share/Trash; else echo NONE; fi']
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
         if result.returncode != 0:
             print_ssh_error(remote_host, "check for trash directory", cmd=cmd, stderr=result.stderr)
@@ -10823,7 +10875,7 @@ def get_trash_dir(remote_host: str | None = None, file_path: str | None = None) 
             # Create .Trash on remote
             trash_path = '~/.Trash'
             cmd = [*_ssh_args(remote_host), f'mkdir -p {trash_path}']
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
                 print_ssh_error(remote_host, "create trash directory", cmd=cmd, stderr=result.stderr,
                                extra_context={'trash_path': trash_path})
@@ -11108,7 +11160,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
         if operation == 'CHECK':
             # Check if file or directory exists (use -e for both)
             cmd = [*_ssh_args(remote_host), f'[ -e {escaped_src} ] && echo EXISTS || echo NOTFOUND']
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
                 print_ssh_error(remote_host, "check file existence", cmd=cmd, stderr=result.stderr,
                                extra_context={'file': filepath})
@@ -11141,7 +11193,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
             # Note: We echo the original trash_path (with ~) for display purposes
             cmd = [*_ssh_args(remote_host),
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo MOVED || echo FAILED"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'MOVED':
                 # v2.5: we no longer embed the path in the echo (apostrophes
@@ -11168,7 +11220,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
 
             cmd = [*_ssh_args(remote_host),
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo RENAMED || echo FAILED"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'RENAMED':
                 if VRB: print(f"{VRBPFX}Renamed on {remote_host}: {os.path.basename(filepath)} -> {new_filename}")
@@ -11189,7 +11241,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
 
             cmd = [*_ssh_args(remote_host),
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo MOVED || echo FAILED"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'MOVED':
                 # v2.5: path no longer echoed (apostrophes broke the single-
@@ -11208,7 +11260,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
             # to TRASH instead.
             cmd = [*_ssh_args(remote_host),
                    f"[ -d {escaped_src} ] && rmdir {escaped_src} && echo RMDIR || echo FAILED"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'RMDIR':
                 if VRB: print(f"{VRBPFX}Removed empty directory on {remote_host}: {filepath}")
@@ -11223,7 +11275,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
             # List all files in directory recursively
             maxdepth = kwargs.get('maxdepth', 10)
             cmd = [*_ssh_args(remote_host), f"find {escaped_src} -maxdepth {maxdepth} -type f"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0:
                 files = [f.strip() for f in result.stdout.strip().split('\n') if f.strip()]
@@ -13825,7 +13877,7 @@ def move_file(src_path: str, dst_dir: str, remote_host: str | None = None) -> bo
             escaped_src = shlex.quote(src_path)
             escaped_dst = shlex.quote(dst_path)
             cmd = [*_ssh_args(remote_host), f'mkdir -p -- {escaped_dir} && mv -- {escaped_src} {escaped_dst}']
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode == 0:
                 if VRB: print(f"{VRBPFX}Moved on {remote_host}: {src_path} -> {dst_path}")
                 return True
@@ -15699,7 +15751,7 @@ def _bad_structure_wrap_batch(moves: list[tuple[str, str]]) -> dict[int, tuple[b
         )
     script = "\n".join(blocks)
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True)
+    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
     for line in (proc.stdout or '').splitlines():
         line = line.strip()
         if not line: continue
@@ -15746,7 +15798,7 @@ def _bad_structure_flatten_batch(moves: list[tuple[str, str]]) -> dict[int, tupl
         blocks.append(_bad_structure_flatten_block(i, src_q, dst_q))
     script = _BAD_STRUCTURE_MERGE_SH + "\n" + "\n".join(blocks)
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True)
+    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
     for line in (proc.stdout or '').splitlines():
         line = line.strip()
         if not line:
@@ -15824,7 +15876,7 @@ def _bad_structure_relocate_season_batch(moves: list[tuple[str, str, list[str]]]
         )
     script = _BAD_STRUCTURE_MERGE_SH + "\n" + "\n".join(blocks)
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True)
+    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
     for line in (proc.stdout or '').splitlines():
         line = line.strip()
         if not line: continue
@@ -15889,7 +15941,7 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename]) -> dict[str, se
         cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), ssh_payload]
         if DBG: print(f"{DBGPFX}SSH bulk-mv ({len(rename_queue)} ops)…", file=sys.stderr)
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, start_new_session=True)
         except (OSError, subprocess.SubprocessError) as e:
             print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
             return None
@@ -16362,105 +16414,112 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
             print(f"  (didn't understand {confirm!r} — please answer y / n / e)")
             continue
 
-    folders = _run_unmatched_renames(rename_queue)
-    if folders is None:
-        return
+    with ctrl_c_stops_between_items():
+        folders = _run_unmatched_renames(rename_queue)
+        if folders is None:
+            return
 
-    # ----- Trigger Plex scan(s) + per-item metadata re-match -----
-    # A simple library.update() detects the rename but Plex DOES NOT re-query
-    # the metadata agent for items it already marked 'local://'.  To force
-    # a re-match (the whole point of --resolve), we ALSO call item.refresh()
-    # on every renamed item — that re-runs the matching pipeline and, with
-    # the new wrapper name carrying a year, Plex usually flips the guid
-    # from 'local://…' to 'plex://movie/…' within seconds.
-    if UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME:
-        plex = None
-        plex = ensure_plex_api(required=False)
-        if plex:
-            # 1. Plex scans each folder a rename changed.
-            _rescan_folders(folders)
-            # 2. item.fixMatch(auto=True) per renamed AND already-canonical
-            #    item.  item.refresh() does NOT help here — its docstring
-            #    explicitly says "refresh the metadata for the item" — for
-            #    UNMATCHED items (guid='local://') the agent never gets a
-            #    chance to match.  fixMatch internally calls item.matches()
-            #    to query the agent and applies the top result.  This is
-            #    what actually flips guid from 'local://…' to 'plex://…'.
-            _refresh_targets = (
-                [(k, o) for k, o, *_ in rename_queue]
-                + list(refresh_only)
-            )
-            if _refresh_targets:
-                print(f">>> Re-matching {len(_refresh_targets)} item(s) via item.fixMatch(auto=True)…")
-                # The folder scan of step 1 (or Plex's own watcher) may
-                # already have rescanned: that DELETES the old ratingKey and
-                # creates a new one for the renamed wrapper.  In that case
-                # fetchItem(old_rk) → HTTP 404; treat as "Plex already
-                # rescanned and the new entry will match on its own".
-                def _is_404(exc: BaseException) -> bool:
-                    s = str(exc).lower()
-                    return '404' in s or 'not_found' in s or 'not found' in s
-                for key, obj in _refresh_targets:
-                    try:
-                        rk = int(obj.get('id', 0)) if obj else 0
-                        if not rk:
-                            continue
+        # ----- Trigger Plex scan(s) + per-item metadata re-match -----
+        # A simple library.update() detects the rename but Plex DOES NOT re-query
+        # the metadata agent for items it already marked 'local://'.  To force
+        # a re-match (the whole point of --resolve), we ALSO call item.refresh()
+        # on every renamed item — that re-runs the matching pipeline and, with
+        # the new wrapper name carrying a year, Plex usually flips the guid
+        # from 'local://…' to 'plex://movie/…' within seconds.
+        if UNMATCHED_RESOLVE_AUTO_SCAN_AFTER_RENAME:
+            plex = None
+            plex = ensure_plex_api(required=False)
+            if plex:
+                # 1. Plex scans each folder a rename changed.
+                _rescan_folders(folders)
+                # 2. item.fixMatch(auto=True) per renamed AND already-canonical
+                #    item.  item.refresh() does NOT help here — its docstring
+                #    explicitly says "refresh the metadata for the item" — for
+                #    UNMATCHED items (guid='local://') the agent never gets a
+                #    chance to match.  fixMatch internally calls item.matches()
+                #    to query the agent and applies the top result.  This is
+                #    what actually flips guid from 'local://…' to 'plex://…'.
+                _refresh_targets = (
+                    [(k, o) for k, o, *_ in rename_queue]
+                    + list(refresh_only)
+                )
+                if _refresh_targets:
+                    print(f">>> Re-matching {len(_refresh_targets)} item(s) via item.fixMatch(auto=True)…")
+                    # The folder scan of step 1 (or Plex's own watcher) may
+                    # already have rescanned: that DELETES the old ratingKey and
+                    # creates a new one for the renamed wrapper.  In that case
+                    # fetchItem(old_rk) → HTTP 404; treat as "Plex already
+                    # rescanned and the new entry will match on its own".
+                    def _is_404(exc: BaseException) -> bool:
+                        s = str(exc).lower()
+                        return '404' in s or 'not_found' in s or 'not found' in s
+                    for key, obj in _refresh_targets:
+                        if stop_requested():
+                            break
                         try:
-                            item = plex.fetchItem(rk)
-                        except PLEX_ERRORS as fetch_exc:
-                            if _is_404(fetch_exc):
-                                print(f"  ✓ {key}: Plex already re-scanned (old ratingKey gone) — new entry will match on its own")
-                            else:
-                                print(f"  ⚠ fetch failed for {key}: {fetch_exc}")
-                            continue
-                        try:
-                            item.fixMatch(auto=True)
-                            print(f"  ✓ matched: {key}  {obj.get('title','?')!r}")  # pyright: ignore[reportOptionalMemberAccess]  # a record-less pair has rk 0 and was skipped above
-                        except PLEX_ERRORS as fm_exc:
-                            if _is_404(fm_exc):
-                                # 404 on the match endpoint = old ratingKey
-                                # was deleted between fetchItem and fixMatch
-                                # (FSEvents race).  Equivalent to success.
-                                print(f"  ✓ {key}: Plex auto-rescanned between fetch and match (FSEvents race) — OK")
-                            else:
-                                # Genuine "no agent candidates" case — fall
-                                # back to refresh() so Plex at least re-analyses.
-                                print(f"  ⚠ fixMatch found no candidates for {key}: {fm_exc}")
-                                try:
-                                    item.refresh()
-                                    print(f"     fallback: item.refresh() queued")
-                                except PLEX_ERRORS as r_exc:
-                                    if _is_404(r_exc):
-                                        print(f"     (item meanwhile gone — Plex auto-rescanned)")
-                                    else:
-                                        print(f"     refresh fallback also failed: {r_exc}")
-                    except (ValueError, TypeError) as e:
-                        print(f"  ⚠ re-match failed for {key}: {e}")
-        else:
-            print(">>> Plex API not configured — please trigger a library scan / per-item Fix Match manually.")
+                            rk = int(obj.get('id', 0)) if obj else 0
+                            if not rk:
+                                continue
+                            try:
+                                item = plex.fetchItem(rk)
+                            except PLEX_ERRORS as fetch_exc:
+                                if _is_404(fetch_exc):
+                                    print(f"  ✓ {key}: Plex already re-scanned (old ratingKey gone) — new entry will match on its own")
+                                else:
+                                    print(f"  ⚠ fetch failed for {key}: {fetch_exc}")
+                                continue
+                            try:
+                                item.fixMatch(auto=True)
+                                print(f"  ✓ matched: {key}  {obj.get('title','?')!r}")  # pyright: ignore[reportOptionalMemberAccess]  # a record-less pair has rk 0 and was skipped above
+                            except PLEX_ERRORS as fm_exc:
+                                if _is_404(fm_exc):
+                                    # 404 on the match endpoint = old ratingKey
+                                    # was deleted between fetchItem and fixMatch
+                                    # (FSEvents race).  Equivalent to success.
+                                    print(f"  ✓ {key}: Plex auto-rescanned between fetch and match (FSEvents race) — OK")
+                                else:
+                                    # Genuine "no agent candidates" case — fall
+                                    # back to refresh() so Plex at least re-analyses.
+                                    print(f"  ⚠ fixMatch found no candidates for {key}: {fm_exc}")
+                                    try:
+                                        item.refresh()
+                                        print(f"     fallback: item.refresh() queued")
+                                    except PLEX_ERRORS as r_exc:
+                                        if _is_404(r_exc):
+                                            print(f"     (item meanwhile gone — Plex auto-rescanned)")
+                                        else:
+                                            print(f"     refresh fallback also failed: {r_exc}")
+                        except (ValueError, TypeError) as e:
+                            print(f"  ⚠ re-match failed for {key}: {e}")
+            else:
+                print(">>> Plex API not configured — please trigger a library scan / per-item Fix Match manually.")
 
-    # v2.69: write a JSON resolve log for parity with every other --resolve command.
-    import datetime as _dt
-    _write_resolve_log('unmatched_resolve', {
-        'command':  'unmatched_resolve',
-        'finished': _dt.datetime.now().isoformat(timespec='seconds'),
-        'dry_run':  bool(dry_run),
-        'auto':     bool(auto),
-        'scope':    scope,
-        'summary':  {
-            'renamed':      len(rename_queue),
-            'refresh_only': len(refresh_only),
-            'skipped':      len(skipped),
-        },
-        'rename_queue': [
-            {'key': k, 'src': src, 'dest': dst, 'year': yr, 'tmdb_id': tmdb}
-            for (k, _o, src, dst, yr, tmdb) in rename_queue
-        ],
-        'skipped':      [{'key': k, 'reason': r} for (k, r) in skipped],
-        'refresh_only': [k for (k, _o) in refresh_only],
-    })
+        # v2.69: write a JSON resolve log for parity with every other --resolve command.
+        import datetime as _dt
+        _write_resolve_log('unmatched_resolve', {
+            'command':  'unmatched_resolve',
+            'finished': _dt.datetime.now().isoformat(timespec='seconds'),
+            'dry_run':  bool(dry_run),
+            'auto':     bool(auto),
+            'scope':    scope,
+            'summary':  {
+                'renamed':      len(rename_queue),
+                'refresh_only': len(refresh_only),
+                'skipped':      len(skipped),
+            },
+            'rename_queue': [
+                {'key': k, 'src': src, 'dest': dst, 'year': yr, 'tmdb_id': tmdb}
+                for (k, _o, src, dst, yr, tmdb) in rename_queue
+            ],
+            'skipped':      [{'key': k, 'reason': r} for (k, r) in skipped],
+            'refresh_only': [k for (k, _o) in refresh_only],
+        })
 
-    print(">>> Done.  Run --update-cache once Plex finishes scanning to refresh cache state.")
+        print(">>> Done.  Run --update-cache once Plex finishes scanning to refresh cache state.")
+    if stop_requested():
+        ctrl_c_stopped("--unmatched --resolve",
+                       f"the {len(rename_queue)} rename(s) ran and are logged, "
+                       f"the re-matches after the Ctrl-C not asked of Plex")
 
 
 def _adapt_plex_match_to_candidate(r: plexapi.media.SearchResult | _ManualSearchResult) -> Candidate:
@@ -18282,8 +18341,8 @@ def _compute_layout_index_live() -> dict[str, dict[str, LayoutKind]]:
                 cmd_d = ['sh', '-c', find_d]
                 cmd_f = ['sh', '-c', find_f]
             try:
-                rd = subprocess.run(cmd_d, capture_output=True, text=True, timeout=300)
-                rf = subprocess.run(cmd_f, capture_output=True, text=True, timeout=300)
+                rd = subprocess.run(cmd_d, capture_output=True, text=True, timeout=300, start_new_session=True)
+                rf = subprocess.run(cmd_f, capture_output=True, text=True, timeout=300, start_new_session=True)
             except (OSError, subprocess.SubprocessError) as e:
                 if VRB: print(f"WARNING: _build_layout_index find failed for {rp_norm}: {e}", file=sys.stderr)
                 continue
@@ -19627,20 +19686,31 @@ def update_cache_for_library(library_name: str | None) -> int | None:
     library wouldn't materially speed this up because the diff scan
     walks all libraries either way.
 
+    A Ctrl-C reaches the child too, which then saves its checkpoint: this
+    waits for it to end (a second Ctrl-C ends both at once) and raises the
+    KeyboardInterrupt after, so the caller's stop path runs on a whole cache.
+
     Returns: int (count of items in cache after reload), or None on error.
     """
     import subprocess as _sp, sys as _sys, os as _os
     script = _boot.LAUNCHER   # this module is no script: the launcher runs the tool
+    stop: KeyboardInterrupt | None = None
     try:
         # Inherit stdio so the operator sees update-cache progress live.
-        # check=False — we'll inspect returncode ourselves.
-        r = _sp.run([_sys.executable, script, '--update-cache'],
-                    capture_output=False, check=False)
-        if r.returncode != 0:
-            print(f"  ⚠ subprocess --update-cache exit code {r.returncode}; cache may be stale")
-            return None
+        child = _sp.Popen([_sys.executable, script, '--update-cache'])
+        while True:
+            try:
+                returncode = child.wait()
+                break
+            except KeyboardInterrupt as e:
+                stop = e
     except (OSError, subprocess.SubprocessError) as e:
         print(f"  ⚠ subprocess --update-cache failed: {e}")
+        return None
+    if stop is not None:
+        raise stop
+    if returncode != 0:
+        print(f"  ⚠ subprocess --update-cache exit code {returncode}; cache may be stale")
         return None
 
     # Reload the freshly-written pickle into the current process's
@@ -20337,7 +20407,7 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
                 if remote_host:
                     cmd = [*_ssh_args(remote_host),
                            f'mv {shlex.quote(trash_path)} {shlex.quote(original_path)}']
-                    result = subprocess.run(cmd, capture_output=True, text=True)
+                    result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
                     if result.returncode != 0:
                         print(f"  ✗ Failed to restore from trash: {result.stderr}")
                         return False
@@ -30361,7 +30431,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 else:
                     cmd = ['find', d, *depth_args_local, '-type', 'd', '-name', '.*', '-prune', '-o', '-type', 'f',
                            '-exec', 'stat', '-f', '%z %N', '{}', '+']
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
                 if r.returncode != 0:
                     if VRB:
                         print(f"  ⚠ scan failed for {d}: {r.stderr.strip()}")
@@ -30516,7 +30586,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                            f'find {escaped} -name ".*" -prune -o -type f -print']
                 else:
                     cmd = ['find', d, '-name', '.*', '-prune', '-o', '-type', 'f', '-print']
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
                 if r.returncode != 0:
                     if VRB: print(f"  ⚠ orphan-files scan failed for {d}: {r.stderr.strip()}")
                     continue
@@ -30575,7 +30645,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                            f'find {escaped} -type d -empty']
                 else:
                     cmd = ['find', d, '-type', 'd', '-empty']
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
                 if r.returncode != 0:
                     if VRB: print(f"  ⚠ orphan-dirs scan failed for {d}: {r.stderr.strip()}")
                     continue
@@ -30680,7 +30750,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                            f'rmdir {shlex.quote(dp)}']
                 else:
                     cmd = ['rmdir', dp]
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
                 ok = (r.returncode == 0)
                 log_entries.append({'category': 'dirs', 'path': dp,
                                     'status': 'rmdir' if ok else 'failed'})
@@ -30914,52 +30984,62 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         reverted, failed = 0, 0
         log_entries: list[dict[str, str]] = []
         entry: dict[str, Any]
-        for path, entry in candidates:
-            original_name = entry['naming_original']
-            restored_path = os.path.join(os.path.dirname(path), original_name)
-            is_dir = bool(entry.get('is_dir'))
-            ok, _ = rename_file(path, original_name, remote_host=PLEX_DB_REMOTE_HOST)
-            if not ok:
-                failed += 1
+        # Ctrl-C ends the loop between two renames: the ones done are saved
+        # and logged below, then the run stops as interrupted.
+        with ctrl_c_stops_between_items():
+            for path, entry in candidates:
+                if stop_requested():
+                    break
+                original_name = entry['naming_original']
+                restored_path = os.path.join(os.path.dirname(path), original_name)
+                is_dir = bool(entry.get('is_dir'))
+                ok, _ = rename_file(path, original_name, remote_host=PLEX_DB_REMOTE_HOST)
+                if not ok:
+                    failed += 1
+                    log_entries.append({'old_path': path, 'new_path': restored_path,
+                                        'status': 'failed'})
+                    print(f"  ✗ FAILED  : {path} → {original_name}")
+                    continue
+                if is_dir:
+                    _update_cache_child_paths(path, restored_path)
+                    _update_sidecar_child_paths(sidecar, path, restored_path)
+                else:
+                    for owner_key in PLEX_Media.OBJ_BY_FILEPATH.get(path, []):
+                        obj = PLEX_Media.OBJ_BY_ID.get(owner_key)
+                        if obj is not None:
+                            _update_cache_filepath(obj, path, restored_path)
+                    if path in PLEX_Media.OBJ_BY_FILEPATH:
+                        PLEX_Media.OBJ_BY_FILEPATH[restored_path] = PLEX_Media.OBJ_BY_FILEPATH.pop(path)
+                    rename_file_siblings(path, restored_path,
+                                         remote_host=PLEX_DB_REMOTE_HOST,
+                                         log_prefix='    ')
+                entry = sidecar.pop(path, None) or {}
+                entry.pop('naming_original', None)
+                entry.pop('renamed_at', None)
+                if entry.get('markers'):
+                    sidecar[restored_path] = entry
+                reverted += 1
                 log_entries.append({'old_path': path, 'new_path': restored_path,
-                                    'status': 'failed'})
-                print(f"  ✗ FAILED  : {path} → {original_name}")
-                continue
-            if is_dir:
-                _update_cache_child_paths(path, restored_path)
-                _update_sidecar_child_paths(sidecar, path, restored_path)
-            else:
-                for owner_key in PLEX_Media.OBJ_BY_FILEPATH.get(path, []):
-                    obj = PLEX_Media.OBJ_BY_ID.get(owner_key)
-                    if obj is not None:
-                        _update_cache_filepath(obj, path, restored_path)
-                if path in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[restored_path] = PLEX_Media.OBJ_BY_FILEPATH.pop(path)
-                rename_file_siblings(path, restored_path,
-                                     remote_host=PLEX_DB_REMOTE_HOST,
-                                     log_prefix='    ')
-            entry = sidecar.pop(path, None) or {}
-            entry.pop('naming_original', None)
-            entry.pop('renamed_at', None)
-            if entry.get('markers'):
-                sidecar[restored_path] = entry
-            reverted += 1
-            log_entries.append({'old_path': path, 'new_path': restored_path,
-                                'status': 'reverted'})
-            print(f"  ✓ reverted: {os.path.basename(path)} → {original_name}")
+                                    'status': 'reverted'})
+                print(f"  ✓ reverted: {os.path.basename(path)} → {original_name}")
 
-        save_disk_map_sidecar(sidecar)
-        update_and_save_cache(build_media_cache_dict())
-        print(f"\n  SUMMARY  --naming --revert")
-        print(f"  REVERTED : {reverted}")
-        print(f"  FAILED   : {failed}")
-        log_path = _write_resolve_log('naming_revert', {
-            'total_reverted': reverted,
-            'total_failed':   failed,
-            'entries':        log_entries,
-        })
-        if log_path:
-            print(f"  Log: {log_path}")
+            # Still held: a Ctrl-C now does not cut the save or the log short.
+            save_disk_map_sidecar(sidecar)
+            update_and_save_cache(build_media_cache_dict())
+            print(f"\n  SUMMARY  --naming --revert")
+            print(f"  REVERTED : {reverted}")
+            print(f"  FAILED   : {failed}")
+            log_path = _write_resolve_log('naming_revert', {
+                'total_reverted': reverted,
+                'total_failed':   failed,
+                'entries':        log_entries,
+            })
+            if log_path:
+                print(f"  Log: {log_path}")
+        if stop_requested():
+            ctrl_c_stopped("--naming --revert",
+                           f"{reverted + failed} rename(s) done are saved and logged, "
+                           f"{len(candidates) - reverted - failed} not reverted")
         return reverted
 
     class _NumberingIssueRow(TypedDict):
@@ -39137,39 +39217,48 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     pushed = 0
     skipped = 0
     errors = 0
-    for cache_key, changes in pending_by_item.items():
-        obj = next((o for k, o in items if k == cache_key), None)
-        if obj is None:
-            continue
-        for plex_var, change in changes.items():
-            handler = _DISK2PLEX_PUSH_HANDLERS.get(plex_var)
-            if handler is None:
-                skipped += 1
+    # Ctrl-C ends the loop between two changes: the pushed ones are recorded
+    # in the sidecar below, then the run stops as interrupted.
+    with ctrl_c_stops_between_items():
+        for cache_key, changes in pending_by_item.items():
+            obj = next((o for k, o in items if k == cache_key), None)
+            if obj is None:
                 continue
-            try:
-                ok = handler(obj, change, dry_run=False)
-            except PLEX_ERRORS as ex:
-                print(f"  ERROR pushing {plex_var} for {cache_key}: {ex}", file=sys.stderr)
-                errors += 1
-                continue
-            if ok is None:
-                # Handler-side legitimate skip (e.g. unsupported container,
-                # missing file).  Already logged as 'SKIP: …' by the handler.
-                skipped += 1
-            elif ok:
-                pushed += 1
-                # Record the source marker in sidecar so future --plex2disk
-                # --replace calls can canonicalise.
-                src = change.get('source_path')
-                if src:
-                    sc = sidecar.setdefault(src, {})
-                    sc.setdefault('markers', {})[plex_var] = str(change['disk_val'])
-            else:
-                errors += 1
+            for plex_var, change in changes.items():
+                if stop_requested():
+                    break
+                handler = _DISK2PLEX_PUSH_HANDLERS.get(plex_var)
+                if handler is None:
+                    skipped += 1
+                    continue
+                try:
+                    ok = handler(obj, change, dry_run=False)
+                except PLEX_ERRORS as ex:
+                    print(f"  ERROR pushing {plex_var} for {cache_key}: {ex}", file=sys.stderr)
+                    errors += 1
+                    continue
+                if ok is None:
+                    # Handler-side legitimate skip (e.g. unsupported container,
+                    # missing file).  Already logged as 'SKIP: …' by the handler.
+                    skipped += 1
+                elif ok:
+                    pushed += 1
+                    # Record the source marker in sidecar so future --plex2disk
+                    # --replace calls can canonicalise.
+                    src = change.get('source_path')
+                    if src:
+                        sc = sidecar.setdefault(src, {})
+                        sc.setdefault('markers', {})[plex_var] = str(change['disk_val'])
+                else:
+                    errors += 1
 
-    if pushed:
-        save_disk_map_sidecar(sidecar)
-    print(f"\nDone: pushed {pushed}, skipped {skipped + skipped_unknown_handler}, errors {errors}.")
+        # Still held: a Ctrl-C now does not cut the save short.
+        if pushed:
+            save_disk_map_sidecar(sidecar)
+        print(f"\nDone: pushed {pushed}, skipped {skipped + skipped_unknown_handler}, errors {errors}.")
+    if stop_requested():
+        ctrl_c_stopped("--disk2plex",
+                       f"the {pushed} change(s) pushed are recorded, the changes after them not applied")
 
 
 def _disk2plex_values_equal(plex_val: PlainData, disk_val: PlainData) -> bool:
@@ -41266,422 +41355,432 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             'error':    error,
         })
 
-    for cache_key, obj, src_lib, type_str, filepaths in movables:
-        # ----- v2.2: uncatalogued FOLDER move (SSH `mv` on Plex host) -----
-        # Whole top-level wrapper relocated as one atomic rename when src
-        # and dst share a filesystem (BSD/GNU mv handles dirs without -r).
-        # No cache update: the folder was never in Plex DB, so nothing to
-        # invalidate.  After moves complete, lib.update() on both libs
-        # asks Plex to re-scan and ingest the relocated content fresh.
-        if type_str == 'Folder':
-            folder_path = obj.get('file', '')
-            folder_base = os.path.basename(folder_path.rstrip('/'))
-            new_path = os.path.join(dest_root, folder_base)
-            if PLEX_DB_REMOTE_HOST:
-                esc_dst_root = shlex.quote(dest_root)
-                mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
-                r = subprocess.run(mkdir_cmd, capture_output=True, text=True)
-                if r.returncode != 0:
-                    print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
-                    n_errors += 1
-                    _log_op('error', cache_key, obj, src=folder_path, dest=new_path, error=f"mkdir-failed: {r.stderr.strip()}")
-                    continue
-            ok, actual = my_plex_file_operation('MOVE', folder_path, PLEX_DB_REMOTE_HOST, dest_path=new_path)
-            if not ok:
-                print(f"  ✗ ERROR move folder: {folder_path} → {new_path}", file=sys.stderr)
-                n_errors += 1
-                _log_op('error', cache_key, obj, src=folder_path, dest=new_path, error='folder-move-failed')
-                continue
-            actual_new = actual or new_path
-            print(f"  ✓ MOVE  {cache_key}  (Folder/uncatalogued: {obj.get('_layout','?')}-shaped, {src_lib} → {dest_lib})")
-            print(f"          {folder_path}")
-            print(f"       →  {actual_new}")
-            affected_libs.add(src_lib)
-            n_moved += 1
-            _log_op('moved', cache_key, obj, folder_path, actual_new)
-            # Invalidate the in-memory layout-index entry so subsequent calls
-            # in this session don't double-count the folder.
-            global _LAYOUT_INDEX_CACHE
-            if _LAYOUT_INDEX_CACHE is not None:
-                # Remove from old library's index
-                _old_rp = src_lib
-                for rp_norm, entries in _LAYOUT_INDEX_CACHE.items():
-                    if folder_base in entries and folder_path.startswith(rp_norm + '/'):
-                        del entries[folder_base]
-                        break
-            continue
-
-        title = obj.get('title','?') or ''
-        original_title = obj.get('originalTitle','') or ''
-        year = obj.get('year','') or ''
-
-        # Duplicate check (Plex title + originalTitle + year, within dest lib)
-        dup_keys: list[str] = []
-        for k in PLEX_Media.OBJ_BY_LIBRARY.get(dest_lib, {}).get(type_str, []):
-            o = PLEX_Media.OBJ_BY_ID.get(k)
-            if not o:
-                continue
-            if (o.get('title','') == title
-                and o.get('originalTitle','') == original_title
-                and str(o.get('year','')) == str(year)):
-                dup_keys.append(k)
-
-        action = 'move'
-        if dup_keys:
-            if force:
-                action = 'overwrite'
-                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — --force: REPLACING ({len(dup_keys)} match)")
-            elif interactive_choice == 'skip-all':
-                action = 'skip'
-            elif interactive_choice == 'replace-all':
-                action = 'overwrite'
-                print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — replace all: REPLACING")
-            else:
-                print()
-                print(f"  ⚠  DUPLICATE in '{dest_lib}': '{title}' ({year}) matches:")
-                for k in dup_keys[:5]:
-                    o = PLEX_Media.OBJ_BY_ID.get(k)
-                    print(f"      {k}   file: {o.get('file','?') if o is not None else '?'}")
-                if len(dup_keys) > 5:
-                    print(f"      … and {len(dup_keys)-5} more")
-                try:
-                    ch = ask_key("    Replace the duplicate?", ['r', 's', 'R', 'S', 'q'],
-                                 {'r': 'replace this', 'R': 'replace all', 'S': 'skip all'})
-                except (KeyboardInterrupt, EOFError) as e:
-                    # what moved stays and is saved, nothing more moves, and the
-                    # run ends as no finished one
-                    if n_moved > 0 and not READ_ONLY_MODE:
-                        update_and_save_cache(CACHE)
-                    wizard_stopped("00197", e, "--mv-to",
-                                   f"{n_moved} move(s) done stay, the items after it not moved")
-                if ch == 's':
-                    action = 'skip'
-                elif ch == 'r':
-                    action = 'overwrite'
-                elif ch == 'S':
-                    interactive_choice = 'skip-all'
-                    action = 'skip'
-                elif ch == 'R':
-                    interactive_choice = 'replace-all'
-                    action = 'overwrite'
-                else:   # q: every move so far is done already -- quit keeps them
-                    print(f"\nQuit at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
-                    if n_moved > 0 and not READ_ONLY_MODE:
-                        update_and_save_cache(CACHE)
-                    return (n_moved, n_skipped, n_errors)
-
-        if action == 'skip':
-            n_skipped += 1
-            print(f"  ⊘ SKIP  {cache_key}  '{title}' ({year})")
-            _log_op('skipped', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='duplicate-skip')
-            continue
-
-        # Resolve source library rootpath (pick the one a filepath lives under)
-        src_locations = locations_by_lib.get(src_lib, [])
-        src_root: str | None = None
-        for loc in src_locations:
-            loc_norm = loc.rstrip('/')
-            for fp in filepaths:
-                if fp.startswith(loc_norm + '/'):
-                    src_root = loc_norm
-                    break
-            if src_root:
+    # Ctrl-C ends the loop between two items, and lets the scans, the cache
+    # refresh and the move log below finish: what moved is saved and logged.
+    stopped_by: KeyboardInterrupt | EOFError | None = None
+    with ctrl_c_stops_between_items():
+        for cache_key, obj, src_lib, type_str, filepaths in movables:
+            if stop_requested():
                 break
-        if src_root is None and src_locations:
-            src_root = src_locations[0].rstrip('/')
-        if not src_root:
-            print(f"  ✗ ERROR {cache_key}: cannot resolve source rootpath for library '{src_lib}'", file=sys.stderr)
-            n_errors += 1
-            continue
+            # ----- v2.2: uncatalogued FOLDER move (SSH `mv` on Plex host) -----
+            # Whole top-level wrapper relocated as one atomic rename when src
+            # and dst share a filesystem (BSD/GNU mv handles dirs without -r).
+            # No cache update: the folder was never in Plex DB, so nothing to
+            # invalidate.  After moves complete, lib.update() on both libs
+            # asks Plex to re-scan and ingest the relocated content fresh.
+            if type_str == 'Folder':
+                folder_path = obj.get('file', '')
+                folder_base = os.path.basename(folder_path.rstrip('/'))
+                new_path = os.path.join(dest_root, folder_base)
+                if PLEX_DB_REMOTE_HOST:
+                    esc_dst_root = shlex.quote(dest_root)
+                    mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
+                    r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
+                    if r.returncode != 0:
+                        print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
+                        n_errors += 1
+                        _log_op('error', cache_key, obj, src=folder_path, dest=new_path, error=f"mkdir-failed: {r.stderr.strip()}")
+                        continue
+                ok, actual = my_plex_file_operation('MOVE', folder_path, PLEX_DB_REMOTE_HOST, dest_path=new_path)
+                if not ok:
+                    print(f"  ✗ ERROR move folder: {folder_path} → {new_path}", file=sys.stderr)
+                    n_errors += 1
+                    _log_op('error', cache_key, obj, src=folder_path, dest=new_path, error='folder-move-failed')
+                    continue
+                actual_new = actual or new_path
+                print(f"  ✓ MOVE  {cache_key}  (Folder/uncatalogued: {obj.get('_layout','?')}-shaped, {src_lib} → {dest_lib})")
+                print(f"          {folder_path}")
+                print(f"       →  {actual_new}")
+                affected_libs.add(src_lib)
+                n_moved += 1
+                _log_op('moved', cache_key, obj, folder_path, actual_new)
+                # Invalidate the in-memory layout-index entry so subsequent calls
+                # in this session don't double-count the folder.
+                global _LAYOUT_INDEX_CACHE
+                if _LAYOUT_INDEX_CACHE is not None:
+                    # Remove from old library's index
+                    _old_rp = src_lib
+                    for rp_norm, entries in _LAYOUT_INDEX_CACHE.items():
+                        if folder_base in entries and folder_path.startswith(rp_norm + '/'):
+                            del entries[folder_base]
+                            break
+                continue
 
-        # v2.6: Movie moves now relocate the WHOLE WRAPPER FOLDER (the first
-        # directory under the library rootpath that contains the video).
-        # This carries along EVERYTHING — non-matching basenames (e.g.
-        # RARBG.com.txt), nested subdirs (Subs/, Other/), posters,
-        # .nfo files — preserving the user's on-disk grouping.  Previously
-        # only same-basename siblings moved, leaving orphan wrappers behind.
-        #
-        # For Episodes we still move per-file: the wrapper of an episode is
-        # the SEASON folder, which contains many sibling episodes that
-        # shouldn't all relocate together.
-        item_failed = False
-        moved_filepaths: list[tuple[str, str]] = []
-        moved_as_wrapper = False
+            title = obj.get('title','?') or ''
+            original_title = obj.get('originalTitle','') or ''
+            year = obj.get('year','') or ''
 
-        # v2.69: snapshot durable state BEFORE the file move.  Plex will
-        # assign a NEW ratingKey post-scan, so the snapshot is the only
-        # link between the old item's Playlists/Collections/Labels/
-        # view-state/rating and the post-move item.
-        _state_file_path: str | None = None
-        if not dry_run and not READ_ONLY_MODE:
-            _old_rk = int(obj.get('id') or 0)
-            if _old_rk:
+            # Duplicate check (Plex title + originalTitle + year, within dest lib)
+            dup_keys: list[str] = []
+            for k in PLEX_Media.OBJ_BY_LIBRARY.get(dest_lib, {}).get(type_str, []):
+                o = PLEX_Media.OBJ_BY_ID.get(k)
+                if not o:
+                    continue
+                if (o.get('title','') == title
+                    and o.get('originalTitle','') == original_title
+                    and str(o.get('year','')) == str(year)):
+                    dup_keys.append(k)
+
+            action = 'move'
+            if dup_keys:
+                if force:
+                    action = 'overwrite'
+                    print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — --force: REPLACING ({len(dup_keys)} match)")
+                elif interactive_choice == 'skip-all':
+                    action = 'skip'
+                elif interactive_choice == 'replace-all':
+                    action = 'overwrite'
+                    print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — replace all: REPLACING")
+                else:
+                    print()
+                    print(f"  ⚠  DUPLICATE in '{dest_lib}': '{title}' ({year}) matches:")
+                    for k in dup_keys[:5]:
+                        o = PLEX_Media.OBJ_BY_ID.get(k)
+                        print(f"      {k}   file: {o.get('file','?') if o is not None else '?'}")
+                    if len(dup_keys) > 5:
+                        print(f"      … and {len(dup_keys)-5} more")
+                    try:
+                        with ctrl_c_stops_now():
+                            ch = ask_key("    Replace the duplicate?", ['r', 's', 'R', 'S', 'q'],
+                                         {'r': 'replace this', 'R': 'replace all', 'S': 'skip all'})
+                    except (KeyboardInterrupt, EOFError) as e:
+                        # what moved stays, and is saved and logged below;
+                        # nothing more moves, and the run ends as no finished one
+                        stopped_by = e
+                        break
+                    if ch == 's':
+                        action = 'skip'
+                    elif ch == 'r':
+                        action = 'overwrite'
+                    elif ch == 'S':
+                        interactive_choice = 'skip-all'
+                        action = 'skip'
+                    elif ch == 'R':
+                        interactive_choice = 'replace-all'
+                        action = 'overwrite'
+                    else:   # q: every move so far is done already -- quit keeps them
+                        print(f"\nQuit at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
+                        if n_moved > 0 and not READ_ONLY_MODE:
+                            update_and_save_cache(CACHE)
+                        return (n_moved, n_skipped, n_errors)
+
+            if action == 'skip':
+                n_skipped += 1
+                print(f"  ⊘ SKIP  {cache_key}  '{title}' ({year})")
+                _log_op('skipped', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='duplicate-skip')
+                continue
+
+            # Resolve source library rootpath (pick the one a filepath lives under)
+            src_locations = locations_by_lib.get(src_lib, [])
+            src_root: str | None = None
+            for loc in src_locations:
+                loc_norm = loc.rstrip('/')
+                for fp in filepaths:
+                    if fp.startswith(loc_norm + '/'):
+                        src_root = loc_norm
+                        break
+                if src_root:
+                    break
+            if src_root is None and src_locations:
+                src_root = src_locations[0].rstrip('/')
+            if not src_root:
+                print(f"  ✗ ERROR {cache_key}: cannot resolve source rootpath for library '{src_lib}'", file=sys.stderr)
+                n_errors += 1
+                continue
+
+            # v2.6: Movie moves now relocate the WHOLE WRAPPER FOLDER (the first
+            # directory under the library rootpath that contains the video).
+            # This carries along EVERYTHING — non-matching basenames (e.g.
+            # RARBG.com.txt), nested subdirs (Subs/, Other/), posters,
+            # .nfo files — preserving the user's on-disk grouping.  Previously
+            # only same-basename siblings moved, leaving orphan wrappers behind.
+            #
+            # For Episodes we still move per-file: the wrapper of an episode is
+            # the SEASON folder, which contains many sibling episodes that
+            # shouldn't all relocate together.
+            item_failed = False
+            moved_filepaths: list[tuple[str, str]] = []
+            moved_as_wrapper = False
+
+            # v2.69: snapshot durable state BEFORE the file move.  Plex will
+            # assign a NEW ratingKey post-scan, so the snapshot is the only
+            # link between the old item's Playlists/Collections/Labels/
+            # view-state/rating and the post-move item.
+            _state_file_path: str | None = None
+            if not dry_run and not READ_ONLY_MODE:
+                _old_rk = int(obj.get('id') or 0)
+                if _old_rk:
+                    try:
+                        _snap = _snapshot_plex_item_state(_plex_for_snapshot, obj, _playlist_membership)
+                        # Any: the state file's JSON payload
+                        _state: dict[str, Any] = {
+                            'version':       1,
+                            'created_at':    _dtm.now().isoformat(timespec='seconds'),
+                            'status':        'snapshotted',
+                            'old_rk':        _old_rk,
+                            'old_library':   src_lib,
+                            'old_filepath':  filepaths[0] if filepaths else '',
+                            'dest_library':  dest_lib,
+                            'title':         obj.get('title', ''),
+                            'year':          obj.get('year', ''),
+                            'guid':          obj.get('guid', ''),
+                            'type':          type_str,
+                            'snapshot':      _snap,
+                            'new_filepath':  None,
+                            'restored_at':   None,
+                            'restore_errors': [],
+                        }
+                        _state_file_path = _move_state_write(_state)
+                        _has_state = bool(_snap.get('labels') or _snap.get('collections')
+                                          or _snap.get('playlists') or _snap.get('userRating')
+                                          or (_snap.get('viewCount') or 0) > 0)
+                        if _has_state:
+                            _bits: list[str] = []
+                            if _snap.get('labels'):      _bits.append(f"labels={len(_snap['labels'])}")
+                            if _snap.get('collections'): _bits.append(f"collections={len(_snap['collections'])}")
+                            if _snap.get('playlists'):   _bits.append(f"playlists={len(_snap['playlists'])}")
+                            if _snap.get('userRating'):  _bits.append(f"rating={_snap['userRating']}")
+                            if (_snap.get('viewCount') or 0) > 0: _bits.append(f"watched={_snap['viewCount']}x")
+                            print(f"  state-snapshot {cache_key} rk={_old_rk}: {', '.join(_bits)}")
+                    except OSError as _e:
+                        print(f"  ⚠ state-snapshot {cache_key}: {_e}")
+
+            if type_str == 'Movie' and filepaths:
+                # Compute wrapper = first path component under src_root.
+                first_fp = filepaths[0]
                 try:
-                    _snap = _snapshot_plex_item_state(_plex_for_snapshot, obj, _playlist_membership)
-                    # Any: the state file's JSON payload
-                    _state: dict[str, Any] = {
-                        'version':       1,
-                        'created_at':    _dtm.now().isoformat(timespec='seconds'),
-                        'status':        'snapshotted',
-                        'old_rk':        _old_rk,
-                        'old_library':   src_lib,
-                        'old_filepath':  filepaths[0] if filepaths else '',
-                        'dest_library':  dest_lib,
-                        'title':         obj.get('title', ''),
-                        'year':          obj.get('year', ''),
-                        'guid':          obj.get('guid', ''),
-                        'type':          type_str,
-                        'snapshot':      _snap,
-                        'new_filepath':  None,
-                        'restored_at':   None,
-                        'restore_errors': [],
-                    }
-                    _state_file_path = _move_state_write(_state)
-                    _has_state = bool(_snap.get('labels') or _snap.get('collections')
-                                      or _snap.get('playlists') or _snap.get('userRating')
-                                      or (_snap.get('viewCount') or 0) > 0)
-                    if _has_state:
-                        _bits: list[str] = []
-                        if _snap.get('labels'):      _bits.append(f"labels={len(_snap['labels'])}")
-                        if _snap.get('collections'): _bits.append(f"collections={len(_snap['collections'])}")
-                        if _snap.get('playlists'):   _bits.append(f"playlists={len(_snap['playlists'])}")
-                        if _snap.get('userRating'):  _bits.append(f"rating={_snap['userRating']}")
-                        if (_snap.get('viewCount') or 0) > 0: _bits.append(f"watched={_snap['viewCount']}x")
-                        print(f"  state-snapshot {cache_key} rk={_old_rk}: {', '.join(_bits)}")
-                except OSError as _e:
-                    print(f"  ⚠ state-snapshot {cache_key}: {_e}")
-
-        if type_str == 'Movie' and filepaths:
-            # Compute wrapper = first path component under src_root.
-            first_fp = filepaths[0]
-            try:
-                rel = os.path.relpath(first_fp, src_root)
-            except (ValueError, TypeError):
-                rel = os.path.basename(first_fp)
-            if rel.startswith('..') or '/' not in rel:
-                # Video sits at the library root (no wrapper dir) — fall
-                # through to the per-file move path below.
-                pass
-            else:
-                wrapper_name = rel.split('/', 1)[0]
-                src_wrapper = os.path.join(src_root, wrapper_name)
-                dst_wrapper = os.path.join(dest_root, wrapper_name)
-                # All filepaths for this movie SHOULD live under the same
-                # wrapper.  If a multi-version movie has parts in DIFFERENT
-                # wrappers, fall back to per-file move.
-                same_wrapper = all(fp.startswith(src_wrapper + '/') for fp in filepaths)
-                if same_wrapper:
-                    if action == 'overwrite':
-                        exists, _ = my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)
-                        if exists:
-                            # TRASH, not a recursive remove: this wrapper holds
-                            # the media, subtitles and sidecars of whatever was
-                            # there before, and an overwrite is not a reason to
-                            # make that unrecoverable.
-                            trashed, _ = my_plex_file_operation('TRASH', dst_wrapper, PLEX_DB_REMOTE_HOST)
-                            if not trashed:
-                                print(f"  ✗ ERROR overwrite: failed to trash existing wrapper {dst_wrapper}", file=sys.stderr)
-                                item_failed = True
-                    if not item_failed:
-                        # mkdir -p the dest_root on the Plex host (the wrapper itself
-                        # will be created by mv since the source IS the wrapper).
-                        if PLEX_DB_REMOTE_HOST:
-                            esc_dst_root = shlex.quote(dest_root)
-                            mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
-                            r = subprocess.run(mkdir_cmd, capture_output=True, text=True)
-                            if r.returncode != 0:
-                                print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
-                                item_failed = True
-                        if not item_failed:
-                            ok, actual = my_plex_file_operation('MOVE', src_wrapper, PLEX_DB_REMOTE_HOST, dest_path=dst_wrapper)
-                            if ok:
-                                print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})  [WHOLE WRAPPER]")
-                                print(f"          {src_wrapper}/")
-                                print(f"       →  {actual or dst_wrapper}/")
-                                # Track moved paths for cache invalidation: each
-                                # original filepath has a new path inside the moved wrapper.
-                                for fp in filepaths:
-                                    new_fp = (actual or dst_wrapper) + fp[len(src_wrapper):]
-                                    moved_filepaths.append((fp, new_fp))
-                                moved_as_wrapper = True
-                            else:
-                                print(f"  ✗ ERROR wrapper move: {src_wrapper} → {dst_wrapper}", file=sys.stderr)
-                                item_failed = True
-
-        # Per-file path (Episodes, and Movies that didn't qualify for wrapper-move:
-        # bare files at library root OR multi-wrapper multi-version).
-        if not moved_as_wrapper and not item_failed:
-            for fp in filepaths:
-                try:
-                    rel_path = os.path.relpath(fp, src_root)
+                    rel = os.path.relpath(first_fp, src_root)
                 except (ValueError, TypeError):
-                    rel_path = os.path.basename(fp)
-                if rel_path.startswith('..'):
-                    rel_path = os.path.basename(fp)
-                new_path = os.path.join(dest_root, rel_path)
-                new_dir = os.path.dirname(new_path)
+                    rel = os.path.basename(first_fp)
+                if rel.startswith('..') or '/' not in rel:
+                    # Video sits at the library root (no wrapper dir) — fall
+                    # through to the per-file move path below.
+                    pass
+                else:
+                    wrapper_name = rel.split('/', 1)[0]
+                    src_wrapper = os.path.join(src_root, wrapper_name)
+                    dst_wrapper = os.path.join(dest_root, wrapper_name)
+                    # All filepaths for this movie SHOULD live under the same
+                    # wrapper.  If a multi-version movie has parts in DIFFERENT
+                    # wrappers, fall back to per-file move.
+                    same_wrapper = all(fp.startswith(src_wrapper + '/') for fp in filepaths)
+                    if same_wrapper:
+                        if action == 'overwrite':
+                            exists, _ = my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)
+                            if exists:
+                                # TRASH, not a recursive remove: this wrapper holds
+                                # the media, subtitles and sidecars of whatever was
+                                # there before, and an overwrite is not a reason to
+                                # make that unrecoverable.
+                                trashed, _ = my_plex_file_operation('TRASH', dst_wrapper, PLEX_DB_REMOTE_HOST)
+                                if not trashed:
+                                    print(f"  ✗ ERROR overwrite: failed to trash existing wrapper {dst_wrapper}", file=sys.stderr)
+                                    item_failed = True
+                        if not item_failed:
+                            # mkdir -p the dest_root on the Plex host (the wrapper itself
+                            # will be created by mv since the source IS the wrapper).
+                            if PLEX_DB_REMOTE_HOST:
+                                esc_dst_root = shlex.quote(dest_root)
+                                mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
+                                r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
+                                if r.returncode != 0:
+                                    print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
+                                    item_failed = True
+                            if not item_failed:
+                                ok, actual = my_plex_file_operation('MOVE', src_wrapper, PLEX_DB_REMOTE_HOST, dest_path=dst_wrapper)
+                                if ok:
+                                    print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})  [WHOLE WRAPPER]")
+                                    print(f"          {src_wrapper}/")
+                                    print(f"       →  {actual or dst_wrapper}/")
+                                    # Track moved paths for cache invalidation: each
+                                    # original filepath has a new path inside the moved wrapper.
+                                    for fp in filepaths:
+                                        new_fp = (actual or dst_wrapper) + fp[len(src_wrapper):]
+                                        moved_filepaths.append((fp, new_fp))
+                                    moved_as_wrapper = True
+                                else:
+                                    print(f"  ✗ ERROR wrapper move: {src_wrapper} → {dst_wrapper}", file=sys.stderr)
+                                    item_failed = True
 
-                if action == 'overwrite':
-                    exists, _ = my_plex_file_operation('CHECK', new_path, PLEX_DB_REMOTE_HOST)
-                    if exists:
-                        trashed, _ = my_plex_file_operation('TRASH', new_path, PLEX_DB_REMOTE_HOST)
-                        if not trashed:
-                            print(f"  ✗ ERROR overwrite: failed to trash existing {new_path}", file=sys.stderr)
+            # Per-file path (Episodes, and Movies that didn't qualify for wrapper-move:
+            # bare files at library root OR multi-wrapper multi-version).
+            if not moved_as_wrapper and not item_failed:
+                for fp in filepaths:
+                    try:
+                        rel_path = os.path.relpath(fp, src_root)
+                    except (ValueError, TypeError):
+                        rel_path = os.path.basename(fp)
+                    if rel_path.startswith('..'):
+                        rel_path = os.path.basename(fp)
+                    new_path = os.path.join(dest_root, rel_path)
+                    new_dir = os.path.dirname(new_path)
+
+                    if action == 'overwrite':
+                        exists, _ = my_plex_file_operation('CHECK', new_path, PLEX_DB_REMOTE_HOST)
+                        if exists:
+                            trashed, _ = my_plex_file_operation('TRASH', new_path, PLEX_DB_REMOTE_HOST)
+                            if not trashed:
+                                print(f"  ✗ ERROR overwrite: failed to trash existing {new_path}", file=sys.stderr)
+                                item_failed = True
+                                break
+
+                    # mkdir -p the destination directory on the Plex host
+                    if PLEX_DB_REMOTE_HOST:
+                        esc_dir = shlex.quote(new_dir)
+                        mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dir}"]
+                        r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
+                        if r.returncode != 0:
+                            print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {new_dir}", file=sys.stderr)
+                            print(f"    stderr: {r.stderr.strip()}")
+                            item_failed = True
+                            break
+                    else:
+                        try:
+                            os.makedirs(new_dir, exist_ok=True)
+                        except OSError as e:
+                            print(f"  ✗ ERROR mkdir local: {new_dir} — {e}", file=sys.stderr)
                             item_failed = True
                             break
 
-                # mkdir -p the destination directory on the Plex host
-                if PLEX_DB_REMOTE_HOST:
-                    esc_dir = shlex.quote(new_dir)
-                    mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dir}"]
-                    r = subprocess.run(mkdir_cmd, capture_output=True, text=True)
-                    if r.returncode != 0:
-                        print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {new_dir}", file=sys.stderr)
-                        print(f"    stderr: {r.stderr.strip()}")
+                    ok, actual = my_plex_file_operation('MOVE', fp, PLEX_DB_REMOTE_HOST, dest_path=new_path)
+                    if not ok:
+                        print(f"  ✗ ERROR move: {fp} → {new_path}", file=sys.stderr)
                         item_failed = True
                         break
-                else:
-                    try:
-                        os.makedirs(new_dir, exist_ok=True)
-                    except OSError as e:
-                        print(f"  ✗ ERROR mkdir local: {new_dir} — {e}", file=sys.stderr)
-                        item_failed = True
-                        break
+                    actual_new = actual or new_path
+                    moved_filepaths.append((fp, actual_new))
+                    print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})")
+                    print(f"          {fp}")
+                    print(f"       →  {actual_new}")
 
-                ok, actual = my_plex_file_operation('MOVE', fp, PLEX_DB_REMOTE_HOST, dest_path=new_path)
-                if not ok:
-                    print(f"  ✗ ERROR move: {fp} → {new_path}", file=sys.stderr)
-                    item_failed = True
-                    break
-                actual_new = actual or new_path
-                moved_filepaths.append((fp, actual_new))
-                print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})")
-                print(f"          {fp}")
-                print(f"       →  {actual_new}")
+                    # Move siblings (.nfo, .srt, etc., same basename prefix) —
+                    # Episode-only path; Movies took the whole-wrapper branch above.
+                    src_dir = os.path.dirname(fp)
+                    base_no_ext = os.path.splitext(fp)[0]
+                    new_base_no_ext = os.path.splitext(actual_new)[0]
+                    okls, listing = my_plex_file_operation('LIST_DIR', src_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
+                    if okls and listing:
+                        for sib in listing:
+                            if sib == fp or sib == actual_new:
+                                continue
+                            if sib.startswith(base_no_ext + '.'):
+                                sib_ext = sib[len(base_no_ext):]
+                                sib_new = new_base_no_ext + sib_ext
+                                ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
+                                if ok_sib:
+                                    print(f"          + sibling: {os.path.basename(sib)} → {os.path.basename(sib_new)}")
+                                    if sib in PLEX_Media.OBJ_BY_FILEPATH:
+                                        PLEX_Media.OBJ_BY_FILEPATH[sib_new] = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
+                                else:
+                                    print(f"          ! sibling move failed: {sib}")
 
-                # Move siblings (.nfo, .srt, etc., same basename prefix) —
-                # Episode-only path; Movies took the whole-wrapper branch above.
-                src_dir = os.path.dirname(fp)
-                base_no_ext = os.path.splitext(fp)[0]
-                new_base_no_ext = os.path.splitext(actual_new)[0]
-                okls, listing = my_plex_file_operation('LIST_DIR', src_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
-                if okls and listing:
-                    for sib in listing:
-                        if sib == fp or sib == actual_new:
-                            continue
-                        if sib.startswith(base_no_ext + '.'):
-                            sib_ext = sib[len(base_no_ext):]
-                            sib_new = new_base_no_ext + sib_ext
-                            ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
-                            if ok_sib:
-                                print(f"          + sibling: {os.path.basename(sib)} → {os.path.basename(sib_new)}")
-                                if sib in PLEX_Media.OBJ_BY_FILEPATH:
-                                    PLEX_Media.OBJ_BY_FILEPATH[sib_new] = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
-                            else:
-                                print(f"          ! sibling move failed: {sib}")
+            if item_failed:
+                n_errors += 1
+                _log_op('error', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='move-failed')
+                continue
 
-        if item_failed:
-            n_errors += 1
-            _log_op('error', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='move-failed')
-            continue
+            # ----- Cache update (cross-library: Plex will assign new ID after scan) -----
+            # Mirrors the existing precedent at line ~6017 for cross-library moves.
+            obj_type_str = type_str
+            for old_fp, _new_fp in moved_filepaths:
+                _unindex_filepath(old_fp, cache_key)
+            if src_lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[src_lib]:
+                try:
+                    PLEX_Media.OBJ_BY_LIBRARY[src_lib][obj_type_str].remove(cache_key)
+                except ValueError:
+                    pass
+            if obj_type_str == 'Movie' and cache_key in PLEX_Media.OBJ_BY_MOVIE:
+                del PLEX_Media.OBJ_BY_MOVIE[cache_key]
+            if cache_key in PLEX_Media.OBJ_BY_ID:
+                del PLEX_Media.OBJ_BY_ID[cache_key]
 
-        # ----- Cache update (cross-library: Plex will assign new ID after scan) -----
-        # Mirrors the existing precedent at line ~6017 for cross-library moves.
-        obj_type_str = type_str
-        for old_fp, _new_fp in moved_filepaths:
-            _unindex_filepath(old_fp, cache_key)
-        if src_lib in PLEX_Media.OBJ_BY_LIBRARY and obj_type_str in PLEX_Media.OBJ_BY_LIBRARY[src_lib]:
-            try:
-                PLEX_Media.OBJ_BY_LIBRARY[src_lib][obj_type_str].remove(cache_key)
-            except ValueError:
-                pass
-        if obj_type_str == 'Movie' and cache_key in PLEX_Media.OBJ_BY_MOVIE:
-            del PLEX_Media.OBJ_BY_MOVIE[cache_key]
-        if cache_key in PLEX_Media.OBJ_BY_ID:
-            del PLEX_Media.OBJ_BY_ID[cache_key]
+            affected_libs.add(src_lib)
+            n_moved += 1
+            # Record the move(s) for the session log — one op per moved file.
+            for _sf, _df in moved_filepaths:
+                _log_op('moved', cache_key, obj, _sf, _df)
 
-        affected_libs.add(src_lib)
-        n_moved += 1
-        # Record the move(s) for the session log — one op per moved file.
-        for _sf, _df in moved_filepaths:
-            _log_op('moved', cache_key, obj, _sf, _df)
+            # v2.69: state file durably records the move so post-cache-refresh
+            # restore can find the new ratingKey via new_filepath.
+            if _state_file_path and moved_filepaths:
+                try:
+                    _st = _move_state_read(_state_file_path) or {}
+                    _st['status'] = 'moved'
+                    _st['moved_at'] = _dtm.now().isoformat(timespec='seconds')
+                    _st['new_filepath'] = moved_filepaths[0][1]
+                    _move_state_write(_st)
+                    _state_files_written.append(_state_file_path)
+                except OSError as _e:
+                    print(f"  ⚠ state-file update failed: {_e}")
 
-        # v2.69: state file durably records the move so post-cache-refresh
-        # restore can find the new ratingKey via new_filepath.
-        if _state_file_path and moved_filepaths:
-            try:
-                _st = _move_state_read(_state_file_path) or {}
-                _st['status'] = 'moved'
-                _st['moved_at'] = _dtm.now().isoformat(timespec='seconds')
-                _st['new_filepath'] = moved_filepaths[0][1]
-                _move_state_write(_st)
-                _state_files_written.append(_state_file_path)
-            except OSError as _e:
-                print(f"  ⚠ state-file update failed: {_e}")
-
-    # ----- Trigger Plex library scans -----
-    if n_moved > 0:
-        print()
-        print(f"Triggering Plex library scans on: {', '.join(sorted(affected_libs))}")
-        try:
-            plex = ensure_plex_api()
-            api_libs = {lib.title: lib for lib in plex.library.sections()}
-            for libname in sorted(affected_libs):
-                if libname in api_libs:
-                    try:
-                        api_libs[libname].update()
-                        print(f"  ✓ Scan triggered: {libname}")
-                    except PLEX_ERRORS as e:
-                        print(f"  ! Could not trigger scan for {libname}: {e}")
-                else:
-                    print(f"  ! Library not found in Plex API: {libname}")
-        except PLEX_ERRORS as e:
-            print(f"  ! Could not connect to Plex API to trigger scans: {e}")
-        if not READ_ONLY_MODE:
-            update_and_save_cache(CACHE)
-
-    print()
-    print("=" * 76)
-    print(f"SUMMARY  --mv  →  {dest_lib}")
-    print(f"  moved   : {n_moved} item(s)")
-    print(f"  skipped : {n_skipped}")
-    print(f"  errors  : {n_errors}")
-    # v2.69: per CACHE INTEGRITY rule — refresh my-plex cache in-process
-    # so the operator never has to run --update-cache after this command.
-    # Plex assigns NEW ratingKeys for cross-library moves (the media_part_id
-    # changes), so an incremental --update-cache picks up the new entries
-    # AND adopts the new keys.  update_cache_for_library delegates to
-    # subprocess `my-plex --update-cache` + pickle reload (per 3a446fb).
-    if n_moved > 0 and not dry_run and not READ_ONLY_MODE:
-        print()
-        print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
-        update_cache_for_library(None)
-
-        # v2.69: restore state on every just-moved item.  Pending state files
-        # written this run (status='moved') now resolve to a new ratingKey
-        # via the refreshed cache's obj_by_filepath index.
-        if _state_files_written:
+        # ----- Trigger Plex library scans -----
+        if n_moved > 0:
             print()
-            print(f"  state-preservation: restoring state on {len(_state_files_written)} moved item(s)…")
-            nr, nf = _replay_pending_move_state(_plex_for_snapshot, quiet=False)
-            print(f"  state-preservation: {nr} restored, {nf} failed")
-    # v2.18: write session log to /tmp/my-plex.move-log.<UTC-ISO>.json so
-    # the user can audit history of cross-library moves later.
-    if _move_log['ops']:
-        try:
-            import json as _json
-            _move_log['finished_at'] = _dtm.now().isoformat(timespec='seconds')
-            _move_log['n_moved'] = n_moved
-            _move_log['n_skipped'] = n_skipped
-            _move_log['n_errors'] = n_errors
-            _ts = _dtm.now().strftime('%Y-%m-%dT%H-%M-%S')
-            _path = f'/tmp/my-plex.move-log.{_ts}.json'
-            with open(_path, 'w') as _f:
-                _json.dump(_move_log, _f, indent=2, default=str)
-            print(f"  log     : {_path}")
-        except OSError as _e:
-            print(f"  log     : (failed to write — {_e})")
-    print("=" * 76)
+            print(f"Triggering Plex library scans on: {', '.join(sorted(affected_libs))}")
+            try:
+                plex = ensure_plex_api()
+                api_libs = {lib.title: lib for lib in plex.library.sections()}
+                for libname in sorted(affected_libs):
+                    if libname in api_libs:
+                        try:
+                            api_libs[libname].update()
+                            print(f"  ✓ Scan triggered: {libname}")
+                        except PLEX_ERRORS as e:
+                            print(f"  ! Could not trigger scan for {libname}: {e}")
+                    else:
+                        print(f"  ! Library not found in Plex API: {libname}")
+            except PLEX_ERRORS as e:
+                print(f"  ! Could not connect to Plex API to trigger scans: {e}")
+            if not READ_ONLY_MODE:
+                update_and_save_cache(CACHE)
+
+        print()
+        print("=" * 76)
+        print(f"SUMMARY  --mv  →  {dest_lib}")
+        print(f"  moved   : {n_moved} item(s)")
+        print(f"  skipped : {n_skipped}")
+        print(f"  errors  : {n_errors}")
+        # v2.69: per CACHE INTEGRITY rule — refresh my-plex cache in-process
+        # so the operator never has to run --update-cache after this command.
+        # Plex assigns NEW ratingKeys for cross-library moves (the media_part_id
+        # changes), so an incremental --update-cache picks up the new entries
+        # AND adopts the new keys.  update_cache_for_library delegates to
+        # subprocess `my-plex --update-cache` + pickle reload (per 3a446fb).
+        if n_moved > 0 and not dry_run and not READ_ONLY_MODE:
+            print()
+            print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
+            update_cache_for_library(None)
+
+            # v2.69: restore state on every just-moved item.  Pending state files
+            # written this run (status='moved') now resolve to a new ratingKey
+            # via the refreshed cache's obj_by_filepath index.
+            if _state_files_written:
+                print()
+                print(f"  state-preservation: restoring state on {len(_state_files_written)} moved item(s)…")
+                nr, nf = _replay_pending_move_state(_plex_for_snapshot, quiet=False)
+                print(f"  state-preservation: {nr} restored, {nf} failed")
+        # v2.18: write session log to /tmp/my-plex.move-log.<UTC-ISO>.json so
+        # the user can audit history of cross-library moves later.
+        if _move_log['ops']:
+            try:
+                import json as _json
+                _move_log['finished_at'] = _dtm.now().isoformat(timespec='seconds')
+                _move_log['n_moved'] = n_moved
+                _move_log['n_skipped'] = n_skipped
+                _move_log['n_errors'] = n_errors
+                _ts = _dtm.now().strftime('%Y-%m-%dT%H-%M-%S')
+                _path = f'/tmp/my-plex.move-log.{_ts}.json'
+                with open(_path, 'w') as _f:
+                    _json.dump(_move_log, _f, indent=2, default=str)
+                print(f"  log     : {_path}")
+            except OSError as _e:
+                print(f"  log     : (failed to write — {_e})")
+        print("=" * 76)
+    if stopped_by is None and stop_requested():
+        stopped_by = KeyboardInterrupt()
+    if stopped_by is not None:
+        wizard_stopped("00197", stopped_by, "--mv-to",
+                       f"the {n_moved} move(s) done are saved and logged, the items after them not moved")
     return (n_moved, n_skipped, n_errors)
 
 
@@ -41948,114 +42047,118 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
     print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
     if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
-        return (0, 0, len(plan))
-    outcomes = result.stdout.splitlines()
-    n_moved = sum(1 for ln in outcomes if ln.strip() == 'MOVED')
-    n_errors = len(plan) - n_moved
-    print(f">>> Bulk done: {n_moved} moved, {n_errors} failed.")
-    if n_errors and result.stderr:
-        print(f"    stderr: {result.stderr.strip()[:1000]}")
+    with ctrl_c_stops_between_items():
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, start_new_session=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
+            return (0, 0, len(plan))
+        outcomes = result.stdout.splitlines()
+        n_moved = sum(1 for ln in outcomes if ln.strip() == 'MOVED')
+        n_errors = len(plan) - n_moved
+        print(f">>> Bulk done: {n_moved} moved, {n_errors} failed.")
+        if n_errors and result.stderr:
+            print(f"    stderr: {result.stderr.strip()[:1000]}")
 
-    # Phase 5: cache invalidation.  Plex assigns NEW IDs on cross-library
-    # re-scan; remove the OLD cache entries so --update-cache cleanly picks
-    # up the destinations.  Pair each plan entry with its outcome line.
-    folders: dict[str, set[str]] = {}   # per library, the folders the moves changed
-    moved_keys: list[str] = []
-    for (key, obj, src, dst, sw, dw, _ri), outcome in zip(plan, outcomes):
-        if outcome.strip() != 'MOVED':
-            continue
-        moved_keys.append(key)
-        _note_moved(folders, src, sw, dw, dst)
-        # Drop old cache entries (filepath / library / id / movie indices).
-        if src in PLEX_Media.OBJ_BY_LIBRARY and 'Movie' in PLEX_Media.OBJ_BY_LIBRARY[src]:
-            try: PLEX_Media.OBJ_BY_LIBRARY[src]['Movie'].remove(key)
-            except ValueError: pass
-        _files: dict[str, FileEntry] | dict[str, _FolderFileEntry] = obj.get('files') or {}
-        for _v, _fi in _files.items():
-            fp = _fi.get('filepath')
-            if fp:
-                _unindex_filepath(fp, key)
-        if key in PLEX_Media.OBJ_BY_MOVIE: del PLEX_Media.OBJ_BY_MOVIE[key]
-        if key in PLEX_Media.OBJ_BY_ID:    del PLEX_Media.OBJ_BY_ID[key]
-    if moved_keys and not READ_ONLY_MODE:
-        update_and_save_cache(CACHE)
-
-    # v2.69: mark each successfully-moved item's state file as 'moved'
-    # so the post-cache-refresh restore can resolve to the new ratingKey.
-    if _state_files_written and not READ_ONLY_MODE:
-        _state_by_key = {entry[1]: entry for entry in _state_files_written}
-        for (key, _obj, _src, _dst, _sw, _dw, _ri), outcome in zip(plan, outcomes):
+        # Phase 5: cache invalidation.  Plex assigns NEW IDs on cross-library
+        # re-scan; remove the OLD cache entries so --update-cache cleanly picks
+        # up the destinations.  Pair each plan entry with its outcome line.
+        folders: dict[str, set[str]] = {}   # per library, the folders the moves changed
+        moved_keys: list[str] = []
+        for (key, obj, src, dst, sw, dw, _ri), outcome in zip(plan, outcomes):
             if outcome.strip() != 'MOVED':
                 continue
-            _entry = _state_by_key.get(key)
-            if not _entry:
-                continue
-            _path, _, _, _new_fp_planned = _entry
-            try:
-                _st = _move_state_read(_path) or {}
-                _st['status'] = 'moved'
-                _st['moved_at'] = _dtm.now().isoformat(timespec='seconds')
-                # `_dw` (= _new_fp_planned) is the destination WRAPPER (a
-                # directory).  The actual video filepath inside the new
-                # wrapper is computed from the original video filepath
-                # (obj['file']) by replacing the src-wrapper prefix.
-                _src_wrap = _entry[2]
-                _real_old_fp = _obj.get('file') or ''
-                if _real_old_fp and _src_wrap and _real_old_fp.startswith(_src_wrap + '/'):
-                    _st['new_filepath'] = _new_fp_planned + _real_old_fp[len(_src_wrap):]
-                else:
-                    _st['new_filepath'] = _new_fp_planned   # prefix-scan fallback
-                _move_state_write(_st)
-            except OSError as _e:
-                print(f"  ⚠ state-file update {key}: {_e}")
+            moved_keys.append(key)
+            _note_moved(folders, src, sw, dw, dst)
+            # Drop old cache entries (filepath / library / id / movie indices).
+            if src in PLEX_Media.OBJ_BY_LIBRARY and 'Movie' in PLEX_Media.OBJ_BY_LIBRARY[src]:
+                try: PLEX_Media.OBJ_BY_LIBRARY[src]['Movie'].remove(key)
+                except ValueError: pass
+            _files: dict[str, FileEntry] | dict[str, _FolderFileEntry] = obj.get('files') or {}
+            for _v, _fi in _files.items():
+                fp = _fi.get('filepath')
+                if fp:
+                    _unindex_filepath(fp, key)
+            if key in PLEX_Media.OBJ_BY_MOVIE: del PLEX_Media.OBJ_BY_MOVIE[key]
+            if key in PLEX_Media.OBJ_BY_ID:    del PLEX_Media.OBJ_BY_ID[key]
+        if moved_keys and not READ_ONLY_MODE:
+            update_and_save_cache(CACHE)
 
-    # Phase 6: Plex scans each folder a move changed.
-    _rescan_folders(folders)
+        # v2.69: mark each successfully-moved item's state file as 'moved'
+        # so the post-cache-refresh restore can resolve to the new ratingKey.
+        if _state_files_written and not READ_ONLY_MODE:
+            _state_by_key = {entry[1]: entry for entry in _state_files_written}
+            for (key, _obj, _src, _dst, _sw, _dw, _ri), outcome in zip(plan, outcomes):
+                if outcome.strip() != 'MOVED':
+                    continue
+                _entry = _state_by_key.get(key)
+                if not _entry:
+                    continue
+                _path, _, _, _new_fp_planned = _entry
+                try:
+                    _st = _move_state_read(_path) or {}
+                    _st['status'] = 'moved'
+                    _st['moved_at'] = _dtm.now().isoformat(timespec='seconds')
+                    # `_dw` (= _new_fp_planned) is the destination WRAPPER (a
+                    # directory).  The actual video filepath inside the new
+                    # wrapper is computed from the original video filepath
+                    # (obj['file']) by replacing the src-wrapper prefix.
+                    _src_wrap = _entry[2]
+                    _real_old_fp = _obj.get('file') or ''
+                    if _real_old_fp and _src_wrap and _real_old_fp.startswith(_src_wrap + '/'):
+                        _st['new_filepath'] = _new_fp_planned + _real_old_fp[len(_src_wrap):]
+                    else:
+                        _st['new_filepath'] = _new_fp_planned   # prefix-scan fallback
+                    _move_state_write(_st)
+                except OSError as _e:
+                    print(f"  ⚠ state-file update {key}: {_e}")
 
-    # v2.69: refresh cache in-process (CACHE INTEGRITY rule) so new
-    # ratingKeys land in the cache, then drain pending state files so
-    # Playlists/Collections/Labels are restored on the new keys.
-    if moved_keys and not dry_run and not READ_ONLY_MODE:
-        print()
-        print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
-        update_cache_for_library(None)
-        if _state_files_written:
+        # Phase 6: Plex scans each folder a move changed.
+        _rescan_folders(folders)
+
+        # v2.69: refresh cache in-process (CACHE INTEGRITY rule) so new
+        # ratingKeys land in the cache, then drain pending state files so
+        # Playlists/Collections/Labels are restored on the new keys.
+        if moved_keys and not dry_run and not READ_ONLY_MODE:
             print()
-            print(f"  state-preservation: restoring state on {len(_state_files_written)} moved item(s)…")
-            nr, nf = _replay_pending_move_state(_plex_for_snapshot, quiet=False)
-            print(f"  state-preservation: {nr} restored, {nf} failed")
+            print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
+            update_cache_for_library(None)
+            if _state_files_written:
+                print()
+                print(f"  state-preservation: restoring state on {len(_state_files_written)} moved item(s)…")
+                nr, nf = _replay_pending_move_state(_plex_for_snapshot, quiet=False)
+                print(f"  state-preservation: {nr} restored, {nf} failed")
 
-    # Phase 7: JSON session log.
-    try:
-        import json as _json
-        from datetime import datetime as _dtm
-        _path = f"/tmp/my-plex.sort-new.{_dtm.now().strftime('%Y-%m-%dT%H-%M-%S')}.json"
-        # Any: the session log's JSON payload
-        _log: dict[str, Any] = {
-            'started_at': _dtm.now().isoformat(timespec='seconds'),
-            'routes': routes,
-            'ops': [],
-        }
-        for (key, obj, src, dst, sw, dw, ri), outcome in zip(plan, outcomes):
-            _log['ops'].append({
-                'key': key, 'type': obj.get('type', ''), 'title': obj.get('title', ''),
-                'src_lib': src, 'dst_lib': dst, 'rule_idx': ri,
-                'src': sw, 'dst': dw, 'status': outcome.strip().lower() or 'unknown',
-            })
-        with open(_path, 'w') as _f:
-            _json.dump(_log, _f, indent=2, default=str)
-        print(f"  log     : {_path}")
-    except OSError as _e:
-        print(f"  log     : (failed to write — {_e})")
+        # Phase 7: JSON session log.
+        try:
+            import json as _json
+            from datetime import datetime as _dtm
+            _path = f"/tmp/my-plex.sort-new.{_dtm.now().strftime('%Y-%m-%dT%H-%M-%S')}.json"
+            # Any: the session log's JSON payload
+            _log: dict[str, Any] = {
+                'started_at': _dtm.now().isoformat(timespec='seconds'),
+                'routes': routes,
+                'ops': [],
+            }
+            for (key, obj, src, dst, sw, dw, ri), outcome in zip(plan, outcomes):
+                _log['ops'].append({
+                    'key': key, 'type': obj.get('type', ''), 'title': obj.get('title', ''),
+                    'src_lib': src, 'dst_lib': dst, 'rule_idx': ri,
+                    'src': sw, 'dst': dw, 'status': outcome.strip().lower() or 'unknown',
+                })
+            with open(_path, 'w') as _f:
+                _json.dump(_log, _f, indent=2, default=str)
+            print(f"  log     : {_path}")
+        except OSError as _e:
+            print(f"  log     : (failed to write — {_e})")
 
-    print(f"\n{'='*76}\n--sort-new MOVIE ROUTING SUMMARY")
-    print(f"  moved   : {n_moved}")
-    print(f"  errors  : {n_errors}")
-    print(f"{'='*76}")
+        print(f"\n{'='*76}\n--sort-new MOVIE ROUTING SUMMARY")
+        print(f"  moved   : {n_moved}")
+        print(f"  errors  : {n_errors}")
+        print(f"{'='*76}")
+    if stop_requested():
+        ctrl_c_stopped("--sort-new",
+                       f"the {n_moved} move(s) done are saved and logged")
     return (n_moved, 0, n_errors)
 
 
@@ -42231,7 +42334,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
                 [*_ssh_args(remote_host),
                  f'mkdir -p {escaped_dir} && mv -n {escaped_src} {escaped_dst} '
                  f'&& [ ! -e {escaped_src} ] && echo MOVED || echo FAILED'],
-                capture_output=True, text=True)
+                capture_output=True, text=True, start_new_session=True)
             return result.returncode == 0 and result.stdout.strip() == 'MOVED'
         try:
             os.makedirs(dest_dir, exist_ok=True)
@@ -42301,7 +42404,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
                     escaped_dir = shlex.quote(empty_dir)
                     subprocess.run([*_ssh_args(remote_host),
                                     f'rmdir {escaped_dir} 2>/dev/null'],
-                                   capture_output=True, text=True)
+                                   capture_output=True, text=True, start_new_session=True)
                 else:
                     try:
                         os.rmdir(empty_dir)
@@ -42528,7 +42631,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         escaped_parent = shlex.quote(parent)
                         subprocess.run([*_ssh_args(remote_host),
                                         f'rmdir {escaped_parent} 2>/dev/null'],
-                                       capture_output=True, text=True)
+                                       capture_output=True, text=True, start_new_session=True)
             # Persist the redo action via _write_resolve_log so every
             # mutating --resolve-style operation leaves an audit trail.
             if not dry_run and unsort_planned:
@@ -42643,7 +42746,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             """
             escaped_dir = shlex.quote(target_dir_server)
             mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
-            result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
+            result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
                 _nonfatal_err("00200", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
@@ -42689,7 +42792,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                 for tp in touch_paths:
                     escaped_tp = shlex.quote(tp)
                     touch_cmd = [*_ssh_args(remote_host), f": > {escaped_tp}"]
-                    tr = subprocess.run(touch_cmd, capture_output=True, text=True)
+                    tr = subprocess.run(touch_cmd, capture_output=True, text=True, start_new_session=True)
                     if tr.returncode == 0:
                         print(f"      · touch placeholder: {os.path.basename(tp)}")
                     else:
@@ -43163,7 +43266,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         target_dir_server = os.path.join(scan_dir_server, dir_name)
                         escaped_dir = shlex.quote(target_dir_server)
                         mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
-                        result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
+                        result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
                         if result.returncode != 0:
                             _nonfatal_err("00204", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
                             movie_failed += 1
@@ -43192,7 +43295,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                         continue
                                     escaped_tp = shlex.quote(src_path)
                                     touch_cmd = [*_ssh_args(remote_host), f": > {escaped_tp}"]
-                                    tr = subprocess.run(touch_cmd, capture_output=True, text=True)
+                                    tr = subprocess.run(touch_cmd, capture_output=True, text=True, start_new_session=True)
                                     if tr.returncode == 0:
                                         print(f"      · touch placeholder: {os.path.basename(src_path)}")
                                     else:
@@ -45087,10 +45190,12 @@ def verify_cache() -> None:
                 print(f"  Cache is consistent and up to date.")
                 print(f"  All timestamps are properly synchronized (CACHE >= PLEX).")
 
-    except (KeyboardInterrupt, BrokenPipeError):
-        # User pressed Ctrl+C - exit gracefully without showing inconsistency summary
-        print("\n\n⚠ Verification interrupted by user", file=sys.stderr)
-        print("(Results shown above may be incomplete)\n")
+    except KeyboardInterrupt:
+        # Ctrl-C: no inconsistency summary, and an interrupted run, not a finished one.
+        print("\nmy-plex: interrupted (Ctrl-C) -- --verify-cache: the libraries after this one "
+              "not checked; the cache is untouched.", file=sys.stderr)
+        sys.exit(130)
+    except BrokenPipeError:
         return
     except PLEX_ERRORS as e:
         print(f"\n✗ Error during verification: {e}", file=sys.stderr)
@@ -48697,10 +48802,11 @@ def run() -> None:
         else:
             main()
     except KeyboardInterrupt:
-        # The BACKSTOP only: _graceful_shutdown_handler takes SIGINT from the
-        # moment it is registered, so this catches an interrupt in the window
-        # before that -- the venv re-exec, the config load, the completion
-        # install.  Same answer either way: no traceback, and 130.
+        # Every Ctrl-C no command's own stop path took: one that came before
+        # _graceful_shutdown_handler was registered (the venv re-exec, the
+        # config load), and every one it raised in a command that saves
+        # nothing on the way out.  A writing command stops through
+        # wizard_stopped instead, after saving what it did.  No traceback, 130.
         print("\nmy-plex: interrupted (Ctrl-C) -- nothing after this point ran.\n"
               "  What was already written stays, and is complete: the cache and the\n"
               "  resume checkpoint are both written whole or not at all.", file=sys.stderr)
