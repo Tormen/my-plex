@@ -14298,7 +14298,7 @@ class TestLabelTargetIsMedia(unittest.TestCase):
 class TestDuplicateResolverAutoTrash(unittest.TestCase):
     """--duplicates --resolve with AUTO_TRASH_DUPLICATES queues a byte-
     identical pair without asking.  When every pending operation came from
-    there, the final 'Q' (quit, applying them) read remote_host, which only an operation
+    there, the final 'q' (quit, applying them) read remote_host, which only an operation
     run by hand binds, and the resolver died with UnboundLocalError instead
     of applying them."""
 
@@ -14323,7 +14323,7 @@ class TestDuplicateResolverAutoTrash(unittest.TestCase):
              mock.patch.object(mp, 'determine_remote_host', return_value=(None, True, '/lib/a/film.mkv')), \
              mock.patch.object(mp, 'apply_pending_operations', side_effect=_apply), \
              mock.patch.object(mp, '_write_resolve_log', return_value=None), \
-             mock.patch.object(mp, 'ask_key', return_value='Q'), \
+             mock.patch.object(mp, 'ask_key', return_value='q'), \
              contextlib.redirect_stdout(io.StringIO()):
             media._resolve_duplicates_interactively([('movie:film:2023', ['Movie:1', 'Movie:2'])])
         self.assertEqual(len(applied), 1)
@@ -14331,8 +14331,8 @@ class TestDuplicateResolverAutoTrash(unittest.TestCase):
 
 class TestKeyPrompts(unittest.TestCase):
     """Every key prompt is my_term.Prompt (py/my-term), with the house keys:
-    s skip, u undo, A apply and continue, Q quit applying what is pending,
-    C cancel -- asking first when something would be discarded.  Input that
+    s skip, u undo, A apply and continue, q quit applying what is pending,
+    Q cancel -- asking first when something would be discarded.  Input that
     is no terminal answers one key per line, as a pipe or a test gives it."""
 
     def setUp(self):
@@ -14362,31 +14362,92 @@ class TestKeyPrompts(unittest.TestCase):
         with self.assertRaises(EOFError):
             self._answer("", lambda: self.mp.confirmed("Go?"))
 
-    def test_nothing_to_discard_quits_without_asking(self):
-        """C with nothing pending quits at once: no line is read (an empty
-        input would raise EOFError if one were)."""
-        self.assertIs(self._answer("", lambda: self.mp.discard_confirmed(0))[0], True)
+    def test_nothing_to_discard_cancels_without_asking(self):
+        """Q with nothing pending cancels at once: no second line is read (an
+        empty rest would raise EOFError if one were)."""
+        got, _out = self._answer("Q\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 0))
+        self.assertEqual(got, 'Q')
 
     def test_discarding_asks_with_the_count(self):
-        got, out = self._answer("n\n", lambda: self.mp.discard_confirmed(2))
-        self.assertIs(got, False)
+        got, out = self._answer("Q\nn\nq\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 2))
+        self.assertEqual(got, 'q')
         self.assertIn("discard 2 changes and quit?", out)
-        self.assertIs(self._answer("y\n", lambda: self.mp.discard_confirmed(2))[0], True)
+        got, _out = self._answer("Q\ny\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 2))
+        self.assertEqual(got, 'Q')
 
-    def test_audio_language_q_applies_and_c_discards(self):
+    def test_c_is_no_key_any_more(self):
+        """The house keys dropped C: Q cancels.  A prompt still offering C
+        is refused by my_term (no shared label for it)."""
+        with self.assertRaises(ValueError):
+            self._answer("q\n", lambda: self.mp.ask_key("Go?", ['q', 'C']))
+
+    # --no-audio-language --resolve, one key per line on stdin
+    def _audio(self, lines: str, ask_key: 'Callable[..., str] | None' = None) -> 'tuple[list[Any], str, int | str | None]':
+        """Run the wizard on one movie whose library auto-resolves 'en' --
+        the real case of rollout step 06407c (Movie:125198 in a library
+        whose language is English): no language is asked, only the end
+        prompt.  Returns (the operations applied, stdout, the exit code;
+        None when it returned)."""
         from unittest import mock
-        applied: list[object] = []
-        ops: list[Any] = [{'key': 'Movie:1'}]
+        media: Any = self.mp.PLEX_Media
+        saved = (media.OBJ_BY_ID, self.mp.AUTO_RESOLVE_AUDIO_LANGUAGE_BY_LIBRARY, self.mp.DISK_PLEX_MAP)
+        self.addCleanup(lambda: (setattr(media, 'OBJ_BY_ID', saved[0]),
+                                 setattr(self.mp, 'AUTO_RESOLVE_AUDIO_LANGUAGE_BY_LIBRARY', saved[1]),
+                                 setattr(self.mp, 'DISK_PLEX_MAP', saved[2])))
+        path = '/lib/library1/film (2026)/film.2026.mp4'
+        media.OBJ_BY_ID = {'Movie:1': _make_movie(1, 'Film', path)}
+        media.OBJ_BY_ID['Movie:1']['library'] = 'library1'
+        self.mp.AUTO_RESOLVE_AUDIO_LANGUAGE_BY_LIBRARY = [('library1', 'en')]
+        self.mp.DISK_PLEX_MAP = None
+        applied: list[Any] = []
 
-        def _apply(o: list[object], _log: object) -> None:
-            applied.extend(o)
+        def _apply(ops: list[Any], _log: object) -> None:
+            applied.extend(ops)
 
-        with mock.patch.object(self.mp, '_apply_audio_language_operations', side_effect=_apply):
-            _got, out_q = self._answer("", lambda: self.mp._quit_audio_language('Q', ops, {}))
-            _got, out_c = self._answer("", lambda: self.mp._quit_audio_language('C', ops, {}))
-        self.assertEqual(applied, ops)
-        self.assertIn("Discarded 1 pending operation(s).", out_c)
-        self.assertNotIn("Discarded", out_q)
+        patches = [mock.patch.object(self.mp, '_detect_container_tool', return_value=('mp4box', 'mp4')),
+                   mock.patch.object(self.mp, 'determine_remote_host', return_value=(None, True, path)),
+                   mock.patch.object(self.mp, '_apply_audio_language_operations', side_effect=_apply)]
+        if ask_key is not None:
+            patches.append(mock.patch.object(self.mp, 'ask_key', side_effect=ask_key))
+        code: 'int | str | None' = None
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                _got, out = self._answer(lines, lambda: self.mp.resolve_no_audio_language(['Movie:1'], argparse.Namespace()))
+            except SystemExit as e:
+                code, out = e.code, ''
+        return applied, out, code
+
+    def test_audio_language_q_applies_the_auto_resolved_tag(self):
+        """Step 06407c: the library resolved 'eng', the end prompt asked, and
+        nothing was applied.  q applies it."""
+        applied, out, code = self._audio("q\n")
+        self.assertIsNone(code)
+        self.assertEqual([op['lang_code_3'] for op in applied], ['eng'], out[-900:])
+        self.assertIn("q applies them and quits, Q discards them", out)
+
+    def test_audio_language_cap_q_discards_after_asking(self):
+        applied, out, code = self._audio("Q\ny\n")
+        self.assertIsNone(code)
+        self.assertEqual(applied, [], out[-900:])
+        self.assertIn("discard 1 change and quit?", out)
+        self.assertIn("Discarded 1 pending operation(s).", out)
+
+    def test_audio_language_ctrl_c_exits_130_applying_nothing(self):
+        """It printed 'Interrupted. No operations applied.' and exited 0, so
+        the step ran on and only its check saw the tag was missing."""
+        def _interrupt(*_a: object, **_k: object) -> str:
+            raise KeyboardInterrupt
+        applied, _out, code = self._audio("", ask_key=_interrupt)
+        self.assertEqual(code, 130)
+        self.assertEqual(applied, [])
+
+    def test_audio_language_end_of_input_exits_non_zero_applying_nothing(self):
+        applied, _out, code = self._audio("")
+        self.assertEqual(code, 1)
+        self.assertEqual(applied, [])
 
     # --duplicates --resolve, one key per line on stdin
     def _resolve(self, lines: str, pairs: int = 1) -> 'tuple[list[object], str]':
@@ -14421,19 +14482,19 @@ class TestKeyPrompts(unittest.TestCase):
         return applied, out
 
     def test_duplicates_q_applies_the_pending_actions(self):
-        """3 trashes [1] (pending); at the end Q applies it."""
-        applied, out = self._resolve("3\nQ\n")
+        """3 trashes [1] (pending); at the end q applies it."""
+        applied, out = self._resolve("3\nq\n")
         self.assertEqual(len(applied), 1, out[-900:])
         self.assertIn("All 1 operation(s) successfully applied", out)
 
-    def test_duplicates_c_discards_after_asking(self):
-        applied, out = self._resolve("3\nC\ny\n")
+    def test_duplicates_cap_q_discards_after_asking(self):
+        applied, out = self._resolve("3\nQ\ny\n")
         self.assertEqual(applied, [], out[-900:])
-        self.assertIn("discard 1 changes and quit?", out)
+        self.assertIn("discard 1 change and quit?", out)
         self.assertIn("1 pending operation(s) were NOT applied", out)
 
-    def test_duplicates_c_declined_asks_again(self):
-        applied, out = self._resolve("3\nC\nn\nQ\n")
+    def test_duplicates_cap_q_declined_asks_again(self):
+        applied, out = self._resolve("3\nQ\nn\nq\n")
         self.assertEqual(len(applied), 1, out[-900:])
 
     def test_duplicates_a_applies_and_stays_on_the_pair(self):
@@ -22403,7 +22464,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00084 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00085 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
@@ -22696,7 +22757,7 @@ class TestSortToken(unittest.TestCase):
     def test_an_unknown_field_is_an_error_naming_the_fields(self):
         r, out = self._run('genre:romance', 'sort:colour')
         self.assertNotEqual(r.returncode, 0, out)
-        self.assertIn("ERROR 00114 [1]: sort:colour: no field 'colour'", out)
+        self.assertIn("ERROR 00115 [1]: sort:colour: no field 'colour'", out)
         self.assertIn('rating', out)
 
     def test_help_scope_names_the_sort_token(self):

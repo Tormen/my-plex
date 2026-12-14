@@ -39,7 +39,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Callable, Final, Literal, Mapping, Sequence, TextIO
 
-VERSION: Final = "1.12"
+VERSION: Final = "1.13"
 NAME: Final = "my_term"
 
 Kind = Literal["iterm2", "shellfish", "other"]
@@ -55,8 +55,11 @@ DSR_ANSWER: Final = re.compile(rb"\x1b\[([0-9]+);([0-9]+)R")
 # ⚠️ between two cursor reports, then wiped: the cursor saved before it put back, the line cleared from there
 EMOJI_MEASURE: Final = b"\x1b7" + DSR + "⚠️".encode() + DSR + b"\x1b8\x1b[K"
 CELL_SIZE_ANSWER: Final = re.compile(rb"\x1b\[6;([0-9]+);([0-9]+)t")
-# any of the answers above: a CSI ending R, c or t (no key a terminal sends ends so), or a DCS
-REPLY: Final = re.compile(rb"\x1b\[[?>]?[0-9;]*[Rct]|\x1bP[^\x1b]*\x1b\\")
+# after ESC, what opens a control string -- APC, DCS, OSC, PM, SOS -- which ends at ST (ESC \), an OSC also at BEL:
+# a terminal's answer (iTerm2 answers a picture ESC _Gi=0;OK ESC \ although asked not to), never a key
+STRING_INTRO: Final = "_P]^X"
+# any of the answers above: a CSI ending R, c or t (no key a terminal sends ends so), or a control string
+REPLY: Final = re.compile(rb"\x1b\[[?>]?[0-9;]*[Rct]|\x1b[_P^X][^\x1b]*\x1b\\|\x1b\][^\x1b\x07]*(?:\x1b\\|\x07)")
 TYPED_AHEAD: Final = bytearray()        # input that came while ask() waited for a reply: Prompt reads it first
 TMUX_CELL_SIZE: Final = "#{window_cell_height}\t#{window_cell_width}"
 TMUX_WHO: Final = "#{client_termtype}\t#{allow-passthrough}"
@@ -137,6 +140,16 @@ def kind_of(answer: str) -> Kind:
     if "shellfish" in low:
         return "shellfish"
     return "other"
+
+
+def string_opens(seq: str) -> bool:
+    """SEQ, input since an ESC, opens a control string (STRING_INTRO)."""
+    return len(seq) >= 2 and seq[0] == "\x1b" and seq[1] in STRING_INTRO
+
+
+def string_done(seq: str) -> bool:
+    """SEQ, a control string from its ESC, is whole: it ends at ST, an OSC also at BEL."""
+    return len(seq) >= 4 and seq.endswith("\x1b\\") or seq[1:2] == "]" and seq.endswith("\x07")
 
 
 def run_cmd(words: Sequence[str]) -> str:
@@ -248,10 +261,12 @@ KEY_END: Final = "↘"
 KEY_LABELS: Final[Mapping[str, str]] = {
     "y": "yes", "n": "no", "o": "ok", "w": "write", "?": "unclear",
     "s": "skip", "@": "later or agent", "u": "undo", "e": "edit",
-    "v": "view", "c": "cycle", "C": "cancel", "Q": "quit", "A": "apply",
+    "v": "view", "c": "cycle", "q": "quit", "Q": "cancel", "A": "apply",
     KEY_ESC: "back",
 }
 KEY_RESIZED: Final = "\x00resize"
+KEY_WAKE: Final = "\x00wake"         # read(wake=FD): FD became readable, its bytes left to the caller
+WOKE: Final = b"\x00wake"            # Prompt._byte for KEY_WAKE: longer than any byte it reads
 ESC_WAIT: Final = 0.05                  # seconds after a lone ESC with nothing behind it: the Esc key itself
 SEQUENCES: Final[Mapping[bytes, str]] = {
     b"\x1b[A": "↑", b"\x1b[B": "↓", b"\x1b[C": "→", b"\x1b[D": "←",
@@ -312,6 +327,17 @@ class Prompt:
     input raise EOFError. CHOSEN, a visible key drawn alone, is the key
     chosen before: its letter inside its brackets is drawn green.
 
+    q quits applying what is pending, Q cancels: quits with nothing of it
+    applied. DISCARDS, the number of changes Q would throw away: when it
+    is more than none, Q asks 'are you sure' first; n goes on reading.
+
+    WRITE, for a prompt that takes words: w is offered with its shared
+    label, [w]rite, and opens edit() as WRITE says -- my own editor, or
+    WRITE.editor -- pictures pasted in. read() returns w once something
+    was written, the text and its images in WRITTEN; thrown away or
+    empty, the key line is drawn again. Input that is no terminal: the
+    rest of w's line is the text. Without WRITE, w is a key like any.
+
     It reads STDIN and draws on STDOUT, text streams -- sys.stdin and
     sys.stdout as they are at each call, unless given -- so the key line
     lands in order with the tool's own lines on that stream, and a stream a
@@ -321,10 +347,14 @@ class Prompt:
     def __init__(self, keys: Sequence[str], labels: Mapping[str, str] | None = None,
                  stdin: TextIO | None = None, stdout: TextIO | None = None, *, mark: Mapping[str, str] | None = None,
                  quiet: Sequence[str] = (), style: str = "", width: int | None = None,
-                 wrap_before: str = "", indent: int = 0, submenu: bool = False, chosen: str = "") -> None:
+                 wrap_before: str = "", indent: int = 0, submenu: bool = False, chosen: str = "",
+                 discards: Callable[[], int] | None = None, write: Write | None = None) -> None:
         extra = {} if labels is None else dict(labels)
         marks = {} if mark is None else dict(mark)
-        keys = (*keys, KEY_ESC) if submenu and KEY_ESC not in keys else tuple(keys)
+        if write is not None and "w" in extra:
+            raise ValueError("write= offers w with its shared label")
+        keys = (*keys, "w") if write is not None and "w" not in keys else tuple(keys)
+        keys = (*keys, KEY_ESC) if submenu and KEY_ESC not in keys else keys
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("keys must be nonempty and unique")
         if any(len(k) != 1 or not k.isprintable() for k in keys):
@@ -374,6 +404,38 @@ class Prompt:
         self.style, self.width, self.wrap_before, self.indent = style, width, wrap_before, indent
         self.stdin, self.stdout = stdin, stdout
         self.pending = bytearray()
+        self.discards = discards
+        self.write = write
+        self.written: Edited | None = None
+
+    def _write(self, line: str | None) -> bool:
+        """w's text written, into WRITTEN: whether there is any. LINE, w's
+        line when the input is no terminal: its rest is the text."""
+        assert self.write is not None
+        w = self.write
+        if line is None:
+            self._out().write("\n")
+            self._out().flush()
+            got = edit(w.what, w.keep_dir, w.text, w.images, info=w.info, editor=w.editor, stdin=self._in(),
+                       stdout=self._out())
+        else:
+            got = edit(w.what, w.keep_dir, stdin=io.StringIO(line[1:].strip()))
+        if got is None or not (got.text or got.images):
+            return False
+        self.written = got
+        return True
+
+    def _sure(self, changes: int) -> bool:
+        """Whether Q, which throws CHANGES changes away, is meant: asked
+        below the key line, y or n."""
+        self._out().write(f"\nAre you sure that you want to discard {changes} change{'s' if changes != 1 else ''}"
+                          " and quit? ")
+        sure = Prompt(("y", "n"), None, self.stdin, self.stdout, style=self.style)
+        sure.pending = self.pending      # what was typed after Q answers the question
+        try:
+            return sure.read() == "y"
+        finally:
+            self._out().write("\n")
 
     def _in(self) -> TextIO:
         return sys.stdin if self.stdin is None else self.stdin
@@ -425,24 +487,28 @@ class Prompt:
             TYPED_AHEAD.clear()
             termios.tcflush(self._in().fileno(), termios.TCIFLUSH)
 
-    def _byte(self, wait: float | None) -> bytes | None:
+    def _byte(self, wait: float | None, wake: int | None = None) -> bytes | None:
         """The next byte of input: what a question to the terminal left
         typed ahead first. None when none came within WAIT seconds (None:
-        no limit); b"" at the end of the input."""
+        no limit); b"" at the end of the input; WOKE when the file
+        descriptor WAKE is readable and no input is, nothing read from it."""
         if TYPED_AHEAD:
             byte = bytes(TYPED_AHEAD[:1])
             del TYPED_AHEAD[:1]
             return recorded(byte)
         fd = self._in().fileno()
-        if not select.select([fd], [], [], wait)[0]:
+        ready = select.select([fd] if wake is None else [fd, wake], [], [], wait)[0]
+        if not ready:
             return None
+        if fd not in ready:
+            return WOKE
         return recorded(os.read(fd, 1))
 
     def _key(self, byte: bytes) -> tuple[str, str] | None:
         """BYTE from a terminal added to what is pending: the key it
         completes ('' for none known) and the text it came as; None while it
         is incomplete. A lone ESC is the Esc key when nothing follows it
-        within ESC_WAIT."""
+        within ESC_WAIT; a control string is no key (_string)."""
         if not byte:
             raise EOFError("terminal input closed")
         if byte in (b"\x03", b"\x04"):
@@ -451,6 +517,8 @@ class Prompt:
                 raise KeyboardInterrupt
             raise EOFError("Ctrl-D")
         self.pending.extend(byte)
+        if string_opens(self.pending.decode("latin-1")):
+            return self._string()
         if self.pending[0] == 27:
             if len(self.pending) == 1:
                 follows = self._byte(ESC_WAIT)
@@ -475,6 +543,21 @@ class Prompt:
         self.pending.clear()
         return key, said
 
+    def _string(self) -> None:
+        """The control string pending, read to its end and dropped: a
+        terminal's answer, never a key, no bell. Its rest may take
+        ANSWER_WAIT per byte; one that stops coming (Alt and _ typed) is
+        dropped as far as it came. Ctrl-C inside it still interrupts."""
+        while not string_done(self.pending.decode("latin-1")):
+            follows = self._byte(ANSWER_WAIT)
+            if not follows:
+                break
+            if follows == b"\x03":
+                self.pending.clear()
+                raise KeyboardInterrupt
+            self.pending.extend(follows)
+        self.pending.clear()
+
     def _line(self) -> tuple[str, str]:
         """The next line of input that is no terminal: its first character
         as the key -- an empty line KEY_RETURN, ESC KEY_ESC -- and the line.
@@ -487,27 +570,30 @@ class Prompt:
         return {"": KEY_RETURN, "\x1b": KEY_ESC}.get(first, first), line
 
     def read(self, wait: float = 0, draw: bool = True, resized: Callable[[], bool] | None = None,
-             refused: Callable[[str], None] | None = None) -> str | None:
+             refused: Callable[[str], None] | None = None, wake: int | None = None) -> str | None:
         """Draw the line and return an offered key, or None after WAIT seconds.
 
         WAIT zero waits indefinitely; DRAW false continues a timed wait
         without repeating the line. RESIZED consumes resize notifications;
-        REFUSED receives each unoffered key, or it rings the bell. Input
-        that is no terminal (a pipe, a file, a StringIO) gives a key per
-        line, the line's first character; there a read waits for a line,
-        whatever WAIT says. The terminal mode is restored on every return
-        or exception.
+        REFUSED receives each unoffered key, or it rings the bell. WAKE, a
+        file descriptor the caller's background work writes to: KEY_WAKE the
+        moment it is readable and no key is, its bytes left for the caller to
+        read. Input that is no terminal (a pipe, a file, a StringIO) gives a
+        key per line, the line's first character; there a read waits for a
+        line, whatever WAIT and WAKE say. The terminal mode is restored on
+        every return or exception.
         """
         if wait < 0:
             raise ValueError("wait must not be negative")
         tty = self._in().isatty()
         fd = self._in().fileno() if tty else -1
         saved = termios.tcgetattr(fd) if tty else None
+        raw = termios.tcgetattr(fd) if tty else []
         if saved is not None:
-            raw = termios.tcgetattr(fd)
             raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
             raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
             termios.tcsetattr(fd, termios.TCSANOW, raw)
+        self.written = None
         try:
             if draw:
                 self.draw()
@@ -521,7 +607,9 @@ class Prompt:
                     left = max(0.0, end - time.monotonic()) if wait else None
                     if resized is not None:
                         left = min(left, 0.1) if left is not None else 0.1
-                    byte = self._byte(left)
+                    byte = self._byte(left, None if self.pending else wake)   # a key begun is finished first
+                    if byte == WOKE:
+                        return KEY_WAKE
                     if byte is None:
                         if resized is not None and (not wait or time.monotonic() < end):
                             continue
@@ -533,6 +621,21 @@ class Prompt:
                 if key == " " and self.space_is_view:
                     return "v"
                 if key in self.keys:
+                    if key == "Q" and self.discards is not None and (changes := self.discards()) > 0 \
+                            and not self._sure(changes):
+                        self.draw()
+                        continue
+                    if key == "w" and self.write is not None:
+                        if saved is not None:           # the editor gets the terminal as the caller had it
+                            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+                        try:
+                            wrote = self._write(None if tty else said)
+                        finally:
+                            if saved is not None:
+                                termios.tcsetattr(fd, termios.TCSANOW, raw)
+                        if not wrote:
+                            self.draw()
+                            continue
                     return key
                 if refused is None:
                     self._out().write("\a")
@@ -653,12 +756,28 @@ def kitty(png: bytes, cols: int, rows: int, stay: bool = False) -> list[str]:
     """PNG as kitty graphics escapes, drawn at the cursor COLS cells wide
     and ROWS tall: the cursor then after the image, on its last row (STAY:
     where it was). One escape per KITTY_CHUNK of base64, every one but the
-    last saying more follows; q=2: the terminal answers nothing."""
+    last saying more follows; q=2 on every one: the terminal answers
+    nothing (iTerm2 answered a picture whose later chunks lacked it)."""
     data = base64.b64encode(png).decode("ascii")
     chunks = [data[i:i + KITTY_CHUNK] for i in range(0, len(data), KITTY_CHUNK)] or [""]
-    keys = f"a=T,f=100,c={cols},r={rows},q=2" + (",C=1" if stay else "")
-    return [f"\x1b_G{keys + ',' if k == 0 else ''}m={int(k < len(chunks) - 1)};{c}\x1b\\"
+    keys = f"a=T,f=100,c={cols},r={rows}," + ("C=1," if stay else "")
+    return [f"\x1b_G{keys if k == 0 else ''}q=2,m={int(k < len(chunks) - 1)};{c}\x1b\\"
             for k, c in enumerate(chunks)]
+
+
+KITTY_CLEAR: Final = "\x1b_Ga=d,d=A,q=2\x1b\\"  # every picture on the screen deleted, its data freed; no answer
+
+
+def clear_images(term: Terminal, fd_out: int = 1) -> bool:
+    """Every picture show() drew taken off the screen -- kitty's delete
+    of all those visible, inside tmux through passthrough: True. A
+    terminal that draws none: False, nothing written. A caller that drew
+    calls it before it leaves (a finally, Ctrl-C among the ways out), so
+    no picture is left over the shell's lines."""
+    if not term.draws():
+        return False
+    os.write(fd_out, (passthrough(KITTY_CLEAR) if term.tmux else KITTY_CLEAR).encode("ascii"))
+    return True
 
 
 def passthrough(seq: str) -> str:
@@ -950,6 +1069,19 @@ class Edited:
     images: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Write:
+    """What a Prompt's w opens: edit() with WHAT, KEEP_DIR, INFO, EDITOR,
+    TEXT and IMAGES, as edit() takes them -- TEXT and IMAGES the words given
+    before, there to change (Prompt's WRITTEN, for a w pressed again)."""
+    what: str
+    keep_dir: str
+    info: str = ""
+    editor: str = ""
+    text: str = ""
+    images: tuple[str, ...] = ()
+
+
 def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), info: str = "", editor: str = "",
          stdin: TextIO | None = None, stdout: TextIO | None = None) -> Edited | None:
     """Free text written at the terminal -- an answer, a note -- with images
@@ -1133,6 +1265,8 @@ class _Editor:
                 if outcome is None and self.seq == "\x1b" and self.paste is None and not self._ready(ESC_WAIT):
                     self.seq = ""
                     outcome = self._key(KEY_ESC)
+                if outcome is None and self.paste is None and string_opens(self.seq) and not self._ready(ANSWER_WAIT):
+                    self.seq = ""               # a control string that stopped coming: dropped as far as it came
                 if outcome is None and self.paste is None and not self.seq:
                     self._draw()
             done = _finished("\n".join(self.lines), self.images) if outcome == "save" else None
@@ -1194,12 +1328,19 @@ class _Editor:
         self.at, self.end = target, len(out) - 1
 
     def _feed(self, ch: str) -> Outcome | None:
-        """CH, the next character of input: an escape sequence's, a paste's, or a key."""
+        """CH, the next character of input: an escape sequence's, a paste's, or a key.
+        A control string outside a paste is a terminal's answer: dropped, Ctrl-C inside it still a key."""
         if self.seq:
+            string = self.paste is None and string_opens(self.seq + ch)
+            if string and ch == "\x03":
+                self.seq = ""
+                return self._key(ch)
             self.seq += ch
-            if not _escape_done(self.seq):
+            if not (string_done(self.seq) if string else _escape_done(self.seq)):
                 return None
             seq, self.seq = self.seq, ""
+            if string:
+                return None
             if seq == PASTE_START:
                 self.paste = ""
             elif seq == PASTE_END and self.paste is not None:
@@ -1778,7 +1919,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("detect()", "the terminal (iTerm2, ShellFish, other), directly or in tmux", "kind"),
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
     ("cell_size()", "a cell's height and width in pixels", ""),
-    ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, a submenu with ⎋", ""),
+    ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, w writes, ⎋ back", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
     ("Frame()", "a full-screen view: alternate screen, clear(), left on exit", ""),
@@ -1789,6 +1930,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("cells(text)", "the cells it takes: wide characters, emoji, codes", ""),
     ("image_from(text, dir)", "a pasted image (a path, base64) as a file, else None", ""),
     ("show(term, png, ...)", "a PNG drawn at a place on the screen", "show <PNG>"),
+    ("clear_images(term)", "every picture show() drew taken off the screen", ""),
     ("edit(what, keep_dir)", "free text: arrows across lines, vi keys, images pasted", "edit"),
 )
 
@@ -1975,15 +2117,26 @@ def entry() -> None:
 # -------------------------------------------------------------------------
 
 class T:
-    """One test's checks and its scratch folder."""
+    """One test's checks, its scratch folder, and what it could not see."""
 
     def __init__(self, tmp: str) -> None:
         self.tmp = tmp
         self.failed: list[str] = []
+        self.unseen: list[str] = []
 
     def check(self, title: str, ok: bool, detail: str = "") -> None:
         if not ok:
             self.failed.append(f"{title}{' -- ' + detail if detail else ''}")
+
+    def beside(self, name: str) -> str | None:
+        """NAME's path beside my_term.py; None where it is absent -- a tool that
+        ships my_term.py as a module carries no README.md or replay/ -- and the
+        test's ok line then says it was not seen."""
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+        if os.path.exists(path):
+            return path
+        self.unseen.append(f"{name} not beside my_term.py")
+        return None
 
 
 class FakeTerminal:
@@ -2077,8 +2230,8 @@ def t_prompt(t: T) -> None:
     raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
     termios.tcsetattr(fake.slave, termios.TCSANOW, raw)
     try:
-        prompt = Prompt(("y", "n", "C", "r"), {"r": "run"}, *fake.streams())
-        os.write(fake.master, b"xyC")
+        prompt = Prompt(("y", "n", "Q", "r"), {"r": "run"}, *fake.streams())
+        os.write(fake.master, b"xyQ")
         first = prompt.read(wait=1)
         second = prompt.read(wait=1)
         timeout = prompt.read(wait=0.05)
@@ -2091,7 +2244,7 @@ def t_prompt(t: T) -> None:
     finally:
         termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
         shown = fake.close()
-    t.check("invalid x refused; y and C kept in order", (first, second) == ("y", "C"), repr((first, second)))
+    t.check("invalid x refused; y and Q kept in order", (first, second) == ("y", "Q"), repr((first, second)))
     t.check("timeout and Ctrl-C", timeout is None and interrupted)
     t.check("line uses shared and own labels", b"[y]es" in shown and b"[r]un" in shown, repr(shown))
     for keys, labels in ((('y',), {'y': 'override'}), (('x',), {}), (('x',), {'z': 'other'})):
@@ -2240,7 +2393,7 @@ def t_prompt_keys(t: T) -> None:
     try:
         p = Prompt((KEY_ESC, KEY_RETURN, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END, "↑", "C"),
                    {KEY_RETURN: "keep", KEY_PGUP: "page up", KEY_PGDN: "page down", KEY_HOME: "first",
-                    KEY_END: "last", "↑": "up"}, *fake.streams())
+                    KEY_END: "last", "↑": "up", "C": "plain C"}, *fake.streams())
         os.write(fake.master, b"\x1b")
         got.append(p.read(wait=1))
         os.write(fake.master, b"\x1b[AC\r\x1b[5~\x1b[6~\x1b[H\x1b[F\x1bOH\x1b[4~")
@@ -2265,7 +2418,7 @@ def t_prompt_keys(t: T) -> None:
 def t_prompt_pipe(t: T) -> None:
     out = io.StringIO()
     rejected: list[str] = []
-    p = Prompt(("y", KEY_RETURN, KEY_ESC, "C"), {KEY_RETURN: "keep"}, io.StringIO("yes\n\nxz\n\x1b\nC"), out)
+    p = Prompt(("y", KEY_RETURN, KEY_ESC, "Q"), {KEY_RETURN: "keep"}, io.StringIO("yes\n\nxz\n\x1b\nQ"), out)
     p.discard()
     got = [p.read(refused=rejected.append) for _ in range(4)]
     try:
@@ -2274,19 +2427,19 @@ def t_prompt_pipe(t: T) -> None:
     except EOFError:
         eof = True
     t.check("a line's first character; an empty line Return; ESC Esc; a last line without newline",
-            got == ["y", KEY_RETURN, KEY_ESC, "C"], repr(got))
+            got == ["y", KEY_RETURN, KEY_ESC, "Q"], repr(got))
     t.check("an unoffered line refused, discard keeps the lines", rejected == ["x"], repr(rejected))
     t.check("the end of the input raises EOFError", eof)
     t.check("the line is drawn for each read", out.getvalue().count("[y]es") == 5, repr(out.getvalue()))
     r, w = os.pipe()
     try:
-        os.write(w, b"C\n")
+        os.write(w, b"Q\n")
         os.close(w)
         with open(r, encoding="utf-8", closefd=False) as piped:
-            from_pipe = Prompt(("C",), None, piped, io.StringIO()).read()
+            from_pipe = Prompt(("Q",), None, piped, io.StringIO()).read()
     finally:
         os.close(r)
-    t.check("a pipe read the same way", from_pipe == "C", repr(from_pipe))
+    t.check("a pipe read the same way", from_pipe == "Q", repr(from_pipe))
 
 
 def t_prompt_streams(t: T) -> None:
@@ -2325,7 +2478,127 @@ def t_prompt_indent(t: T) -> None:
     out = io.StringIO()
     Prompt(("y", "n", "s", "u", "Q"), stdout=out, width=16, indent=4).draw()
     t.check("broken between keys, each row after the first indented, none wider than the width",
-            out.getvalue() == "[y]es [n]o\n    [s]kip\n    [u]ndo\n    [Q] quit: ", repr(out.getvalue()))
+            out.getvalue() == "[y]es [n]o\n    [s]kip\n    [u]ndo\n    [Q] cancel: ", repr(out.getvalue()))
+
+
+def t_prompt_quit(t: T) -> None:
+    # the user's decision (2026-12-08): q applies and quits, Q cancels -- 'are you sure' when typed work would be
+    # lost -- and C is no key; the real case: my-mail's '[y]es [d]iff [C] cancel' becomes '[y]es [d]iff [Q] cancel'
+    out = io.StringIO()
+    Prompt(("y", "d", "Q"), {"d": "diff"}, stdout=out).draw()
+    t.check("my-mail's line: [Q] cancel, no C", out.getvalue() == "[y]es [d]iff [Q] cancel: ", repr(out.getvalue()))
+    out = io.StringIO()
+    Prompt(("q", "Q"), stdout=out).draw()
+    t.check("q quits, Q cancels: their shared labels", out.getvalue() == "[q]uit [Q] cancel: ", repr(out.getvalue()))
+    try:
+        Prompt(("y", "C"))
+        t.check("C is no house key: offered without a label it is refused", False)
+    except ValueError:
+        pass
+    typed = ["an answer"]                       # what the tool holds that Q would throw away
+    out = io.StringIO()
+    p = Prompt(("y", "q", "Q"), None, io.StringIO("Q\nn\nQ\ny\n"), out, discards=lambda: len(typed))
+    first = p.read()
+    t.check("Q after a typed answer asks 'are you sure'; n goes on, y quits with Q",
+            first == "Q" and out.getvalue().count("Are you sure that you want to discard 1 change and quit? ") == 2,
+            repr((first, out.getvalue())))
+    t.check("after n the key line is drawn again", out.getvalue().count("[y]es [q]uit [Q] cancel: ") == 2,
+            repr(out.getvalue()))
+    typed.clear()
+    out = io.StringIO()
+    p = Prompt(("y", "q", "Q"), None, io.StringIO("Q\nq\n"), out, discards=lambda: len(typed))
+    got = (p.read(), p.read())
+    t.check("nothing typed: Q quits at once, unasked; q is quit", got == ("Q", "q") and "Are you sure" not in
+            out.getvalue(), repr((got, out.getvalue())))
+
+
+def t_prompt_write(t: T) -> None:
+    # the user, 2026-12-08, of my-rollout's step prompt: 'please ensure that we always also have a w[rite] that opens
+    # an editor (or my-term editor) please!' -- every prompt that takes words offers w by write=, no code of its own
+    out = io.StringIO()
+    p = Prompt(("y", "n"), None, io.StringIO("w   my note\nw\ny\n"), out, write=Write("a note on #7", t.tmp))
+    got = (p.read(), p.written, p.read(), p.written)
+    t.check("write=: [w]rite drawn with its shared label", out.getvalue().startswith("[y]es [n]o [w]rite: "),
+            repr(out.getvalue()))
+    t.check("w returns the rest of its line as the text; a bare w writes nothing, the next answer is read",
+            got == ("w", Edited("my note", ()), "y", None), repr(got))
+    refused: list[str] = []
+    out = io.StringIO()
+    p = Prompt(("y", "n"), None, io.StringIO("w my note\ny\n"), out)
+    key = p.read(refused=refused.append)
+    t.check("no write=: no [w]rite, w refused", key == "y" and refused == ["w"] and "[w]" not in out.getvalue(),
+            repr((key, refused, out.getvalue())))
+    try:
+        Prompt(("y",), {"w": "words"}, write=Write("x", t.tmp), submenu=True)
+        t.check("write= keeps w's shared label, even in a submenu", False)
+    except ValueError:
+        pass
+    script = os.path.join(t.tmp, "editor.sh")
+    with open(script, "w") as fh:
+        fh.write('printf "my answer\\n" >> "$1"\n')
+    fake, saved = raw_pty()
+    try:
+        before = termios.tcgetattr(fake.slave)
+        p = Prompt(("y", "n"), None, *fake.streams(), write=Write("an answer", t.tmp, editor=f"sh {script}"))
+        os.write(fake.master, b"w")
+        key = p.read(wait=1)
+        mode = termios.tcgetattr(fake.slave)
+    finally:
+        termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+        fake.close()
+    t.check("a terminal: w opens the editor, its text in written", key == "w"
+            and p.written == Edited("my answer", ()), repr((key, p.written)))
+    t.check("a terminal: its mode as before the read", mode == before, repr(mode))
+
+
+def t_prompt_write_again(t: T) -> None:
+    # the real case: py/my-ai's walk says '[w]rite (press w again to see / change your answer)' -- w again must open
+    # on that answer, with its image, not on an empty page
+    img = os.path.join(t.tmp, "shot.png")
+    with open(img, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+    seen = os.path.join(t.tmp, "seen.md")
+    script = os.path.join(t.tmp, "look.sh")
+    with open(script, "w") as fh:
+        fh.write(f'cat "$1" > "{seen}"\n')
+    p = Prompt(("y", "n"), None, io.StringIO(""), io.StringIO(),
+               write=Write("an answer", t.tmp, editor=f"sh {script}", text="see [image 1]", images=(img,)))
+    wrote = p._write(None)   # pyright: ignore[reportPrivateUsage] -- w's own path, no terminal to press it on
+    with open(seen, encoding="utf-8") as fh:
+        page = fh.read()
+    t.check("w again: the editor opens on the answer and its image, kept unchanged when saved as is",
+            wrote and p.written == Edited("see [image 1]", (img,)) and f"[image 1]: {img}" in page
+            and page.rstrip("\n").endswith("see [image 1]"), repr((wrote, p.written, page)))
+    p = Prompt(("y", "n"), None, io.StringIO(""), io.StringIO(), write=Write("an answer", t.tmp, editor=f"sh {script}"))
+    wrote = p._write(None)   # pyright: ignore[reportPrivateUsage]
+    t.check("no text given: the editor opens empty and nothing is written", not wrote and p.written is None,
+            repr((wrote, p.written)))
+
+
+def t_prompt_write_own(t: T) -> None:
+    fake, saved = raw_pty()
+    fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    got: list[object] = []
+    p = Prompt(("y", "n"), None, *fake.streams(), write=Write("an answer", os.path.join(t.tmp, "keep")))
+
+    def run() -> None:
+        try:
+            got.extend([p.read(), p.written, p.read()])
+        except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
+            got.append(e)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    for part in (b"w", b"hello", b"\x13", b"w", b"\x1b", b"ZQ", b"y"):
+        time.sleep(0.15)
+        os.write(fake.master, part)
+    worker.join(5)
+    if worker.is_alive():
+        os.write(fake.master, b"\x03")
+        worker.join(5)
+    termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+    fake.close()
+    t.check("my own editor: w, hello, Ctrl+S gives w and the text; w thrown away (ZQ) reads on, y",
+            got == ["w", Edited("hello", ()), "y"], repr(got))
 
 
 def t_prompt_submenu(t: T) -> None:
@@ -2359,7 +2632,7 @@ def t_typed_ahead(t: T) -> None:
         time.sleep(0.05)
         at = cursor(fake.slave, fake.slave)
         os.write(fake.master, b"C")
-        p = Prompt(("→", "C"), {"→": "next"}, *fake.streams())
+        p = Prompt(("→", "C"), {"→": "next", "C": "plain C"}, *fake.streams())
         key = p.read(wait=1)
     finally:
         termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
@@ -2367,6 +2640,138 @@ def t_typed_ahead(t: T) -> None:
         fake.close()
     t.check("the cursor still read", at == (5, 1), repr(at))
     t.check("an arrow cut by the reply is still the arrow, not a plain C", key == "→", repr(key))
+
+
+PICTURE_ANSWER: Final = b"\x1b_Gi=0;OK\x1b\\"     # iTerm2's answer to a picture, the real case
+
+
+def t_picture_answer(t: T) -> None:
+    # the real case: my-docs sort in iTerm2 beeped and took no Q or Ctrl-C -- iTerm2's answer to each picture,
+    # arriving while the key line waited, was read as keys
+    r, w = os.pipe()                    # nothing ever written: the terminal goes quiet after the answers
+    stdin, out = os.fdopen(r, "r"), io.StringIO()
+    try:
+        p = Prompt(("y", "n", "Q"), None, stdin, out)
+
+        def keys(typed: bytes) -> list[str | None]:
+            """What the prompt makes of TYPED, byte by byte: a key, or None while nothing is complete."""
+            TYPED_AHEAD[:] = typed
+            got: list[str | None] = []
+            while TYPED_AHEAD:
+                key = p._key(p._byte(0) or b"")   # pyright: ignore[reportPrivateUsage] -- the reader alone, no pty
+                got.append(None if key is None else key[0])
+            return got
+
+        got = [k for k in keys(PICTURE_ANSWER * 2 + b"y\x1b]11;rgb:0/0/0\x07n" + PICTURE_ANSWER + b"Q") if k is not None]
+        t.check("prompt: answers dropped, the keys between them kept", got == ["y", "n", "Q"], repr(got))
+        cut = keys(b"\x1b_Gi=0;O")
+        t.check("prompt: an answer that stops coming is dropped", cut[-1] is None and not p.pending, repr((cut, p.pending)))
+        try:
+            keys(b"\x1b_Gi=0;OK\x03")
+            t.check("prompt: Ctrl-C inside an answer interrupts", False)
+        except KeyboardInterrupt:
+            pass
+        e = _Editor("note", t.tmp, "", (), stdin, out)
+
+        def feed(text: str) -> list[Outcome | None]:
+            return [e._feed(ch) for ch in text]   # pyright: ignore[reportPrivateUsage] -- the reader alone, no pty
+
+        outcomes = feed((PICTURE_ANSWER + b"a" + PICTURE_ANSWER + b"b").decode("ascii"))
+        t.check("editor: answers dropped, the text typed kept", e.lines == ["ab"] and not e.seq and
+                not any(outcomes) and "\a" not in out.getvalue(), repr((e.lines, e.seq, outcomes)))
+        try:
+            feed("\x1b_Gi=0;OK\x03")
+            t.check("editor: Ctrl-C inside an answer interrupts", False)
+        except KeyboardInterrupt:
+            pass
+        feed(PASTE_START + "\x1b_x" + PASTE_END)
+        t.check("editor: inside a paste, ESC _ is no answer: the paste still ends", e.paste is None and not e.seq,
+                repr((e.paste, e.seq)))
+        left = REPLY.sub(b"", b"y" + PICTURE_ANSWER + b"\x1b]11;rgb:0/0/0\x07\x1b[5;1Rn")
+        t.check("ask(): the answers taken out of what was typed ahead", left == b"yn", repr(left))
+    finally:
+        TYPED_AHEAD.clear()
+        stdin.close()
+        os.close(w)
+
+
+def t_wake(t: T) -> None:
+    # the real case: my-pdf's view() waits for a key and for its pane's drawings (a pipe written by a thread) at once
+    r, w = os.pipe()                    # stdin: a key is typed by writing here
+    wake_r, wake_w = os.pipe()          # the caller's background work writes here
+    stdin = os.fdopen(r, "r")
+    try:
+        TYPED_AHEAD.clear()
+        p = Prompt(("y", "Q"), None, stdin, io.StringIO())
+
+        def byte(wait: float | None, wake: int | None) -> bytes | None:
+            return p._byte(wait, wake)   # pyright: ignore[reportPrivateUsage] -- the reader alone, no pty
+
+        t.check("wake: nothing written, a timed wait ends with None", byte(0.05, wake_r) is None)
+        writer = threading.Timer(0.05, os.write, (wake_w, b"drawn"))
+        writer.start()
+        start = time.monotonic()
+        got = byte(2, wake_r)
+        took = time.monotonic() - start
+        writer.join()
+        t.check("wake: written while the read waits, WOKE at once", got == WOKE and took < 1, repr((got, took)))
+        t.check("wake: its bytes left for the caller", os.read(wake_r, 100) == b"drawn")
+        os.write(wake_w, b"x")
+        os.write(w, b"y")
+        t.check("wake: a key typed wins over a wake", byte(0, wake_r) == b"y")
+        t.check("wake: the wake still there after the key", byte(0, wake_r) == WOKE)
+        TYPED_AHEAD[:] = b"Q"
+        t.check("wake: typed ahead input comes before a wake", byte(0, wake_r) == b"Q")
+        t.check("wake: no wake fd, a readable one is not looked at", byte(0, None) is None)
+    finally:
+        TYPED_AHEAD.clear()
+        stdin.close()
+        for fd in (w, wake_r, wake_w):
+            os.close(fd)
+
+
+def t_prompt_wake(t: T) -> None:
+    fake = FakeTerminal({})
+    wake_r, wake_w = os.pipe()
+    try:
+        TYPED_AHEAD.clear()
+        p = Prompt(("y", "Q"), None, *fake.streams())
+        writer = threading.Timer(0.05, os.write, (wake_w, b"drawn"))
+        writer.start()
+        key = p.read(wait=2, wake=wake_r)
+        writer.join()
+        t.check("read(wake=): a pipe written while read waits gives KEY_WAKE", key == KEY_WAKE, repr(key))
+        os.write(fake.master, b"y")
+        key = p.read(wait=2, draw=False, wake=wake_r)
+        t.check("read(wake=): a key typed wins over the unread wake", key == "y", repr(key))
+        t.check("read(wake=): the wake's bytes left for the caller", os.read(wake_r, 100) == b"drawn")
+    finally:
+        TYPED_AHEAD.clear()
+        os.close(wake_r)
+        os.close(wake_w)
+        fake.close()
+
+
+def t_clear_images(t: T) -> None:
+    r, w = os.pipe()
+    try:
+        direct = clear_images(Terminal("iterm2", "iTerm2", False, False, True), w)
+        tmux = clear_images(Terminal("iterm2", "iTerm2", True, True, True), w)
+        other = clear_images(Terminal("other", "", False, False, True), w)
+        os.close(w)
+        w = -1
+        with os.fdopen(r, "rb") as f:
+            r = -1
+            got = f.read()
+    finally:
+        for fd in (r, w):
+            if fd >= 0:
+                os.close(fd)
+    t.check("drawn: True; a terminal that draws none: False", (direct, tmux, other) == (True, True, False),
+            repr((direct, tmux, other)))
+    t.check("kitty's delete of every picture, no answer asked; inside tmux through passthrough",
+            got == (KITTY_CLEAR + passthrough(KITTY_CLEAR)).encode("ascii"), repr(got))
+    t.check("the delete: a=d,d=A,q=2", KITTY_CLEAR == "\x1b_Ga=d,d=A,q=2\x1b\\", repr(KITTY_CLEAR))
 
 
 def t_widen(t: T) -> None:
@@ -2711,10 +3116,11 @@ def t_kitty(t: T) -> None:
     payload = "".join(p.split(";", 1)[1][:-2] for p in parts)
     t.check("chunks of at most 4096", all(len(p.split(";", 1)[1]) - 2 <= KITTY_CHUNK for p in parts)
             and len(parts) == 4, f"{len(parts)} parts")
-    t.check("the keys on the first only, m=1 but on the last", parts[0].startswith("\x1b_Ga=T,f=100,c=20,r=5,q=2,m=1;")
-            and parts[1].startswith("\x1b_Gm=1;") and parts[-1].startswith("\x1b_Gm=0;"), repr([p[:30] for p in parts]))
+    t.check("the keys on the first only, q=2 on every one, m=1 but on the last",
+            parts[0].startswith("\x1b_Ga=T,f=100,c=20,r=5,q=2,m=1;") and parts[1].startswith("\x1b_Gq=2,m=1;")
+            and parts[-1].startswith("\x1b_Gq=2,m=0;"), repr([p[:30] for p in parts]))
     t.check("the chunks together are the PNG", base64.b64decode(payload) == png)
-    t.check("stay: C=1", kitty(b"x", 1, 1, stay=True)[0].startswith("\x1b_Ga=T,f=100,c=1,r=1,q=2,C=1,m=0;"))
+    t.check("stay: C=1", kitty(b"x", 1, 1, stay=True)[0].startswith("\x1b_Ga=T,f=100,c=1,r=1,C=1,q=2,m=0;"))
 
 
 def t_show_direct(t: T) -> None:
@@ -2840,7 +3246,10 @@ def t_catalogue(t: T) -> None:
     t.check("each call the catalogue names exists", not missing, ", ".join(missing))
     demos = {demo.split()[0] for _, _, demo in CATALOGUE if demo}
     t.check("each demo is a shell command", all(re.search(rf"\b{d}\b", USAGE) for d in demos), " ".join(demos))
-    with open(os.path.join(os.path.dirname(me), "README.md"), encoding="utf-8") as fh:
+    path = t.beside("README.md")
+    if path is None:
+        return
+    with open(path, encoding="utf-8") as fh:
         readme = fh.read()
     shown = catalogue().replace(f"{NAME} {VERSION}:", f"{NAME}:", 1)   # a release sets VERSION alone
     t.check("README shows the catalogue as printed, less its version", f"```\n{shown}```\n" in readme, shown)
@@ -3269,8 +3678,10 @@ def t_record(t: T) -> None:
 
 
 def t_replay(t: T) -> None:
-    folder = os.path.join(os.path.dirname(os.path.realpath(__file__)), REPLAY_DIR)
-    names = sorted(f for f in os.listdir(folder) if f.endswith(".txt")) if os.path.isdir(folder) else []
+    folder = t.beside(REPLAY_DIR)
+    if folder is None:
+        return
+    names = sorted(f for f in os.listdir(folder) if f.endswith(".txt"))
     t.check(f"fixtures in {REPLAY_DIR}/", bool(names))
     png = os.path.join(t.tmp, "pasted.png")
     with open(png, "wb") as fh:
@@ -3289,6 +3700,22 @@ def t_replay(t: T) -> None:
         t.check(f"{name}: no base64 drawn", "iVBORw0KGgo" not in seen, repr(seen[:200]))
 
 
+def t_shipped_alone(t: T) -> None:
+    # the real case: a tool that imports my_term ships my_term.py without README.md or replay/ beside it,
+    # and its run of this suite failed 44 (FileNotFoundError: .../README.md) and 64 ("fixtures in replay/")
+    alone = os.path.join(t.tmp, "alone")
+    os.mkdir(alone)
+    shutil.copy(os.path.realpath(__file__), alone)
+    for pattern, title, name in (("catalogue: no argument", "catalogue: no argument, README", "README.md"),
+                                 ("replay: each", "replay: each recorded session in replay/ gives what it gave",
+                                  REPLAY_DIR)):
+        r = subprocess.run([sys.executable, "-I", "-S", os.path.join(alone, "my_term.py"), "--run-tests", pattern],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        t.check(f"my_term.py alone: '{title}' passes, its ok line saying {name} was not seen",
+                r.returncode == 0 and f"ok 1 - {title} # not seen: {name} not beside my_term.py\n" in r.stdout,
+                r.stdout + r.stderr)
+
+
 def t_guard(t: T) -> None:
     defined = {n for n in globals() if n.startswith("t_")}
     listed = {f.__name__ for _, f in TESTS}
@@ -3300,6 +3727,10 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: walk marks quiet keys and layout", t_prompt_walk),
     ("prompt: the key chosen before, its letter green", t_prompt_chosen),
     ("prompt: alias discard and resize", t_prompt_controls),
+    ("prompt: q quits, Q cancels and asks when typed work would be lost, C is no key", t_prompt_quit),
+    ("prompt: write= offers w, the editor behind it", t_prompt_write),
+    ("prompt: w again opens on the words given before", t_prompt_write_again),
+    ("prompt: w in my own editor on a terminal", t_prompt_write_own),
     ("prompt: split input and terminal mode", t_prompt_fragments),
     ("prompt: Esc, Return, Ctrl-D, page keys", t_prompt_keys),
     ("prompt: input that is no terminal, a key per line", t_prompt_pipe),
@@ -3308,6 +3739,10 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: a wrapped line indented", t_prompt_indent),
     ("prompt: a submenu offers its keys and Esc", t_prompt_submenu),
     ("prompt: keys typed while the terminal answers are kept", t_typed_ahead),
+    ("picture answer: iTerm2's ESC _G...ESC \\ is no key, in a prompt and the editor", t_picture_answer),
+    ("show: clear_images deletes every picture drawn", t_clear_images),
+    ("wake: Prompt's reader returns WOKE for a readable wake fd, keys first", t_wake),
+    ("prompt: read(wake=) returns KEY_WAKE, a key typed first", t_prompt_wake),
     ("widen: the window asked for more columns", t_widen),
     ("busy: the scanner runs back and forth", t_busy_scanner),
     ("busy: on a terminal, a line in place, then the result", t_busy_terminal),
@@ -3356,6 +3791,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("edit: input that is no terminal", t_edit_pipe),
     ("record: input recorded, a fixture without the image", t_record),
     ("replay: each recorded session in replay/ gives what it gave", t_replay),
+    ("shipped alone: tests of the files beside my_term.py say they could not see them", t_shipped_alone),
     ("guard: the run list", t_guard),
 )
 
@@ -3375,7 +3811,8 @@ def run_tests(pattern: str) -> int:
             t.failed.append(f"raised {type(e).__name__}: {e}")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        print(f"{'not ok' if t.failed else 'ok'} {k} - {title}", flush=True)
+        note = f" # not seen: {', '.join(t.unseen)}" if t.unseen else ""
+        print(f"{'not ok' if t.failed else 'ok'} {k} - {title}{note}", flush=True)
         for line in t.failed:
             print(f"#   FAILED: {line}", flush=True)
         failed += bool(t.failed)
