@@ -4649,11 +4649,14 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("DUPLICATES HELP")
             print("=" * 76)
             print()
-            print("Usage: my-plex --duplicates [--resolve] [--type <movie|show>]")
+            print("Usage: my-plex [SCOPE] --duplicates [--resolve] [--type <movie|show>]")
             print()
             print("Lists duplicate media items across all libraries.")
             print("Duplicates are detected by matching title + year (and originalTitle for cross-")
             print("library matches with different localized titles).")
+            print("A SCOPE (a key, a title, a filter ...) keeps the groups holding one of its")
+            print("items -- each still compared against every library -- for the list and")
+            print("for --resolve alike.")
             print()
             print("MULTI-VERSION vs DUPLICATE:")
             print("  Items with genuinely different content (duration differs by >5s) are")
@@ -4682,6 +4685,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex --duplicates              # List all duplicates")
             print("  my-plex --duplicates --resolve     # Resolve interactively")
             print("  my-plex --duplicates --type movie  # Only movie duplicates")
+            print("  my-plex Movie:123 --duplicates     # Only that movie's duplicates")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -28862,9 +28866,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         if library_name is None:
             if broken_only:
-                print(f"\nSearching for potentially truncated/broken files in all libraries:")
+                print(f"\nSearching for potentially truncated/broken files{scope_label} in all libraries:")
             elif duplicates_only:
-                print(f"\nSearching for duplicates in all libraries:" if media_type is None else f"\nMedia of type '{media_type}' (duplicates only):")
+                print(f"\nSearching for duplicates{scope_label} in all libraries:" if media_type is None else f"\nMedia of type '{media_type}'{scope_label} (duplicates only):")
             else:
                 filters = _build_filters()
                 filter_str = ", ".join(filters) if filters else "all"
@@ -33728,8 +33732,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print(f"  Cache updated. Run --scan to update Plex library paths.")
 
     @staticmethod
-    def _find_duplicates(obj_keys: list[str], library_name: str | None
+    def _find_duplicates(obj_keys: list[str], library_name: str | None, scope: set[str] | None = None
                          ) -> tuple[dict[str, list[str]], set[str], set[str], int]:
+        """Group OBJ_KEYS into duplicates. SCOPE (cache keys) keeps only the
+        groups holding one of them -- the comparison still runs over every
+        key -- and the excluded-item counts then cover only those keys."""
         key_to_group: dict[str, str] = {}
         items_with_duplicates: dict[str, list[str]] = {}
         for okey in obj_keys:
@@ -33785,6 +33792,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 dup_key: keys for dup_key, keys in items_with_duplicates.items()
                 if len(keys) > 1 or (len(keys) == 1 and keys[0] in multi_version_keys)
             }
+
+        if scope is not None:
+            items_with_duplicates = {dup_key: keys for dup_key, keys in items_with_duplicates.items()
+                                     if scope.intersection(keys)}
+            true_multiversion_keys &= scope
 
         ignored_count = 0
         if DUPLICATES_IGNORE_LIBRARY_COMBINATIONS:
@@ -33935,9 +33947,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     @staticmethod
     def list(args: argparse.Namespace, obj_args: object, library_name: str | None, media_type: str | None, duplicates_only: bool = False, resolve_mode: bool = False, broken_only: bool = False, watched_only: bool = False, unwatched_only: bool = False, audio_filter: str | None = None, no_audio_language: bool = False, excess_versions: int | None = None, audio_lang_field: Literal['audio_languages', 'audio_languages_plex'] = 'audio_languages', scope: list[str] | None = None) -> None:
         """scope: the SCOPE tokens (a key, a title, a filter expression ...),
-        resolved by resolve_scope_to_keys; the filter listing and its --resolve
-        then cover only the items they name.  The duplicate, broken and excess
-        searches compare against every library and take no scope."""
+        resolved by resolve_scope_to_keys; every listing and its --resolve then
+        cover only the items they name.  The duplicate search still compares
+        against every library, and keeps the groups holding a scoped item."""
         global FORMAT
         if DBG: print(f"{DBGPFX}PLEX_Media.list( library_name = {library_name}', media_type = '{media_type}', duplicates_only = {duplicates_only}, resolve_mode = {resolve_mode}, broken_only = {broken_only}, watched_only = {watched_only}, unwatched_only = {unwatched_only}, audio_filter = {audio_filter}, no_audio_language = {no_audio_language}, excess_versions = {excess_versions} )")
 
@@ -33952,20 +33964,19 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         compares_all = bool(duplicates_only or broken_only or excess_versions)
         scope_keys: list[str] | None = None
         scope_label = ""
-        if scope and not compares_all:
+        if scope:
             scope_keys, _scope_library, scope_label = resolve_scope_to_keys(scope, media_type=media_type)
 
         PLEX_Media._print_list_header(library_name, media_type, broken_only, duplicates_only, watched_only, unwatched_only, audio_filter, no_audio_language, scope_label)
 
         # Collect keys
         # When checking duplicates, broken files, or excess versions, always collect from ALL libraries so we can filter properly
-        if compares_all:
-            obj_keys = collect_library_keys(library_name=None, media_type=media_type)
-        else:
-            obj_keys = collect_library_keys(library_name=library_name, media_type=media_type)
-            if scope_keys is not None:
-                in_libraries = set(obj_keys)
-                obj_keys = [k for k in dict.fromkeys(scope_keys) if k in in_libraries]
+        obj_keys = collect_library_keys(library_name=None if compares_all else library_name, media_type=media_type)
+        # The duplicate search needs every item to compare against: its scope
+        # picks among the groups it found, below.
+        if scope_keys is not None and not duplicates_only:
+            in_libraries = set(obj_keys)
+            obj_keys = [k for k in dict.fromkeys(scope_keys) if k in in_libraries]
 
         if DBG: print(f"{DBGPFX}PLEX_Media.list(): obj_keys = {obj_keys}")
 
@@ -33981,10 +33992,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         # Filter for duplicates if requested
         elif duplicates_only:
-            items_with_duplicates, multi_version_keys, true_multiversion_keys, ignored_count = PLEX_Media._find_duplicates(obj_keys, library_name)
+            items_with_duplicates, multi_version_keys, true_multiversion_keys, ignored_count = PLEX_Media._find_duplicates(
+                obj_keys, library_name, scope=None if scope_keys is None else set(scope_keys))
 
             if not items_with_duplicates:
-                print(f"No duplicates{f' in {chr(39)}{library_name}{chr(39)}' if library_name else ''} found.")
+                print(f"No duplicates{f' in {chr(39)}{library_name}{chr(39)}' if library_name else ''}{scope_label} found.")
                 return
 
             sorted_duplicates = PLEX_Media._sort_duplicates(items_with_duplicates)

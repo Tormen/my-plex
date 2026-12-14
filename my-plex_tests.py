@@ -1176,6 +1176,80 @@ class TestGlobalListScope(unittest.TestCase):
         self.assertIn('Movie:2', out)
 
 
+class TestDuplicatesScope(unittest.TestCase):
+    """`my-plex Episode:31626 --duplicates` printed all 1449 lines of the
+    unscoped search, and its --resolve walked Episode:123922 first (2026-12-14):
+    list() took no scope for the duplicate and excess searches.  A KEY keeps
+    the groups holding it; the comparison still runs over every library.
+
+    The fixture gets a German copy of 'Some Movie' (Movie:7, of Movie:1) and of
+    'Another Movie' (Movie:8, of Movie:2): two groups, 'another movie' sorting
+    first."""
+
+    def _run(self, *args: str) -> 'subprocess.CompletedProcess[str]':
+        d = tempfile.mkdtemp(prefix='my-plex-dup-scope-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        path = os.path.join(d, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache: dict[str, Any] = pickle.load(f)
+        for new_id, of in ((7, 'Movie:1'), (8, 'Movie:2')):
+            o: dict[str, Any] = pickle.loads(pickle.dumps(cache['obj_by_id'][of]))
+            fp = o['file'].replace('/library1/', '/library_de/')
+            o.update({'id': str(new_id), 'item_id': str(new_id), 'library': 'library_de', 'file': fp})
+            for fi in o['files'].values():
+                fi['filepath'] = fp
+            key = f'Movie:{new_id}'
+            cache['obj_by_id'][key] = o
+            cache['obj_by_library']['library_de']['Movie'].append(key)
+            cache['obj_by_filepath'][fp] = [key]
+            cache['obj_by_movie'][key] = {v: fp for v in o['files']}
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+        return subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *args],
+                              capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+
+    def _listed(self, *args: str) -> str:
+        r = self._run(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_without_a_scope_both_groups_are_listed(self):
+        """control: the fixture holds the two groups the scoped tests tell apart"""
+        out = self._listed('--duplicates')
+        self.assertIn('/lib/library_de/Some Movie (2001)/', out)
+        self.assertIn('/lib/library_de/Another Movie (2005)/', out)
+
+    def test_a_key_lists_only_its_group(self):
+        out = self._listed('Movie:1', '--duplicates')
+        self.assertIn('/lib/library1/Some Movie (2001)/', out)
+        self.assertIn('/lib/library_de/Some Movie (2001)/', out)
+        self.assertNotIn('Another Movie', out)
+
+    def test_the_comparison_still_covers_every_library(self):
+        """scoping the items compared, instead of the groups found, leaves
+        Movie:7 alone in its group: no duplicate"""
+        out = self._listed('Movie:7', '--duplicates')
+        self.assertIn('/lib/library1/Some Movie (2001)/', out)
+        self.assertNotIn('Another Movie', out)
+
+    def test_a_key_without_duplicates_finds_none(self):
+        out = self._listed('Movie:3', '--duplicates')
+        self.assertIn("No duplicates for 'Movie:3' found.", out)
+
+    def test_resolve_walks_only_the_keys_group(self):
+        """unscoped, 'another movie' is walked first; stdin is empty, so the
+        walk stops at the first group's prompt and exits non-zero"""
+        r = self._run('Movie:1', '--duplicates', '--resolve')
+        self.assertIn('Some Movie', r.stdout, r.stdout + r.stderr)
+        self.assertNotIn('Another Movie', r.stdout)
+
+    def test_a_key_scopes_the_excess_versions(self):
+        out = self._listed('Movie:1', '--excess-versions', '1')
+        self.assertIn('/lib/library1/Some Movie (2001)/', out)
+        self.assertNotIn('Another Movie', out)
+
+
 class TestLongHelp(unittest.TestCase):
     """Tests for extended help text availability."""
 
@@ -22881,7 +22955,7 @@ _UNITTEST_SCOPES = {
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,
-                   TestVersionStringCollision],
+                   TestVersionStringCollision, TestDuplicatesScope],
     'episodes':   [TestEpisodesTSV, TestDateExtraction, TestSpecialDetection,
                    TestMissingEpisodes, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,

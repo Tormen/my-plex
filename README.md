@@ -596,8 +596,9 @@ my-plex --info 'Tagesschau'
 # Search by directory name (when Plex title doesn't match)
 my-plex --info 'die millionenshow'
 
-# Find duplicates
+# Find duplicates -- all of them, or one item's (compared against every library)
 my-plex --duplicates
+my-plex Movie:123 --duplicates
 
 # Find broken files
 my-plex --broken
