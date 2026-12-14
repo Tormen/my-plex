@@ -14450,7 +14450,11 @@ class TestKeyPrompts(unittest.TestCase):
         self.assertEqual(applied, [])
 
     # --duplicates --resolve, one key per line on stdin
-    def _resolve(self, lines: str, pairs: int = 1) -> 'tuple[list[object], str]':
+    def _resolve(self, lines: str, pairs: int = 1,
+                 interrupt_at: str | None = None) -> 'tuple[list[object], str, int | str | None]':
+        """Run --duplicates --resolve on PAIRS pairs; INTERRUPT_AT is the
+        question at which Ctrl-C is pressed.  Returns (the operations
+        applied, stdout and stderr, the exit code; None when it returned)."""
         from unittest import mock
         media: Any = self.mp.PLEX_Media
         saved = (media.OBJ_BY_ID, self.mp.AUTO_TRASH_DUPLICATES)
@@ -14474,41 +14478,87 @@ class TestKeyPrompts(unittest.TestCase):
         def _remote(filepath: str) -> 'tuple[None, bool, str]':
             return None, True, filepath
 
+        real_ask_key = self.mp.ask_key
+
+        def _ask_key(question: str, *a: object, **k: Any) -> str:
+            if question == interrupt_at:
+                raise KeyboardInterrupt
+            return real_ask_key(question, *a, **k)
+
+        code: 'int | str | None' = None
+
+        def _run() -> None:
+            nonlocal code
+            try:
+                media._resolve_duplicates_interactively(groups)
+            except SystemExit as e:
+                code = e.code
+
+        errors = io.StringIO()
         with mock.patch.object(self.mp, 'determine_remote_host', side_effect=_remote), \
              mock.patch.object(self.mp, 'display_duplicate_details', return_value=None), \
              mock.patch.object(self.mp, 'apply_pending_operations', side_effect=_apply), \
-             mock.patch.object(self.mp, '_write_resolve_log', return_value=None):
-            _got, out = self._answer(lines, lambda: media._resolve_duplicates_interactively(groups))
-        return applied, out
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None), \
+             mock.patch.object(self.mp, 'ask_key', side_effect=_ask_key), \
+             contextlib.redirect_stderr(errors):
+            _got, out = self._answer(lines, _run)
+        return applied, out + errors.getvalue(), code
 
     def test_duplicates_q_applies_the_pending_actions(self):
         """3 trashes [1] (pending); at the end q applies it."""
-        applied, out = self._resolve("3\nq\n")
+        applied, out, code = self._resolve("3\nq\n")
+        self.assertIsNone(code)
         self.assertEqual(len(applied), 1, out[-900:])
         self.assertIn("All 1 operation(s) successfully applied", out)
 
     def test_duplicates_cap_q_discards_after_asking(self):
-        applied, out = self._resolve("3\nQ\ny\n")
+        applied, out, code = self._resolve("3\nQ\ny\n")
+        self.assertIsNone(code)
         self.assertEqual(applied, [], out[-900:])
         self.assertIn("discard 1 change and quit?", out)
         self.assertIn("1 pending operation(s) were NOT applied", out)
 
     def test_duplicates_cap_q_declined_asks_again(self):
-        applied, out = self._resolve("3\nQ\nn\nq\n")
+        applied, out, _code = self._resolve("3\nQ\nn\nq\n")
         self.assertEqual(len(applied), 1, out[-900:])
 
     def test_duplicates_a_applies_and_stays_on_the_pair(self):
         """A applies what is pending and shows the same pair again; the old A
         applied and quit, so the rest of the walk was lost."""
-        applied, out = self._resolve("3\nA\ns\n", pairs=2)
+        applied, out, _code = self._resolve("3\nA\ns\n", pairs=2)
         self.assertEqual(len(applied), 1, out[-1200:])
         self.assertEqual(out.count("RESOLVING DUPLICATES FOR: movie:film 1 (2023)"), 2, out[-1200:])
         self.assertNotIn("were NOT applied", out)
 
-    def test_duplicates_end_of_input_ends_the_walk(self):
-        applied, out = self._resolve("")
+    def test_duplicates_end_of_input_exits_non_zero_applying_nothing(self):
+        """Task T's case: `printf '' | my-plex <a pair's key> --duplicates
+        --resolve` exited 0 (v12), so a rollout step piping answers in ran on
+        as if the pair were resolved."""
+        applied, out, code = self._resolve("")
+        self.assertEqual(code, 1, out[-900:])
         self.assertEqual(applied, [])
-        self.assertIn("RESOLUTION MODE COMPLETE", out)
+        self.assertIn("--duplicates --resolve: the input ended before an answer", out)
+
+    def test_duplicates_input_ending_after_a_choice_applies_nothing(self):
+        """3 is pending when the input ends at the final question: it is not
+        applied, and the run is no finished one."""
+        applied, out, code = self._resolve("3\n")
+        self.assertEqual(code, 1, out[-900:])
+        self.assertEqual(applied, [])
+        self.assertIn("1 pending operation(s) not applied", out)
+
+    def test_duplicates_ctrl_c_at_a_pair_exits_130_and_ends_the_walk(self):
+        """Ctrl-C at a pair skipped to the next pair, and the run ended 0."""
+        applied, out, code = self._resolve("", pairs=2, interrupt_at="Your choice:")
+        self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(applied, [])
+        self.assertNotIn("RESOLVING DUPLICATES FOR: movie:film 1 (2023)", out)
+        self.assertIn("my-plex: interrupted (Ctrl-C) -- --duplicates --resolve", out)
+
+    def test_duplicates_ctrl_c_at_the_final_question_exits_130_applying_nothing(self):
+        applied, out, code = self._resolve("3\n", interrupt_at="\nYour choice:")
+        self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(applied, [])
 
 class TestUncollectedResolveOutcome(unittest.TestCase):
     """--uncollected --resolve counts a group as fixed only when every movie
@@ -16200,7 +16250,7 @@ class TestErrCodes(unittest.TestCase):
 
     # [ \t]*\( -- a call written `err (1008, ...)` is a call: it escaped both this
     # check and the renumber one-liner for as long as the pattern demanded `err(`.
-    CALL = re.compile(r'(\b(?:err|_stamp_fail|_reencode_failed|_nonfatal_err)[ \t]*\(\s*|_media_api_action[ \t]*\(media_identifier, action, )"?(\d+)"?(?=\s*[,)])')
+    CALL = re.compile(r'(\b(?:err|_stamp_fail|_reencode_failed|_nonfatal_err|wizard_stopped)[ \t]*\(\s*|_media_api_action[ \t]*\(media_identifier, action, )"?(\d+)"?(?=\s*[,)])')
     BARE = re.compile(r'\berr[ \t]*\(\s*(?!"\d{5}"|err_code\b)[^\s)]')
 
     def test_codes_are_unique_and_in_file_order(self):
@@ -16253,6 +16303,7 @@ class TestErrCodes(unittest.TestCase):
         for text in ('err ("00042", "x")', 'err("00042", "x")',
                      '_stamp_fail ("00042", "x")',
                      '_nonfatal_err ("00042", "x")',
+                     'wizard_stopped ("00042", e, "--x", "y")',
                      '_media_api_action (media_identifier, action, "00042")'):
             with self.subTest(text=text):
                 self.assertEqual([m.group(2) for m in self.CALL.finditer(text)],
@@ -20657,6 +20708,57 @@ class TestBadStructureResolve(unittest.TestCase):
         self.assertEqual(payload['folders_scanned'], {})
         self.assertFalse(payload['dry_run'])
 
+    def _stopped_at_the_conflict(self, ask_key: 'Callable[..., str] | None' = None) -> 'tuple[int | str | None, str, list[str]]':
+        """The conflict-only run without --auto: the conflict asks 'Flatten
+        it?' and nothing answers -- the input is empty, or ASK_KEY stands in
+        for Ctrl-C.  Returns (the exit code, stdout and stderr, the names of
+        the resolve logs written)."""
+        import contextlib
+        from unittest import mock
+        m = self._mod()
+        saved = (m.PLEX_Media.OBJ_BY_ID, m.CACHE)
+        self.addCleanup(lambda: (setattr(m.PLEX_Media, 'OBJ_BY_ID', saved[0]), setattr(m, 'CACHE', saved[1])))
+        m.PLEX_Media.OBJ_BY_ID = {
+            'Movie:1': {'type': 'Movie', 'title': 'Some Movie', 'library': 'library1',
+                        'files': {'v1': {'filepath': '/lib/library1/wrapper/deeper/deepest/some.movie.mkv'}}},
+        }
+        m.CACHE = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+        written: list[str] = []
+
+        def _record_log(name: str, _payload: object) -> None:
+            written.append(name)
+        code: 'int | str | None' = None
+        buf = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m, '_write_resolve_log', side_effect=_record_log))
+            stack.enter_context(mock.patch.object(sys, 'stdin', io.StringIO('')))
+            if ask_key is not None:
+                stack.enter_context(mock.patch.object(m, 'ask_key', side_effect=ask_key))
+            stack.enter_context(contextlib.redirect_stdout(buf))
+            stack.enter_context(contextlib.redirect_stderr(buf))
+            try:
+                m.cmd_bad_structure_resolve(scope=None, auto=False, dry_run=False, yes=True)
+            except SystemExit as e:
+                code = e.code
+        return code, buf.getvalue(), written
+
+    def test_input_ending_at_a_conflict_exits_non_zero_after_its_log(self):
+        """The end of the input at 'Flatten it?' ended the walk and the run
+        exited 0, so a rollout step piping answers in ran on as if done."""
+        code, out, written = self._stopped_at_the_conflict()
+        self.assertEqual(code, 1, out[-900:])
+        self.assertIn("--bad-structure --resolve: the input ended before an answer", out)
+        self.assertEqual(written, ['bad_structure_resolve'], "the log is written before the stop")
+        self.assertIn("flattened : 0", out)
+
+    def test_ctrl_c_at_a_conflict_exits_130(self):
+        def _interrupt(*_a: object, **_k: object) -> str:
+            raise KeyboardInterrupt
+        code, out, written = self._stopped_at_the_conflict(ask_key=_interrupt)
+        self.assertEqual(code, 130, out[-900:])
+        self.assertIn("my-plex: interrupted (Ctrl-C) -- --bad-structure --resolve", out)
+        self.assertEqual(written, ['bad_structure_resolve'])
+
     def test_a_flatten_has_Plex_scan_its_folder_even_when_it_watches_the_disk(self):
         """ada, 2026-11-25: 'Scan my library automatically' was on, yet no
         disk event ever came from /Volumes/2, and a moved Movie stayed at its
@@ -22464,7 +22566,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00085 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00092 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
@@ -22757,7 +22859,7 @@ class TestSortToken(unittest.TestCase):
     def test_an_unknown_field_is_an_error_naming_the_fields(self):
         r, out = self._run('genre:romance', 'sort:colour')
         self.assertNotEqual(r.returncode, 0, out)
-        self.assertIn("ERROR 00115 [1]: sort:colour: no field 'colour'", out)
+        self.assertIn("ERROR 00122 [1]: sort:colour: no field 'colour'", out)
         self.assertIn('rating', out)
 
     def test_help_scope_names_the_sort_token(self):
