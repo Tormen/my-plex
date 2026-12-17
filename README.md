@@ -267,10 +267,11 @@ granted by `my-fda add`: name it in `REENCODE_LAUNCHER` and the LaunchDaemon sta
 as root, and it becomes the user. Unset, the LaunchDaemon starts my-plex as
 `RUN_AS_USER`. Where the job's PATH finds `MY_LOAD` (site config, default
 `my-load`), the job carries `--cpu-budget`: each run first becomes `my-load run
---cores 0 --priority 9 "my-plex --reencode --resolve --yes" -- my-plex ...`, so
-it waits while my-load's CPU budget is overrun or a run of priority 9 or more
-is ahead, never behind a test suite that merely asked first, and `my-load
-budget -V` lists it while it runs. A budget that does not answer starts the
+--cores 0 --priority 1 "my-plex --reencode --resolve --yes" -- my-plex ...`, so
+it waits while my-load's CPU budget is overrun or a run of priority 1 or more
+is ahead -- a test suite (priority 5) goes first, as it gates a release someone
+waits on, and the encode can wait an evening -- and `my-load budget -V` lists
+it while it runs. A budget that does not answer starts the
 run at once, with a `WARNING: --cpu-budget: started at once, outside my-load's
 CPU budget -- <why>`; `MY_LOAD` empty, or not found, writes the job without
 the flag, and `--install` says so. The plist names its owner in a comment after the DOCTYPE

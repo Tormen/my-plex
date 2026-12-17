@@ -2769,8 +2769,9 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # MY_LOAD: the my-load whose CPU budget that LaunchDaemon's runs wait in.
 # `--install` writes the job with `--cpu-budget` when MY_LOAD is found on the
 # job's PATH (the PATH of the `--install` run); each run then becomes
-# `my-load run --cores 0 --priority 9 "my-plex --reencode" -- my-plex ...`
-# and starts once the budget has room.  A budget that does not answer: the
+# `my-load run --cores 0 --priority 1 "my-plex --reencode" -- my-plex ...`
+# and starts once the budget has room and no run of priority 1 or more is
+# ahead: the encode can wait an evening.  A budget that does not answer: the
 # run starts at once, with a WARNING.  Empty, or not found: the job is
 # written without it.  SITE config only.
 #
@@ -6223,9 +6224,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  With MY_LOAD found on the job's PATH, the job carries --cpu-budget.")
             print()
             print("--cpu-budget: the run first waits in my-load's CPU budget, as")
-            print("  `my-load run --cores 0 --priority 9 \"my-plex --reencode\" -- my-plex ...`")
+            print("  `my-load run --cores 0 --priority 1 \"my-plex --reencode\" -- my-plex ...`")
             print("  (the same pid, so a launcher that started it still holds it): it waits only")
-            print("  while the budget is overrun or a run of priority 9 or more is ahead.  A")
+            print("  while the budget is overrun or a run of priority 1 or more is ahead -- a")
+            print("  test suite (priority 5) goes first: the encode can wait an evening.  A")
             print("  budget that does not answer: the run starts at once, with a WARNING.")
             print()
             print("CONFIG (in my-plex.conf):")
@@ -39845,10 +39847,11 @@ _execv: "Callable[[str, list[str]], NoReturn]" = os.execv   # a test replaces it
 
 
 def enter_cpu_budget(args: "list[str]") -> None:
-    """--cpu-budget: become `MY_LOAD run --cores 0 --priority 9 "my-plex
+    """--cpu-budget: become `MY_LOAD run --cores 0 --priority 1 "my-plex
     <OPTIONS>" -- my-plex ARGS` (ARGS: this command line without the flag),
     the same pid -- so the run waits only while my-load's CPU budget is
-    overrun or a run of priority 9 or more is ahead, and a Full Disk Access
+    overrun or a run of priority 1 or more is ahead (a suite gates a release
+    someone waits on; the encode can wait an evening), and a Full Disk Access
     launcher that started it still holds it.  Returns, the run going on at
     once, with a WARNING when MY_LOAD is not found or its `budget` does not
     answer, and quietly when MY_LOAD is ''."""
@@ -39875,7 +39878,7 @@ def enter_cpu_budget(args: "list[str]") -> None:
     options = [a for a in args if a.startswith('-') and a != '--config']
     # the venv's python runs the launcher: inside the venv already, so the
     # boot does not exec a second time
-    argv = [my_load, 'run', '--cores', '0', '--priority', '9', ' '.join(['my-plex', *options]), '--',
+    argv = [my_load, 'run', '--cores', '0', '--priority', '1', ' '.join(['my-plex', *options]), '--',
             sys.executable, _boot.LAUNCHER, *args]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -48307,7 +48310,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--run-tests', nargs='?', const='', default=None, metavar='FILTER', help="Run the test suite. Bare: all of it. FILTER: a scope name, or part of a test title.")
     GLOBAL_CMD_PARSER.add_argument('--test-mail', action='store_true', help="Send ONE test mail through MAIL_CMD, the call every warning of my-plex takes; exit 75 when it could only be queued (see --help test-mail).")
     GLOBAL_CMD_PARSER.add_argument('--now', action='store_true', default=False, help="With --reencode --resolve: run now, ignoring REENCODE_SCHEDULE's window.")
-    GLOBAL_CMD_PARSER.add_argument('--cpu-budget', action='store_true', default=False, help="Wait in my-load's CPU budget first (MY_LOAD), as `my-load run --cores 0 --priority 9`; the reencode LaunchDaemon runs so. A budget that does not answer: at once, a WARNING (see --help reencode).")
+    GLOBAL_CMD_PARSER.add_argument('--cpu-budget', action='store_true', default=False, help="Wait in my-load's CPU budget first (MY_LOAD), as `my-load run --cores 0 --priority 1` (last in line); the reencode LaunchDaemon runs so. A budget that does not answer: at once, a WARNING (see --help reencode).")
     GLOBAL_CMD_PARSER.add_argument('--install', action='store_true', help="As root: write this tool's firewall rules, then hand over to RUN_AS_USER, whose run writes the ssh Host entry it connects through, from PLEX_DB_REMOTE; as any other user: that ssh Host entry alone (see --help install).")
 
     add_PLEX_OBJ_TYPE( PLEX_Library )    # Library commands   (fast: local dict lookup)

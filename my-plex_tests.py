@@ -22001,15 +22001,16 @@ class TestReencodeResolve(unittest.TestCase):
                 pass
         return (seen[0] if seen else None), errs.getvalue()
 
-    def test_cpu_budget_becomes_my_load_run_cores_0_priority_9(self):
-        """A run with --cpu-budget waits only while the budget is overrun or a
-        priority-9+ run is ahead -- never behind a suite (priority 5) that
-        merely asked first: it becomes `my-load run --cores 0 --priority 9
-        "<what>" -- <the same command line without the flag>`."""
+    def test_cpu_budget_becomes_my_load_run_cores_0_priority_1(self):
+        """A run with --cpu-budget goes last in my-load's line -- a suite
+        (priority 5) gates a release someone waits on, the encode can wait an
+        evening (the user's decision, my-plex #1, 2026-12-17): it becomes
+        `my-load run --cores 0 --priority 1 "<what>" -- <the same command line
+        without the flag>`."""
         self.m.MY_LOAD = stub = self._my_load_stub()
         args = ['--config', '/etc/x.conf', '--reencode', '--resolve', '--yes']
         argv, errs = self._enter(args)
-        self.assertEqual(argv, [stub, 'run', '--cores', '0', '--priority', '9',
+        self.assertEqual(argv, [stub, 'run', '--cores', '0', '--priority', '1',
                                 'my-plex --reencode --resolve --yes', '--',
                                 sys.executable, self.m._boot.LAUNCHER, *args], errs)
         self.assertEqual(errs, '')
@@ -22042,7 +22043,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-500:] + r.stderr[-500:])
         runs = self.lines('run_calls')
         self.assertEqual(len(runs), 1, runs)
-        self.assertTrue(runs[0].startswith('run --cores 0 --priority 9 my-plex --test-mail -- '), runs)
+        self.assertTrue(runs[0].startswith('run --cores 0 --priority 1 my-plex --test-mail -- '), runs)
         self.assertTrue(runs[0].endswith(f' --config {conf} --test-mail'), runs)
         self.assertEqual(self.lines('mail_calls'), ['warn --must-send my-plex test mail'])
 
