@@ -1139,7 +1139,7 @@ USER_ONLY_KEYS = frozenset({'PLEX_TOKEN', 'PLEX_XML_URL', 'TVDB_API_KEY', 'TMDB_
 SITE_ONLY_KEYS = frozenset({'LITTLE_SNITCH_CLI', 'PLEX_DB_REMOTE', 'PLEX_DB_REMOTE_IDENTITY',
                             'RUN_AS_USER', 'PLEX_API_REMOTE', 'REENCODE_SCHEDULE',
                             'REENCODE_DURATION', 'REENCODE_DAEMON_LABEL', 'REENCODE_LAUNCHER',
-                            'API_KEYS_RECORD'})
+                            'API_KEYS_RECORD', 'MY_LOAD'})
 
 
 def _site_farm_paths() -> list[str]:
@@ -1957,6 +1957,10 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # copies for RUN_AS_USER into DATA_BASE_DIR/<user>/my-plex/api-keys (0600).
     # '' = none: each user sets the keys in their own config.  Site config only.
     'API_KEYS_RECORD': '',
+    # The my-load whose CPU budget the LaunchDaemon's runs wait in
+    # (--cpu-budget).  '' = none, or not found on the job's PATH: the job is
+    # written without it.  Site config only.
+    'MY_LOAD': 'my-load',
     # The command LINE a warning is mailed through, split into words; my-plex
     # appends `warn <SUBJECT>` and writes the body to its stdin.
     'MAIL_CMD': 'my-mail',
@@ -2761,6 +2765,17 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #
 # Example:
 # API_KEYS_RECORD = '/LINKS/global/etc/secrets/my-plex/api-keys'
+
+# MY_LOAD: the my-load whose CPU budget that LaunchDaemon's runs wait in.
+# `--install` writes the job with `--cpu-budget` when MY_LOAD is found on the
+# job's PATH (the PATH of the `--install` run); each run then becomes
+# `my-load run --cores 0 --priority 9 "my-plex --reencode" -- my-plex ...`
+# and starts once the budget has room.  A budget that does not answer: the
+# run starts at once, with a WARNING.  Empty, or not found: the job is
+# written without it.  SITE config only.
+#
+# Default:
+# MY_LOAD = {CONFIG_DEFAULTS['MY_LOAD']!r}
 
 # MAIL_CMD: the command LINE warnings are mailed through, split into words
 # like a shell would; my-plex appends `warn "<SUBJECT>"` and writes the body
@@ -3879,6 +3894,7 @@ REENCODE_DURATION            = CONFIG_DEFAULTS['REENCODE_DURATION']
 REENCODE_DAEMON_LABEL        = CONFIG_DEFAULTS['REENCODE_DAEMON_LABEL']
 REENCODE_LAUNCHER            = CONFIG_DEFAULTS['REENCODE_LAUNCHER']
 API_KEYS_RECORD              = CONFIG_DEFAULTS['API_KEYS_RECORD']
+MY_LOAD: str                 = CONFIG_DEFAULTS['MY_LOAD']
 MAIL_CMD                    = CONFIG_DEFAULTS['MAIL_CMD']
 PROBLEM_CATEGORIES_ENABLED   = CONFIG_DEFAULTS.get('PROBLEM_CATEGORIES_ENABLED', None)
 UNCOLLECTED_MIN_MEMBERS      = CONFIG_DEFAULTS.get('UNCOLLECTED_MIN_MEMBERS', 2)
@@ -6204,6 +6220,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  names the my-plex version.  launchd opens that file as root, so")
             print("  --install's user half makes it RUN_AS_USER's: created first, or -- found")
             print("  another user's -- copied into a file of theirs.  See --help install.")
+            print("  With MY_LOAD found on the job's PATH, the job carries --cpu-budget.")
+            print()
+            print("--cpu-budget: the run first waits in my-load's CPU budget, as")
+            print("  `my-load run --cores 0 --priority 9 \"my-plex --reencode\" -- my-plex ...`")
+            print("  (the same pid, so a launcher that started it still holds it): it waits only")
+            print("  while the budget is overrun or a run of priority 9 or more is ahead.  A")
+            print("  budget that does not answer: the run starts at once, with a WARNING.")
             print()
             print("CONFIG (in my-plex.conf):")
             print(f"  # Threshold — set ONE or BOTH keys (lower wins if both given):")
@@ -6223,7 +6246,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print(f"  REENCODE_DURATION     = {REENCODE_DURATION!r}")
             print(f"  REENCODE_DAEMON_LABEL = {REENCODE_DAEMON_LABEL!r}")
             print(f"  REENCODE_LAUNCHER     = {REENCODE_LAUNCHER!r}")
-            print(f"  MAIL_CMD              = {MAIL_CMD!r}   # see --help test-mail")
+            print(f"  MY_LOAD               = {MY_LOAD!r}")
+            print(f"  MAIL_CMD             = {MAIL_CMD!r}   # see --help test-mail")
             print()
             print( "  PROBLEMS2DISK = {")
             print( "      'reencode': {")
@@ -8727,16 +8751,18 @@ def reencode_daemon_plist(user: str, named: "str | None") -> "dict[str, Any]":
     ~/.my-plex/logs/reencode.launchd.log, beside each run's .json and
     .handbrake.log, so a failed night's planning can be read afterwards --
     hence no -Q: it would send that planning to /dev/null, and launchd
-    mails nothing it could spare."""
+    mails nothing it could spare.  With MY_LOAD found on that PATH, each
+    run first waits in my-load's CPU budget (--cpu-budget)."""
     import pwd
     program = REENCODE_LAUNCHER or _boot.LAUNCHER
     home = pwd.getpwnam(user).pw_dir
     log = reencode_daemon_log(home)
     env ={'PATH': os.environ.get('PATH') or '/usr/bin:/bin:/usr/sbin:/sbin'}
+    budget = ['--cpu-budget'] if cpu_budget_my_load(env['PATH']) else []
     plist: dict[str, Any] = {
         'Label': REENCODE_DAEMON_LABEL,
         'ProgramArguments': [program, *(['--config', os.path.abspath(named)] if named else []),
-                             '--reencode', '--resolve', '--yes'],
+                             *budget, '--reencode', '--resolve', '--yes'],
         'StartCalendarInterval': launchd_intervals(parse_cron(REENCODE_SCHEDULE)),
         'ProcessType': 'Background',
         'EnvironmentVariables': env,
@@ -8797,6 +8823,8 @@ def install_reencode_daemon(user: str, named: "str | None" = None) -> None:
     if REENCODE_LAUNCHER and not os.path.isfile(REENCODE_LAUNCHER):
         err("00043", f"REENCODE_LAUNCHER {REENCODE_LAUNCHER!r} is not there -- no LaunchDaemon written\n"
                      f"  build the launcher first, or empty the key to start my-plex itself")
+    if MY_LOAD and '--cpu-budget' not in plist['ProgramArguments']:
+        print(f"    > outside my-load's CPU budget: MY_LOAD {MY_LOAD!r} is not found on the job's PATH")
     data = _owner_stamped(plistlib.dumps(plist))
     path = os.path.join(LAUNCH_DAEMONS_DIR, f"{REENCODE_DAEMON_LABEL}.plist")
     try:
@@ -39806,6 +39834,54 @@ def cmd_test_mail() -> NoReturn:
                  + "\nPossible reasons:\n  - MAIL_CMD names a program this PATH does not find: name it by its path")
 
 
+def cpu_budget_my_load(path: "str | None" = None) -> "str | None":
+    """MY_LOAD as PATH (default: this run's) finds it, or None when MY_LOAD
+    is '' or not found there.  --install asks it with the job's PATH, the
+    job's --cpu-budget with its own: the same PATH, the same answer."""
+    return shutil.which(MY_LOAD, path=path) if MY_LOAD else None
+
+
+_execv: "Callable[[str, list[str]], NoReturn]" = os.execv   # a test replaces it
+
+
+def enter_cpu_budget(args: "list[str]") -> None:
+    """--cpu-budget: become `MY_LOAD run --cores 0 --priority 9 "my-plex
+    <OPTIONS>" -- my-plex ARGS` (ARGS: this command line without the flag),
+    the same pid -- so the run waits only while my-load's CPU budget is
+    overrun or a run of priority 9 or more is ahead, and a Full Disk Access
+    launcher that started it still holds it.  Returns, the run going on at
+    once, with a WARNING when MY_LOAD is not found or its `budget` does not
+    answer, and quietly when MY_LOAD is ''."""
+    if not MY_LOAD:
+        return
+    my_load = cpu_budget_my_load()
+    why = ""
+    if my_load is None:
+        why = f"MY_LOAD {MY_LOAD!r} is not found on this PATH"
+    else:
+        try:
+            p = subprocess.run([my_load, 'budget'], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=30)
+            if p.returncode != 0:
+                why = (f"`{my_load} budget` rc {p.returncode}: "
+                       + ((p.stderr + p.stdout).strip().splitlines() or ['no output'])[-1])
+        except subprocess.TimeoutExpired:
+            why = f"`{my_load} budget` gave no answer within 30s"
+        except OSError as e:
+            why = f"cannot run {my_load}: {e.strerror or e}"
+    if my_load is None or why:
+        print(f"WARNING: --cpu-budget: started at once, outside my-load's CPU budget -- {why}", file=sys.stderr)
+        return
+    options = [a for a in args if a.startswith('-') and a != '--config']
+    # the venv's python runs the launcher: inside the venv already, so the
+    # boot does not exec a second time
+    argv = [my_load, 'run', '--cores', '0', '--priority', '9', ' '.join(['my-plex', *options]), '--',
+            sys.executable, _boot.LAUNCHER, *args]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _execv(my_load, argv)
+
+
 def _plex_db_here() -> bool:
     """True when the Plex database is on this machine: this IS the server."""
     return bool(PLEX_DB_PATH) and os.path.exists(os.path.expanduser(PLEX_DB_PATH))
@@ -47278,6 +47354,7 @@ def main():
                 VERYVRB = True
                 VRB = True  # very-verbose implies verbose
     _verbosity_from_argv()
+    given_args = sys.argv[1:]     # as typed: --cpu-budget runs them again, before any rewriting below
     sys.argv[1:] = take_run_tests_gate_call(sys.argv[1:])
 
     # Debug: print sys.argv to see what arguments were actually passed
@@ -47317,7 +47394,7 @@ def main():
         '--verbose': 'verbose', '-V': 'verbose', '--debug': 'verbose', '-D': 'verbose',
         '--quiet': 'quiet', '-Q': 'quiet',
         '--install': 'install',
-        '--test-mail': 'test-mail', '--now': 'reencode',
+        '--test-mail': 'test-mail', '--now': 'reencode', '--cpu-budget': 'reencode',
         '--try': 'try', '--dry-run': 'try', '--dry': 'try', '-T': 'try', '-n': 'try',
         '--yes': 'yes', '--no': 'no', '-Y': 'yes', '-N': 'no',
         '--verify-cache': 'verify-cache', '--force-tsv': 'force-tsv',
@@ -48072,6 +48149,7 @@ def main():
     main_parser.add_argument('--install', action='store_true', help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--test-mail', action='store_true', help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--now', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
+    main_parser.add_argument('--cpu-budget', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--excess-versions', metavar='LIMIT', type=int, help=argparse.SUPPRESS)  # Consumed here to protect LIMIT from CMD_OR_PLEXOBJECT
     main_parser.add_argument('--missing', metavar='SHOW', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--all', action='store_true', help=argparse.SUPPRESS, default=False)
@@ -48229,6 +48307,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--run-tests', nargs='?', const='', default=None, metavar='FILTER', help="Run the test suite. Bare: all of it. FILTER: a scope name, or part of a test title.")
     GLOBAL_CMD_PARSER.add_argument('--test-mail', action='store_true', help="Send ONE test mail through MAIL_CMD, the call every warning of my-plex takes; exit 75 when it could only be queued (see --help test-mail).")
     GLOBAL_CMD_PARSER.add_argument('--now', action='store_true', default=False, help="With --reencode --resolve: run now, ignoring REENCODE_SCHEDULE's window.")
+    GLOBAL_CMD_PARSER.add_argument('--cpu-budget', action='store_true', default=False, help="Wait in my-load's CPU budget first (MY_LOAD), as `my-load run --cores 0 --priority 9`; the reencode LaunchDaemon runs so. A budget that does not answer: at once, a WARNING (see --help reencode).")
     GLOBAL_CMD_PARSER.add_argument('--install', action='store_true', help="As root: write this tool's firewall rules, then hand over to RUN_AS_USER, whose run writes the ssh Host entry it connects through, from PLEX_DB_REMOTE; as any other user: that ssh Host entry alone (see --help install).")
 
     add_PLEX_OBJ_TYPE( PLEX_Library )    # Library commands   (fast: local dict lookup)
@@ -48515,6 +48594,9 @@ def main():
     # would hold a run that only prints a few commands until it finished.
     if '--install' in remaining_args:
         cmd_install()      # exits, always
+    # --cpu-budget waits before init(): a run held in line holds no cache lock
+    if safe_getattr(args, 'cpu_budget', False) and args.help is None:
+        enter_cpu_budget([a for a in given_args if a != '--cpu-budget'])
     # --test-mail reads the config and sends one mail: nothing else -- and
     # never when help is asked for (`--test-mail --help`), which wins.
     if safe_getattr(args, 'test_mail', False) and args.help is None:

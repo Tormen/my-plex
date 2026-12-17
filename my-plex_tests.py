@@ -21322,7 +21322,7 @@ class TestReencodeResolve(unittest.TestCase):
              'REENCODE_DURATION', 'REENCODE_POLL_S', 'REENCODE_PLEX_WAIT_S', 'REENCODE_LAUNCHER',
              'REENCODE_DAEMON_LABEL', 'get_trash_dir', 'update_and_save_cache', 'build_media_cache_dict',
              'ensure_plex_api', 'READ_ONLY_MODE', 'OFFLINE', 'CACHE', 'CACHE_FILE',
-             'query_plex_database', 'update_cache_for_library', '_data_home')
+             'query_plex_database', 'update_cache_for_library', '_data_home', 'MY_LOAD', '_execv')
 
     def setUp(self):
         self.m = m = _main_module()
@@ -21939,6 +21939,7 @@ class TestReencodeResolve(unittest.TestCase):
         user = getpass.getuser()
         self.m.REENCODE_SCHEDULE = '30 18 * * 1-5'
         self.m.REENCODE_LAUNCHER = ''
+        self.m.MY_LOAD = ''
         plain = self.m.reencode_daemon_plist(user, None)
         self.assertEqual(plain['UserName'], user)
         self.assertEqual(plain['ProgramArguments'][1:], ['--reencode', '--resolve', '--yes'])
@@ -21948,6 +21949,102 @@ class TestReencodeResolve(unittest.TestCase):
         fda = self.m.reencode_daemon_plist(user, None)
         self.assertNotIn('UserName', fda, "a launcher that drops to the user must start as root")
         self.assertEqual(fda['ProgramArguments'][0], '/Library/PrivilegedHelperTools/fda-x')
+
+    # -- my-load's CPU budget -------------------------------------------------
+    def _my_load_stub(self) -> str:
+        """A my-load: `budget` answers {} -- or ada's ERROR 048 (2026-12-17)
+        while budget-down exists; `run` logs its argv and execs the command."""
+        path = os.path.join(self.stubs, 'my-load')
+        with open(path, 'w') as f:
+            f.write('#!/bin/dash\nD=$(dirname "$0")\ncase $1 in\n'
+                    'budget) if [ -e "$D/budget-down" ]; then\n'
+                    '  echo "ERROR 048: run: $D/run is not the tickets\' folder" >&2; exit 1; fi\n'
+                    '  echo "{}" ;;\n'
+                    'run) echo "$*" >> "$D/run_calls"\n'
+                    '  while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;\nesac\n')
+        os.chmod(path, 0o755)
+        return path
+
+    def test_the_LaunchDaemon_carries_cpu_budget_when_its_PATH_finds_my_load(self):
+        """Task Y (py/my-load design 1): ada, 2026-12-14 18:39, load 47 on 18
+        cores, two my-rollout suites at once -- the nightly job is to wait in
+        my-load's budget.  Written with --cpu-budget only where the job's PATH
+        finds MY_LOAD, so a Plex server without my-load gets no WARNING a night."""
+        import getpass
+        user = getpass.getuser()
+        self.m.REENCODE_SCHEDULE = '30 18 * * *'
+        self.m.REENCODE_LAUNCHER = '/Library/PrivilegedHelperTools/fda-x'
+        self.m.MY_LOAD = self._my_load_stub()
+        args = self.m.reencode_daemon_plist(user, None)['ProgramArguments']
+        self.assertEqual(args, ['/Library/PrivilegedHelperTools/fda-x', '--cpu-budget',
+                                '--reencode', '--resolve', '--yes'], "the launcher stays first")
+        for absent in ('', 'my-load-that-no-PATH-finds'):
+            self.m.MY_LOAD = absent
+            self.assertNotIn('--cpu-budget', self.m.reencode_daemon_plist(user, None)['ProgramArguments'], absent)
+
+    def _enter(self, args: list[str]) -> tuple[list[str] | None, str]:
+        """enter_cpu_budget(ARGS) with os.execv recorded: (its argv or None, stderr)."""
+        seen: list[list[str]] = []
+
+        class Execd(Exception):
+            pass
+
+        def execv(_prog: str, argv: list[str]) -> NoReturn:
+            seen.append(argv)
+            raise Execd()
+        self.m._execv = execv
+        errs = io.StringIO()
+        with contextlib.redirect_stderr(errs):
+            try:
+                self.m.enter_cpu_budget(args)
+            except Execd:
+                pass
+        return (seen[0] if seen else None), errs.getvalue()
+
+    def test_cpu_budget_becomes_my_load_run_cores_0_priority_9(self):
+        """A run with --cpu-budget waits only while the budget is overrun or a
+        priority-9+ run is ahead -- never behind a suite (priority 5) that
+        merely asked first: it becomes `my-load run --cores 0 --priority 9
+        "<what>" -- <the same command line without the flag>`."""
+        self.m.MY_LOAD = stub = self._my_load_stub()
+        args = ['--config', '/etc/x.conf', '--reencode', '--resolve', '--yes']
+        argv, errs = self._enter(args)
+        self.assertEqual(argv, [stub, 'run', '--cores', '0', '--priority', '9',
+                                'my-plex --reencode --resolve --yes', '--',
+                                sys.executable, self.m._boot.LAUNCHER, *args], errs)
+        self.assertEqual(errs, '')
+
+    def test_cpu_budget_runs_at_once_with_a_WARNING_when_the_budget_does_not_answer(self):
+        """ada's my-load, 2026-12-17: `budget` ended in ERROR 048 -- the night's
+        run must start anyway, and say why it is outside the budget."""
+        self.m.MY_LOAD = self._my_load_stub()
+        open(os.path.join(self.stubs, 'budget-down'), 'w').close()
+        argv, errs = self._enter(['--reencode', '--resolve', '--yes'])
+        self.assertIsNone(argv, "it waited for a budget that does not answer")
+        self.assertIn("WARNING: --cpu-budget: started at once, outside my-load's CPU budget -- ", errs)
+        self.assertIn('ERROR 048', errs)
+        self.m.MY_LOAD = 'my-load-that-no-PATH-finds'
+        argv, errs = self._enter(['--reencode'])
+        self.assertIsNone(argv)
+        self.assertIn("MY_LOAD 'my-load-that-no-PATH-finds' is not found", errs)
+        self.m.MY_LOAD = ''
+        self.assertEqual(self._enter(['--reencode']), (None, ''), "MY_LOAD '': at once, quietly")
+
+    def test_cpu_budget_end_to_end_the_run_my_load_starts_is_my_plex(self):
+        """The command after `--` really is my-plex: `--cpu-budget --test-mail`
+        through the stub my-load sends the mail, the flag not passed on."""
+        stub = self._my_load_stub()
+        conf = os.path.join(self.d, 'my-plex.conf')
+        with open(conf, 'w') as f:
+            f.write(f"MAIL_CMD = {os.path.join(self.stubs, 'my-mail')!r}\nMY_LOAD = {stub!r}\n")
+        r = subprocess.run([MAIN_SCRIPT, '--config', conf, '--cpu-budget', '--test-mail'], capture_output=True,
+                           text=True, timeout=E2E_TIMEOUT, env=dict(os.environ, STUB_DIR=self.stubs))
+        self.assertEqual(r.returncode, 0, r.stdout[-500:] + r.stderr[-500:])
+        runs = self.lines('run_calls')
+        self.assertEqual(len(runs), 1, runs)
+        self.assertTrue(runs[0].startswith('run --cores 0 --priority 9 my-plex --test-mail -- '), runs)
+        self.assertTrue(runs[0].endswith(f' --config {conf} --test-mail'), runs)
+        self.assertEqual(self.lines('mail_calls'), ['warn --must-send my-plex test mail'])
 
     def test_the_LaunchDaemon_keeps_each_runs_output_in_my_plexs_log_folder(self):
         """ada's job (2026-12-01): the FDA launcher, `--reencode --resolve --yes
