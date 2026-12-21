@@ -6593,6 +6593,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  On non-dry runs where files were moved or sorted, --sort-new")
             print("  automatically triggers a Plex scan, waits for completion, and")
             print("  refreshes the cache for each affected library (unless --offline).")
+            print("  A library whose scan cannot be triggered (Plex unreachable) is owed")
+            print("  one: a WARNING names it, ~/.my-plex/owed-scans keeps it, and the next")
+            print("  non-dry --sort-new triggers it, with files to sort or without.")
             print()
             print("  episodes.tsv is auto-updated from the episode data source (see")
             print("  EPISODE-DATA-SOURCE column in --list-libraries) if older than 24 hours,")
@@ -9452,11 +9455,13 @@ def _get_worker_prefix():
         return ""  # Can't parse worker number, skip prefix
 
 def plex_retry_operation(operation: object, *args: object, context: str | None = None,
-                         library: str | None = None, **kwargs: object) -> Any:
+                         library: str | None = None, fatal: bool = True, **kwargs: object) -> Any:
     """
     Generic retry wrapper for any PLEX operation with exponential backoff.
     Handles connection throttling/timeouts. During cache update mode, will reduce
-    parallel workers and retry indefinitely. Otherwise exits after retries exhausted.
+    parallel workers and retry indefinitely. Otherwise, once the retries are spent,
+    a fatal ERROR -- or, with fatal=False, the last error raised for a caller that
+    goes on without Plex (a non-required connect).
 
     Usage: plex_retry_operation(lambda: obj.property_name, context="Episode:123 'Pilot' reload()", library="lib6")
     or: plex_retry_operation(some_function, arg1, arg2)
@@ -9514,6 +9519,8 @@ def plex_retry_operation(operation: object, *args: object, context: str | None =
                     # Reset attempt counter to retry with fresh attempts
                     attempt = 0
                     continue
+                elif not fatal:
+                    raise
                 else:
                     # Not in cache update mode - exit
                     error_msg = f"PLEX connection failed after {len(retry_delays) + 1} attempts{ctx}.\n"
@@ -10387,10 +10394,12 @@ def connect_to_plex(plex_url: str, plex_token: str, required: bool = True) -> No
         # Use retry logic for initial connection
         PLEX_SERVER = plex_retry_operation(
             lambda: PlexServer(plex_url, plex_token, session=session, timeout=PLEX_TIMEOUT),
-            context="PlexServer connection"
+            context="PlexServer connection", fatal=required
         )
         if DBG: print(f"{DBGPFX}Connected to Plex server: {PLEX_SERVER.friendlyName}")
-    except PLEX_ERRORS as e:
+    # OSError: the socket errors plex_retry_operation retries beyond
+    # PLEX_ERRORS, raised once its retries are spent (fatal=False).
+    except (*PLEX_ERRORS, OSError) as e:
         if not required:
             PLEX_SERVER = None
             PLEX_CONNECT_ERROR = str(e)
@@ -42586,23 +42595,65 @@ def _load_sort_new_episodes(
     return metadata, all_episodes
 
 
+def _owed_scans_path() -> str:
+    """The libraries OWED a Plex scan, one name per line: a run moved files
+    into them and could not trigger the scan.  Plex shows those files only
+    once the library is scanned, and nothing else would start that scan."""
+    return os.path.join(_data_home(), '.my-plex', 'owed-scans')
+
+
+def _read_owed_scans() -> set[str]:
+    try:
+        with open(_owed_scans_path(), encoding='utf-8') as f:
+            return {ln.strip() for ln in f if ln.strip()}
+    except FileNotFoundError:
+        return set()
+
+
 def _trigger_plex_scan_and_refresh_cache(affected_libs: set[str]) -> None:
-    """Trigger a Plex library scan, wait for completion, and refresh cache for affected libraries."""
-    if not affected_libs or OFFLINE or READ_ONLY_MODE:
+    """Trigger a Plex scan of each affected library -- and of each one an
+    earlier run is owed -- wait for it, and refresh the cache.  A library
+    whose scan cannot be triggered (Plex unreachable, the trigger refused)
+    stays owed one: kept in the owed-scans file, named in one WARNING, and
+    triggered by the next run that calls this, with changes or without."""
+    if OFFLINE or READ_ONLY_MODE:
         return
-    noun = 'library' if len(affected_libs) == 1 else 'libraries'
-    print(f"\nTriggering Plex scan + waiting for {len(affected_libs)} affected {noun}: {', '.join(sorted(affected_libs))}")
+    owed = _read_owed_scans()
+    libs = affected_libs | owed
+    if not libs:
+        return
+    noun = 'library' if len(libs) == 1 else 'libraries'
+    print(f"\nTriggering Plex scan + waiting for {len(libs)} affected {noun}: {', '.join(sorted(libs))}")
+    if owed:
+        print(f"  owed a scan by an earlier run, whose trigger failed: {', '.join(sorted(owed))}")
     plex = ensure_plex_api(required=False)
+    failed: dict[str, str] = {}
+    if plex is None:
+        why = (PLEX_CONNECT_ERROR or 'no Plex connection').splitlines()[0]
+        failed = {lib_name: why for lib_name in libs}
+    else:
+        for lib_name in sorted(libs):
+            try:
+                # A library renamed in Plex since it was owed fails here with
+                # NotFound, named in the WARNING until the file loses it.
+                sec = plex.library.section(lib_name)
+                sec.update()
+            except PLEX_ERRORS as e:
+                failed[lib_name] = f"{type(e).__name__}: {e}"
+                continue
+            try:
+                ok, elapsed = wait_for_plex_scan_complete(plex, lib_name, sec, max_wait=300, verbose=False)
+                print(f"  {lib_name}: scan {'completed' if ok else 'timed out'} in {elapsed:.1f}s")
+            except PLEX_ERRORS as e:
+                # The scan was triggered: Plex finishes it, only the wait failed.
+                print(f"  {lib_name}: scan triggered, waiting for it failed: {e}")
+    if set(failed) != owed:
+        _write_atomically(_owed_scans_path(), ''.join(f"{n}\n" for n in sorted(failed)))
+    for lib_name, why in sorted(failed.items()):
+        print(f"WARNING: {lib_name} is owed a Plex scan -- its trigger failed ({why});"
+              f" the next --sort-new triggers it", file=sys.stderr)
     if plex is None:
         return
-    for lib_name in sorted(affected_libs):
-        try:
-            sec = plex.library.section(lib_name)
-            sec.update()
-            ok, elapsed = wait_for_plex_scan_complete(plex, lib_name, sec, max_wait=300, verbose=False)
-            print(f"  {lib_name}: scan {'completed' if ok else 'timed out'} in {elapsed:.1f}s")
-        except PLEX_ERRORS as e:
-            print(f"  {lib_name}: scan failed: {e}")
     update_cache_for_library(None)
     print("Cache refreshed; ready for next command.")
 
@@ -43426,7 +43477,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     else:
         print("\nNothing to sort.")
 
-    if not dry_run and affected_libs:
+    if not dry_run:  # with no affected library too: an earlier run's owed scan
         _trigger_plex_scan_and_refresh_cache(affected_libs)
 
     # v2.24: after series sorting, also run MOVIE routing if the user has

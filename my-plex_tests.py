@@ -7684,6 +7684,85 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         wait_off.assert_not_called()
         cache_off.assert_not_called()
 
+    def test_sort_new_scan_trigger_failed_is_owed_and_triggered_next_run(self):
+        """One host 2026-12-21 00:53, a nightly 'my-plex --sort-new --yes':
+        after sorting an episode, 'Triggering Plex scan + waiting for 1
+        affected library' got 4 retries, then 'ERROR 00057 PLEX connection
+        failed after 5 attempts [PlexServer connection]. Last error:
+        ConnectionError RemoteDisconnected' -- the run died and no later run
+        knew the library was owed a scan.  Now the run goes on, names the
+        library owed one, and the next run (nothing new to sort) scans it."""
+        from unittest import mock
+        import http.client
+        import socket
+        import requests
+        # What requests raises when the server closes the connection unanswered.
+        remote_disconnected: Exception = requests.exceptions.ConnectionError(
+            self.mp.urllib3.exceptions.ProtocolError('Connection aborted.', http.client.RemoteDisconnected(
+                'Remote end closed connection without response')))
+        fresh_78 = [{'season': 0, 'episode': 78, 'date': '2026-09-23', 'title': 'Folge 78'}]
+        fn_78 = 'Show__Folge_78_26.09.23_20-15_zdf_90_TVOON_DE.HQ.mp4'
+        fn_skip = 'Show__Folge_99_26.11.01_20-15_zdf_90_TVOON_DE.HQ.mp4'
+        owed_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, owed_dir, True)
+        owed_file = os.path.join(owed_dir, 'owed-scans')
+        saved_timeout = socket.getdefaulttimeout()
+        self.addCleanup(socket.setdefaulttimeout, saved_timeout)
+
+        def _run(files: list[str], plex: Any) -> tuple[str, str]:
+            self._setup_sort_new_fixture(fresh_78, files)
+            self.mp.FORCE_TSV = False
+            self.mp.OFFLINE = False
+            out, err_out = io.StringIO(), io.StringIO()
+            args = mock.MagicMock(redo=False, yes=False, force=False)
+            with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
+                 mock.patch.object(self.mp, 'scrape_episodes',
+                                   return_value=({'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'}, fresh_78)), \
+                 mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
+                 mock.patch.object(self.mp, '_sort_new_movies'), \
+                 mock.patch.object(self.mp, '_write_resolve_log'), \
+                 mock.patch.object(self.mp, 'my_plex_file_operation', return_value=(True, [])), \
+                 mock.patch.object(self.mp.subprocess, 'run',
+                                   return_value=mock.MagicMock(returncode=0, stdout='', stderr='')), \
+                 mock.patch.object(self.mp, '_owed_scans_path', return_value=owed_file), \
+                 mock.patch.object(self.mp, 'PLEX_SERVER', plex), \
+                 mock.patch.object(self.mp, 'PLEX_CONNECT_ERROR', None), \
+                 mock.patch.object(self.mp, 'PLEX_URL', 'http://plex.invalid:32400'), \
+                 mock.patch.object(self.mp, 'PLEX_TOKEN', 'not-a-token'), \
+                 mock.patch.object(self.mp, 'READ_ONLY_MODE', False), \
+                 mock.patch.object(self.mp, 'FORCE_CACHE_UPDATE', False), \
+                 mock.patch.object(self.mp.time, 'sleep'), \
+                 mock.patch.object(self.mp, 'PlexServer', side_effect=remote_disconnected), \
+                 mock.patch.object(self.mp, 'wait_for_plex_scan_complete', return_value=(True, 0.2)), \
+                 mock.patch.object(self.mp, 'update_cache_for_library'), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_out):
+                cmd_sort_new(args, dry_run=False, target='Series:3295')
+            return out.getvalue(), err_out.getvalue()
+
+        # 1. Plex closes every connect without a response: the run ends, names lib6.
+        out1, err1 = _run([fn_78], None)
+        self.assertIn('Triggering Plex scan + waiting for 1 affected library: lib6', out1)
+        self.assertNotIn('ERROR', err1)
+        self.assertIn('WARNING: lib6 is owed a Plex scan -- its trigger failed (', err1)
+        self.assertIn('RemoteDisconnected', err1)
+        self.assertIn('the next --sort-new triggers it', err1)
+        with open(owed_file) as f:
+            self.assertEqual(f.read(), 'lib6\n')
+
+        # 2. The next run, nothing new to sort, Plex back: lib6 is scanned, no longer owed.
+        sec = mock.MagicMock()
+        plex = mock.MagicMock()
+        plex.library.section.return_value = sec
+        out2, err2 = _run([fn_skip], plex)
+        self.assertIn('Triggering Plex scan + waiting for 1 affected library: lib6', out2)
+        self.assertIn('owed a scan by an earlier run, whose trigger failed: lib6', out2)
+        plex.library.section.assert_called_once_with('lib6')
+        sec.update.assert_called_once_with()
+        self.assertIn('lib6: scan completed', out2)
+        self.assertNotIn('owed a Plex scan', err2)
+        with open(owed_file) as f:
+            self.assertEqual(f.read(), '')
+
 
 class TestUncataloguedFilepathInfo(unittest.TestCase):
     """Passing a filesystem path (/...) to `my-plex <PATH>` or `--info <PATH>`
