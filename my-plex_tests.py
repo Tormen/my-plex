@@ -7584,11 +7584,15 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         self.assertIn('--offline', out_offline)
         self.assertIn('--force-tsv', out_offline)
 
-    def test_sort_new_dry_run_summary_and_failure_reason_with_err_code(self):
+    def test_sort_new_dry_run_summary_and_skip_reason_for_a_name_without_sxxeyy(self):
+        # The real case (ada, my-otr's nightly --sort-new --yes, 2026-12-19..21):
+        # 'Quiz Giganten.mkv' summed up as "1 failed" with no reason in the
+        # summary.  A name without SxxEyy, air date or matching episode is a
+        # skip (no certain SxxEyy) with its reason, like a date not in the TSV.
         from unittest import mock
         fresh_78 = [{'season': 0, 'episode': 78, 'date': '2026-09-23', 'title': 'Folge 78'}]
         fn_ok = 'Show__Folge_78_26.09.23_20-15_zdf_90_TVOON_DE.HQ.mp4'
-        fn_bad = 'Show_without_any_number_or_date.mkv'
+        fn_bad = 'Quiz Giganten.mkv'
         self._setup_sort_new_fixture(fresh_78, [fn_ok, fn_bad])
         self.mp.FORCE_TSV = False
         self.mp.OFFLINE = False
@@ -7609,11 +7613,13 @@ class TestSortNewDatePrecedence(unittest.TestCase):
 
         out = out_buf.getvalue()
         err_out = err_buf.getvalue()
-        self.assertIn('1 would sort, 1 failed', out)
+        self.assertIn('[skip] Quiz Giganten.mkv\n'
+                      '           no SxxEyy marker, air date, or matching episode in its name', out)
+        self.assertIn('2 unsorted file(s), 1 would sort, 1 skipped (no certain SxxEyy)\n', out)
         self.assertNotIn('1 sorted', out)
-        self.assertIn('--try: 1 episodes would sort, 1 failed across 1 series.  No changes applied.', out)
+        self.assertIn('--try: 1 episodes would sort, 0 failed across 1 series.  No changes applied.', out)
         self.assertNotIn('\nDone:', out)
-        self.assertRegex(err_out, r'ERROR \d{5} \[1\]: Series:3295: Show_without_any_number_or_date\.mkv: cannot determine SxxEyy')
+        self.assertNotIn('ERROR', err_out)
 
     def test_sort_new_triggers_implicit_scan_and_cache_refresh(self):
         from unittest import mock
