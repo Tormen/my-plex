@@ -17623,6 +17623,30 @@ class TestInstallFirewallRules(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_install_warns_when_root_rule_misses_the_users_PLEX_URL(self):
+        """The real case (ada, 2026-12-21): the site config's PLEX_API_REMOTE
+        named the server's plex.direct name, so root's --install wrote only
+        plex.direct rules; me's own PLEX_URL was http://192.168.192.252:32400,
+        so every run connected to the bare IP, which no rule covered.  Little
+        Snitch held it behind an alert and an --update-cache waited 8 h.  The
+        user half said "firewall rules by root's half" -- true of the rules,
+        false of the connection.  It must say no rule covers that server."""
+        d, conf, _stub, _sentinel = self._sentinel_conf()
+        try:
+            with open(conf, 'a') as f:
+                f.write("PLEX_API_REMOTE = '192-168-192-252.abc123.plex.direct:32400'\n"
+                        "PLEX_URL = 'http://192.168.192.252:32400'\n")
+            r = self._run('--config', conf, '--install')
+            self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr[-600:])
+            said = [ln for ln in r.stderr.splitlines() if ln.startswith('WARNING: ')]
+            self.assertEqual(len(said), 1, f"not ONE WARNING:\n{r.stderr[-800:]}")
+            for part in ('192.168.192.252:32400 (PLEX_URL)', 'PLEX_API_REMOTE',
+                         'https://192-168-192-252.abc123.plex.direct:32400'):
+                self.assertIn(part, said[0], f"the WARNING does not name {part!r}: {said[0]}")
+            self.assertIn('none for your Plex server;', r.stdout, r.stdout[-600:])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_the_line_about_root_names_whose_rules_root_would_write(self):
         """#44 review: the line said root's run "writes them for RUN_AS_USER"
         -- the KEY, byte for byte the same whoever ran it.  Root writes every
@@ -20823,6 +20847,50 @@ class TestInstallPlexRule(_RootInstallCase):
                          f"a Plex rule was invented with nothing configured:\n"
                          + "\n".join(lines))
 
+class TestPlexRuleGap(unittest.TestCase):
+    """_plex_rule_gap: does root's API rule (from PLEX_API_REMOTE) cover the
+    server a run connects to (PLEX_URL, else PLEX_XML_URL)?  Adversarial in
+    both directions: a gap that is not one would warn on every run, and a
+    miss is the 8-hour hang of ada, 2026-12-21."""
+
+    def gap(self, api: str, url: str = '', xml: str = '', cli: str = '/bin/sh') -> 'str | None':
+        mp = _import_tool('mp_rulegap')
+        mp.LITTLE_SNITCH_CLI, mp.PLEX_API_REMOTE, mp.PLEX_URL, mp.PLEX_XML_URL = cli, api, url, xml
+        return mp._plex_rule_gap()
+
+    def test_the_real_case_bare_ip_against_a_plex_direct_rule(self):
+        said = self.gap('192-168-192-252.abc123.plex.direct:32400', 'http://192.168.192.252:32400')
+        self.assertIsNotNone(said)
+        self.assertIn('https://192-168-192-252.abc123.plex.direct:32400', str(said))
+
+    def test_a_plex_direct_url_is_covered_by_the_domain_rule(self):
+        self.assertIsNone(self.gap('192-168-192-252.abc123.plex.direct:32400',
+                                   'https://192-168-192-252.abc123.plex.direct:32400'))
+        # the rule names the domain: the same server under a changed IP label too
+        self.assertIsNone(self.gap('192-168-192-252.abc123.plex.direct:32400',
+                                   xml='https://10-0-0-5.abc123.plex.direct:32400/x?X-Plex-Token=t'))
+
+    def test_another_port_is_a_gap(self):
+        said = self.gap('192.168.1.5:32400', 'http://192.168.1.5:32401')
+        self.assertIn('192.168.1.5:32401 (PLEX_URL)', str(said))
+        self.assertIn('http://192.168.1.5:32400', str(said))
+
+    def test_the_same_address_is_covered(self):
+        self.assertIsNone(self.gap('192.168.1.5', 'http://192.168.1.5:32400'))
+
+    def test_PLEX_XML_URL_is_named_when_it_is_the_one_used(self):
+        said = self.gap('plex.example.net:32400', xml='http://192.168.1.5:32400/x?X-Plex-Token=t')
+        self.assertIn('(PLEX_XML_URL)', str(said))
+
+    def test_no_PLEX_API_REMOTE_means_no_rule_at_all(self):
+        self.assertIn('which is not set', str(self.gap('', 'http://192.168.1.5:32400')))
+
+    def test_no_firewall_tool_or_no_server_says_nothing(self):
+        self.assertIsNone(self.gap('plex.example.net', 'http://192.168.1.5:32400',
+                                   cli='/nonexistent/my-little-snitch'))
+        self.assertIsNone(self.gap('plex.example.net'))
+
+
 class TestReadmeIsFound(unittest.TestCase):
     """The README claims may only go quiet where there IS no README.
 
@@ -23280,7 +23348,7 @@ _UNITTEST_SCOPES = {
     'tools':      [TestSshOptions, TestRunToolLocally, TestRunToolOnPLEXServer, TestNoSshWithoutAHost],
     'quiet':      [TestQuiet],
     'venv':       [TestVenvDetection, TestVenvRebuildOnPythonMinor],
-    'install':    [TestInstallFirewallRules, TestInstallPlexRule, TestInstallSshEntry, TestInstallAsRoot],
+    'install':    [TestInstallFirewallRules, TestInstallPlexRule, TestPlexRuleGap, TestInstallSshEntry, TestInstallAsRoot],
     'conf-template': [TestConfigTemplateCoversEveryKey, TestCreateConfig],
     'readme':     [TestReadmeFlagsExist, TestReadmeIsFound, TestReadmeInstallOutput],
     'config':     [TestConfigLayers, TestPlexDbPathRequired, TestConfigEnvVar, TestSecretArgs, TestISO639Mapping, TestAutoResolveConfig, TestResolveNoAudioLanguage,

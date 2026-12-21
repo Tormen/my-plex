@@ -7658,7 +7658,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("PLEX_API_REMOTE ('host[:port]', 32400 when no port is given) --")
             print("root reads no other key for it, since a PLEX_URL may be a user's")
             print('own; without a firewall tool, the run as you names PLEX_URL or the')
-            print('host in PLEX_XML_URL too. The ssh endpoint comes from')
+            print('host in PLEX_XML_URL too. With a firewall tool, a PLEX_URL (or')
+            print('PLEX_XML_URL) naming another server than PLEX_API_REMOTE -- the')
+            print('bare IP where the rule names the plex.direct name -- gets no rule:')
+            print('--install and every connect to Plex then print a WARNING naming')
+            print('both, since the firewall holds that connection unanswered.')
+            print('The ssh endpoint comes from')
             print('PLEX_DB_REMOTE, never from the ssh alias: root would look that up')
             print("in root's ssh config, and on a fresh machine it is written only")
             print('after root hands over. With no Plex server configured it gets no')
@@ -8492,13 +8497,6 @@ def _plex_remote() -> tuple[str, Literal['address', 'domain', 'host'], int] | No
     None when no Plex server is configured: a published tool meets that, and
     --install then says so rather than inventing a rule.
     """
-    from urllib.parse import urlparse
-
-    def _configured(value: str | None) -> str:
-        value = (value or '').strip()
-        # the '< PLEASE CONFIGURE ... >' placeholders are not a URL
-        return '' if value.startswith('<') else value
-
     api = (PLEX_API_REMOTE or '').strip()
     if api:
         # The address alone: root reads the site config only, and the token
@@ -8511,22 +8509,67 @@ def _plex_remote() -> tuple[str, Literal['address', 'domain', 'host'], int] | No
     elif _AS_ROOT:
         return None
     else:
-        url = _configured(PLEX_URL)
-        if not url:
-            xml = _configured(PLEX_XML_URL)
-            if not xml:
-                return None
-            url = xml                      # host and port are all this needs
-        parsed = urlparse(url if '//' in url else f'//{url}')
-        if not parsed.hostname:
+        endpoint = _plex_url_endpoint()
+        if endpoint is None:
             return None
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        host, port, _key = endpoint
     if _remote_kind(host) == 'address':
         return (host, 'address', port)
     if host == 'plex.direct' or host.endswith('.plex.direct'):
         return ('plex.direct', 'domain', port)
     return (host, 'host', port)
+
+
+def _plex_url_endpoint() -> tuple[str, int, str] | None:
+    """(host, port, key) of the Plex server a run CONNECTS to: PLEX_URL,
+    else PLEX_XML_URL -- the user's keys, which win in every run of theirs;
+    KEY names the one it came from.  None when neither is configured."""
+    from urllib.parse import urlparse
+
+    for key, value in (('PLEX_URL', PLEX_URL), ('PLEX_XML_URL', PLEX_XML_URL)):
+        url = (value or '').strip()
+        # the '< PLEASE CONFIGURE ... >' placeholders are not a URL
+        if not url or url.startswith('<'):
+            continue
+        parsed = urlparse(url if '//' in url else f'//{url}')
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80), key
+    return None
+
+
+def _plex_rule_gap() -> str | None:
+    """Why no firewall rule covers the Plex server this run connects to, or
+    None when one does (or no firewall tool is there to write one).
+
+    Root's --install writes the API rule from PLEX_API_REMOTE alone (#33),
+    while a run connects to PLEX_URL / PLEX_XML_URL.  When the two name
+    different servers -- 'http://192.168.192.252:32400' against
+    '192-168-192-252.<hash>.plex.direct:32400', the same machine -- Little
+    Snitch holds every connection behind an alert, and an unattended run
+    waits on it for hours with no error of its own (ada, 2026-12-21: an
+    --update-cache stuck 8 h).  The text names both and the fix."""
+    endpoint = _plex_url_endpoint()
+    if endpoint is None or not os.path.isfile(LITTLE_SNITCH_CLI):
+        return None
+    host, port, key = endpoint
+    api = (PLEX_API_REMOTE or '').strip()
+    if not api:
+        return (f"no firewall rule covers the Plex server {host}:{port} ({key}) -- root's"
+                f" --install writes it only from PLEX_API_REMOTE in the site config, which"
+                f" is not set, so Little Snitch holds this connection behind an alert")
+    rule = _plex_remote()
+    assert rule is not None    # PLEX_API_REMOTE is set: _plex_remote parses it or dies
+    remote, kind, rule_port = rule
+    if rule_port == port and (host == remote or (kind == 'domain' and host.endswith('.plex.direct'))):
+        return None
+    # A plex.direct name is the server's certificate name; an address or a
+    # plain host is served over http as well.
+    url = f"{'https' if kind == 'domain' else 'http'}://{api if ':' in api else f'{api}:{rule_port}'}"
+    return (f"no firewall rule covers the Plex server {host}:{port} ({key}) -- root's"
+            f" --install writes it for {api} (PLEX_API_REMOTE in the site config), so Little"
+            f" Snitch holds this connection behind an alert; point {key} in your config"
+            f" at the server PLEX_API_REMOTE names: {url}")
 
 
 def _install_db_remote() -> tuple[str, str, int]:
@@ -9409,6 +9452,10 @@ def cmd_install() -> NoReturn:
             print(f"   > {tail[0]:24s} {why}")
         print(f"    > LITTLE_SNITCH_CLI in the site config points at it elsewhere")
         firewall = "no firewall rule (no my-little-snitch)"
+    gap = _plex_rule_gap()
+    if gap:
+        print(f"WARNING: {gap}", file=sys.stderr, flush=True)
+        firewall += ", none for your Plex server"
     print()
     ssh_half = _install_ssh_entry(remote)
     print()
@@ -10349,6 +10396,11 @@ def connect_to_plex(plex_url: str, plex_token: str, required: bool = True) -> No
     if OFFLINE:
         PLEX_SERVER = None
         return
+
+    # Said before the connect: Little Snitch may hold it for hours.
+    gap = _plex_rule_gap()
+    if gap:
+        print(f"WARNING: {gap}", file=sys.stderr, flush=True)
 
     try:
         #from plexapi.myplex import MyPlexAccount

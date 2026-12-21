@@ -388,7 +388,12 @@ carries its port, because 32400 is not the default a rule assumes. For a
 `*.plex.direct` server it names the **domain**: that host name carries the
 server's own LAN IP, so a rule naming the host would stop matching -- back
 into an alert -- the next time that IP changes. A bare IP becomes an
-address rule, any other name a host rule.
+address rule, any other name a host rule. So a user's `PLEX_URL` (or
+`PLEX_XML_URL`) must name the server as `PLEX_API_REMOTE` does: a bare IP
+where the rule names the plex.direct name matches no rule, and the firewall
+holds every connection unanswered. Where the firewall tool is there, the
+user half of `--install` and every connect to Plex print a `WARNING` naming
+both and the URL to set.
 
 **What root reads.** The site config alone, or a file named by
 `$MY_PLEX_CONFIG` or `--config` -- each only as [Configuration](#configuration)
