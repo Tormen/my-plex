@@ -22499,6 +22499,60 @@ class TestPlexErrorsAreReported(unittest.TestCase):
         create.assert_called_once()
 
 
+class TestPlexRetrySchedule(unittest.TestCase):
+    """One host 2026-12-21 00:53, a nightly 'my-plex --sort-new --yes': the
+    scan trigger's connect printed 'timeout [PlexServer connection], retry 1/5
+    in 5s...' up to 'retry 4/5 in 2min...', then 'ERROR 00057 ... after 5
+    attempts ... Last error: ConnectionError: (... RemoteDisconnected(...))'
+    -- every retry called a timeout what was a closed connection, and the
+    waits were a hard-coded [5, 30, 60, 120] while PLEX_RETRY_DELAYS
+    defaults to [5, 30, 60, 120, 240, 480]."""
+
+    def setUp(self) -> None:
+        self.mp = _main_module()
+
+    def _retry(self, error: Exception, delays: list[float]) -> tuple[str, float]:
+        """Runs a connect that always fails with `error` under `delays`:
+        (stdout, the seconds slept)."""
+        from unittest import mock
+
+        def connect() -> None:
+            raise error
+
+        out = io.StringIO()
+        with mock.patch.object(self.mp, 'PLEX_RETRY_DELAYS', delays), \
+             mock.patch.object(self.mp, 'FORCE_CACHE_UPDATE', False), \
+             mock.patch.object(self.mp.time, 'sleep') as sleep, \
+             contextlib.redirect_stdout(out):
+            with self.assertRaises(type(error)):
+                self.mp.plex_retry_operation(connect, context="PlexServer connection", fatal=False)
+        return out.getvalue(), sum(c.args[0] for c in sleep.call_args_list)
+
+    def test_waits_the_configured_delays_and_names_the_error(self):
+        import http.client
+        remote_disconnected = self.mp.requests.exceptions.ConnectionError(
+            self.mp.urllib3.exceptions.ProtocolError('Connection aborted.', http.client.RemoteDisconnected(
+                'Remote end closed connection without response')))
+        out, slept = self._retry(remote_disconnected, [5, 30, 60, 120, 240, 480])
+        self.assertEqual(out.splitlines(), [
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 1/7 in 5s...",
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 2/7 in 30s...",
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 3/7 in 1min...",
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 4/7 in 2min...",
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 5/7 in 4min...",
+            "ConnectionError RemoteDisconnected [PlexServer connection], retry 6/7 in 8min...",
+        ])
+        self.assertAlmostEqual(slept, 935, places=3)
+
+    def test_a_read_timeout_is_named_so_and_a_short_schedule_is_kept(self):
+        out, slept = self._retry(self.mp.requests.exceptions.ReadTimeout('read timed out'), [1, 90])
+        self.assertEqual(out.splitlines(), [
+            "ReadTimeout [PlexServer connection], retry 1/3 in 1s...",
+            "ReadTimeout [PlexServer connection], retry 2/3 in 1.5min...",
+        ])
+        self.assertAlmostEqual(slept, 91, places=3)
+
+
 class TestStrictTypingBugs(unittest.TestCase):
     """The bugs strict typing found: each test is the input that made the old
     code answer wrongly, and fails on it."""
@@ -23386,7 +23440,7 @@ _UNITTEST_SCOPES = {
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
     'typing-bugs':        [TestStrictTypingBugs],
-    'plex-errors':        [TestPlexErrorsAreReported],
+    'plex-errors':        [TestPlexErrorsAreReported, TestPlexRetrySchedule],
     'resolver':           [TestResolverHandsBackTheItem],
 }
 

@@ -9501,6 +9501,25 @@ def _get_worker_prefix():
     except (ValueError, IndexError):
         return ""  # Can't parse worker number, skip prefix
 
+def _retry_wait_str(seconds: float) -> str:
+    """A PLEX_RETRY_DELAYS wait as a retry line shows it: '30s', '2min', '1.5min'."""
+    return f"{seconds / 60:g}min" if seconds >= 60 else f"{seconds:g}s"
+
+def _error_and_cause(e: BaseException) -> str:
+    """The error's class, then the class of the innermost error it wraps when
+    that is another: requests wraps urllib3's error, which wraps http.client's,
+    so a closed connection reads 'ConnectionError RemoteDisconnected'."""
+    inner: BaseException = e
+    for _ in range(5):  # requests -> urllib3 -> http.client is three deep
+        reason = getattr(inner, 'reason', None)  # urllib3's MaxRetryError keeps it there
+        nested = reason if isinstance(reason, BaseException) else next(
+            (a for a in reversed(inner.args) if isinstance(a, BaseException)), None)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        if nested is None:
+            break
+        inner = nested
+    name, cause = type(e).__name__, type(inner).__name__
+    return name if cause == name else f"{name} {cause}"
+
 def plex_retry_operation(operation: object, *args: object, context: str | None = None,
                          library: str | None = None, fatal: bool = True, **kwargs: object) -> Any:
     """
@@ -9513,9 +9532,10 @@ def plex_retry_operation(operation: object, *args: object, context: str | None =
     Usage: plex_retry_operation(lambda: obj.property_name, context="Episode:123 'Pilot' reload()", library="lib6")
     or: plex_retry_operation(some_function, arg1, arg2)
 
-    Retry schedule: 5s, 30s, 1min, 2min (total of 5 attempts: initial + 4 retries).
+    Retry schedule: PLEX_RETRY_DELAYS, one wait per retry (attempts = its length + 1);
+    each retry line names the error it got.
     """
-    retry_delays = [5, 30, 60, 120]  # 5s, 30s, 1min, 2min
+    retry_delays: list[float] = PLEX_RETRY_DELAYS
 
     attempt = 0
     while True:  # Loop indefinitely during cache update, exit otherwise
@@ -9584,7 +9604,7 @@ def plex_retry_operation(operation: object, *args: object, context: str | None =
 
             # Track retry statistics during cache rebuild
             if FORCE_CACHE_UPDATE:
-                retry_level = attempt + 1  # 1-based retry level (1, 2, 3, 4)
+                retry_level = attempt + 1  # 1-based retry level (1..len(retry_delays))
                 PLEX_Media.retry_count += 1
                 PLEX_Media.retry_wait_time += wait_time
                 # Track by level
@@ -9593,13 +9613,9 @@ def plex_retry_operation(operation: object, *args: object, context: str | None =
                 PLEX_Media.retry_by_level[retry_level]['count'] += 1
                 PLEX_Media.retry_by_level[retry_level]['wait_time'] += wait_time
 
-            # Format wait time for display
-            if wait_time >= 60:
-                wait_str = f"{wait_time // 60}min"
-            else:
-                wait_str = f"{wait_time}s"
-
-            print(f"{prefix}{lib}timeout{ctx}, retry {attempt + 1}/{len(retry_delays) + 1} in {wait_str}...")
+            got = cast(BaseException, e)  # e's type joins urllib3's, unknown where its stubs are not
+            print(f"{prefix}{lib}{_error_and_cause(got)}{ctx}, retry {attempt + 1}/{len(retry_delays) + 1}"
+                  f" in {_retry_wait_str(wait_time)}...")
 
             # Sleep in small intervals to allow quick shutdown response
             for _ in range(int(wait_time * 10)):
@@ -27015,8 +27031,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     current_item_type: "str | None" = None  # 'movies' or 'series'
     # Retry statistics tracking
     retry_count = 0  # Total number of retries during cache rebuild
-    retry_wait_time = 0  # Total seconds spent waiting in retries
-    retry_by_level: dict[int, dict[str, int]] = {}  # Dict: key=retry_level (1-4), value={'count': N, 'wait_time': seconds}
+    retry_wait_time: float = 0  # Total seconds spent waiting in retries
+    retry_by_level: dict[int, dict[str, float]] = {}  # key=retry_level (1..len(PLEX_RETRY_DELAYS)), value={'count': N, 'wait_time': seconds}
     # Cache-rebuild scratch state (set dynamically during --update-cache)
     _cache_missing_guid: bool = False
     _preserved_file_metadata: dict[str, dict[str, Any]] = {}  # filepath -> its file_metadata (ffprobe's JSON)
@@ -28020,16 +28036,13 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print(f"\nRetry Statistics:", flush=True)
                 print(f"  Total retries: {PLEX_Media.retry_count} attempts", flush=True)
 
-                # Define retry delay labels matching the retry_delays array
-                retry_labels = {1: "(5s)", 2: "(30s)", 3: "(1min)", 4: "(2min)"}
-
-                # Print stats for each retry level
+                # Print stats for each retry level, labelled with its PLEX_RETRY_DELAYS wait
                 for level in sorted(PLEX_Media.retry_by_level.keys()):
                     stats = PLEX_Media.retry_by_level[level]
                     count = stats['count']
                     wait_time = stats['wait_time']
-                    label = retry_labels.get(level, f"({wait_time//count}s)")
-                    print(f"  Retry {level}/5 {label}: {count:3d} attempts = {wait_time:4.0f} seconds", flush=True)
+                    label = f"({_retry_wait_str(PLEX_RETRY_DELAYS[level - 1])})"
+                    print(f"  Retry {level}/{len(PLEX_RETRY_DELAYS) + 1} {label}: {count:3d} attempts = {wait_time:4.0f} seconds", flush=True)
 
                 # Total wait time summary
                 total_wait = PLEX_Media.retry_wait_time
