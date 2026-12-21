@@ -7467,6 +7467,9 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         series_dir = os.path.join(root, 'tagesschau')
         s0x_dir = os.path.join(series_dir, 's0x')
         os.makedirs(s0x_dir)
+        # No Plex server over SSH before the fixture's TSV is written: the
+        # library is this temp dir, and a test reaches no host.
+        self.mp.PLEX_DB_REMOTE_HOST = ''
         write_episodes_tsv(
             os.path.join(series_dir, 'episodes.tsv'),
             {'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'},
@@ -7482,9 +7485,22 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         media.OBJ_BY_SERIES_EPISODES = {'Series:3295': {}}
         lib.OBJ_DICT = {'lib6': mock.MagicMock(locations=[root])}
         lib.OBJ_DICT_TYPE = {'lib6': 'Series'}
-        self.mp.PLEX_DB_REMOTE_HOST = ''
         self.mp.SORT_NEW_SCAN_LOCATIONS = ['.', 's0x']
         self.mp._SORT_NEW_LOCATIONS_COMPILED = None
+
+    def test_fixture_writes_its_tsv_locally_whatever_the_configured_host(self):
+        # The real case (ada, 2026-12-21): with PLEX_DB_REMOTE_HOST = 'my-plex'
+        # from the site config, the fixture printed "WARNING: Failed to write
+        # .../tagesschau/episodes.tsv via SSH: ssh: Could not resolve hostname
+        # my-plex" -- its TSV was written before the host was cleared.
+        from unittest import mock
+        self.mp.PLEX_DB_REMOTE_HOST = 'my-plex'
+        with mock.patch.object(self.mp, '_ssh_args',
+                               side_effect=AssertionError('the fixture started ssh')):
+            self._setup_sort_new_fixture(
+                [{'season': 0, 'episode': 78, 'date': '2026-09-23', 'title': 'Folge 78'}], [])
+        series_dir = self.mp.PLEX_Media.OBJ_BY_ID['Series:3295']['file']
+        self.assertTrue(os.path.isfile(os.path.join(series_dir, 'episodes.tsv')))
 
     def test_dated_files_use_tsv_before_abs_idx_and_special(self):
         from unittest import mock
