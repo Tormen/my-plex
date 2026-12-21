@@ -6761,6 +6761,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                            [WATCHED-OLD-2025]  → [vu@2025-…]")
             print("  --strip                 Strip all markers from disk (reverse of --plex2disk)")
             print()
+            print("  A non-dry run that renamed something triggers a Plex scan of each")
+            print("  affected library, waits for it, and refreshes the cache (unless")
+            print("  --offline).  A library whose scan cannot be triggered is owed one,")
+            print("  as with --sort-new: a WARNING names it, ~/.my-plex/owed-scans keeps")
+            print("  it, and the next non-dry --sort-new triggers it.")
+            print()
             print("CONFIGURATION (in ~/.my-plex.conf):")
             print()
             print("  DISK_PLEX_MAP — one dict that drives BOTH directions.  Each key is")
@@ -38814,35 +38820,17 @@ def cmd_plex2disk(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         for stat in scope_stats:
             print(f"  {stat}")
 
-    # v2.69: after renames land on disk, Plex still has the OLD file
-    # paths in its DB.  Until it rescans, every downstream tool (Plex
-    # UI, my-plex cache via update-cache, mismatched detector, etc.)
-    # sees stale paths.  Trigger a scan on each affected library and
-    # wait for it to finish so the next command (or the user's own
-    # actions) operates on a consistent view.
-    if not dry_run and total_renamed > 0 and not OFFLINE and not READ_ONLY_MODE:
+    # After renames land on disk, Plex still has the OLD file paths in its
+    # DB: until it rescans, every downstream tool (Plex UI, --update-cache,
+    # the mismatched detector) sees stale paths.  Scan each affected library
+    # and refresh the cache; a library whose trigger fails stays owed a scan.
+    if not dry_run and total_renamed > 0:
         _affected_libs: set[str] = set()
         for _entry in items:
-            _obj = _entry[1]
-            _lib = _obj.get('library', '')
+            _lib = _entry[1].get('library', '')
             if _lib:
                 _affected_libs.add(_lib)
-        if _affected_libs:
-            print()
-            print(f"  Triggering Plex scan + waiting for {len(_affected_libs)} affected librar{'y' if len(_affected_libs) == 1 else 'ies'}: {', '.join(sorted(_affected_libs))}")
-            _plex_for_scan = ensure_plex_api(required=False)
-            if _plex_for_scan is not None:
-                for _lib in sorted(_affected_libs):
-                    try:
-                        _sec = _plex_for_scan.library.section(_lib)
-                        _sec.update()
-                        _ok, _elapsed = wait_for_plex_scan_complete(_plex_for_scan, _lib, _sec, max_wait=300, verbose=False)
-                        print(f"    {_lib}: scan {'completed' if _ok else 'timed out'} in {_elapsed:.1f}s")
-                    except PLEX_ERRORS as _e:
-                        print(f"    {_lib}: scan failed: {_e}")
-                # Now refresh cache so it reflects the new paths.
-                update_cache_for_library(None)
-                print("  Cache refreshed; ready for next command.")
+        _trigger_plex_scan_and_refresh_cache(_affected_libs)
 
 def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
                            strip_fn: Callable[[str, dict[str, Any] | None], str],

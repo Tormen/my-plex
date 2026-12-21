@@ -108,7 +108,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 
 ### Disk Map (Metadata Markers)
 - **Bidirectional sync** between Plex metadata and filesystem markers
-  - `--plex2disk` — sync Plex metadata → disk (add `[marker]` tags to filenames/directories)
+  - `--plex2disk` — sync Plex metadata → disk (add `[marker]` tags to filenames/directories). A non-dry run that renamed something triggers a Plex scan of each affected library and refreshes the cache; a library whose scan cannot be triggered is owed one, as with `--sort-new` (the same WARNING and `~/.my-plex/owed-scans`; the next non-dry `--sort-new` triggers it)
   - `--disk2plex` — sync disk markers → Plex (push watched status, ratings, labels back). A dated watched marker (`[vu@YYYY-MM-DD]`) writes its date into the Plex database, so with one pending and `PLEX_DB_PATH` empty the run stops after the plan, before Plex is changed
   - `--plex-disk-sync` / `--sync` — bidirectional: disk→plex first, then plex→disk
   - **Invariant (v2.69):** sync touches FILENAMES / PATHNAMES only — never the bytes of your media files. Container audio-track tags, codecs, container format are explicitly OUT of scope. For file mutation, use the explicit commands: `--no-audio-language --resolve` (rewrites container audio-track tags via mp4box / mkvpropedit), `--remux` (repackage container, no re-encode), `--reencode` (re-encode streams).
