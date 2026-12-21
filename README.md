@@ -942,6 +942,14 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2026-12-21 13:30  #FROM:Little Snitch's alert for a `--reencode` launchd job (a screenshot), and `my-little-snitch` 1.13's `list` and `log` of the same night
+
+- The job's connection to the Plex server's bare IP was shown as `Python` alone -- not as `<FDA helper> via Python` -- and held behind the alert from 02:00 until the user saw it, with `For security reasons, an existing rule for any process was not applied ... The process has no code signature` (Homebrew's `Python.app` is ad-hoc signed).
+- Its `Hostname could not be determined`, though the `*.plex.direct` name of that IP was among the names Little Snitch listed as known for it: a DOMAIN rule (`plex.direct`) does not match a connection made to the bare IP.
+- Held connections show in `log` as `out <n> B, in 0 B` with no `1 connect`; none of them is counted as denied.
+
+So a run must connect by the name its rule names (see "Where each rule's remote comes from" under Installation); the `WARNING` from `_plex_rule_gap` says when `PLEX_URL` does not.
+
 ### 2026-12-13 11:05  #FROM:Plex Media Server.log (Plex Media Server v1.43.6.11212-fa660d0cd, a night of `--reencode --resolve`)
 
 - Each new file Plex scans in a series gets an intro detection job (`Scheduling an intro detection job for <show> S<n>`) and a credits detection job: one short-lived `Plex Transcoder` each, a new PID every time, minutes apart -- 27 encodes in one night gave 27 intro detection jobs.
