@@ -7216,7 +7216,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Cross-type moves are rejected with a fatal error.")
             print()
             print("DUPLICATE DETECTION (in destination library):")
-            print("  Matches by (Plex title + originalTitle + year).  When a match exists:")
+            print("  Matches by Plex title + originalTitle + year (none on both sides counts")
+            print("  as the same), an episode also by its series and number.  When a match")
+            print("  exists:")
             print("  one key, no Enter:")
             print("    [r]  replace this one (rm dst, then mv)")
             print("    [s]  skip this one")
@@ -41047,6 +41049,19 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
     return n_restored, n_failed
 
 
+def _move_identity(obj: ScopeRecord) -> tuple[str, ...]:
+    """What --mv-to compares to find an item in the destination library.
+
+    An unknown year is 0, None or missing, depending on what wrote the record:
+    all three are one answer.  An episode is also told by its series and its
+    number, as many have neither a title nor a year.
+    """
+    identity = (obj.get('title') or '', obj.get('originalTitle') or '', str(obj.get('year') or ''))
+    if (obj.get('type_str') or '').rstrip('*') != 'Episode':
+        return identity
+    return (*identity, str(obj.get('series') or ''), str(obj.get('S0XE0X') or ''))
+
+
 def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
              yes: bool = False) -> tuple[int, int, int]:
     """v1.6: --mv / --move — move media files (and siblings) to another Plex library.
@@ -41071,7 +41086,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
       3. Filter to Movie/Episode items that have files and live in another library
          (parent Series / Season objects have no files of their own and are skipped;
          their child Episodes are what actually get moved).
-      4. For each item, check for duplicates in DEST_LIB by (title + originalTitle + year).
+      4. For each item, check for duplicates in DEST_LIB (see _move_identity).
          If duplicate found and not --force: prompt user ([r]eplace this, [s]kip,
          [R]eplace all, [S]kip all, [q]uit).
       5. Move each file with SSH `mv` to DEST_LIB rootpath, preserving the relative
@@ -41316,33 +41331,30 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                 continue
 
             title = obj.get('title','?') or ''
-            original_title = obj.get('originalTitle','') or ''
             year = obj.get('year','') or ''
+            title_disp = f"'{title}' ({year})" if year else f"'{title}'"
 
-            # Duplicate check (Plex title + originalTitle + year, within dest lib)
+            # Duplicate check, within the destination library
+            identity = _move_identity(obj)
             dup_keys: list[str] = []
             for k in PLEX_Media.OBJ_BY_LIBRARY.get(dest_lib, {}).get(type_str, []):
                 o = PLEX_Media.OBJ_BY_ID.get(k)
-                if not o:
-                    continue
-                if (o.get('title','') == title
-                    and o.get('originalTitle','') == original_title
-                    and str(o.get('year','')) == str(year)):
+                if o and _move_identity(o) == identity:
                     dup_keys.append(k)
 
             action = 'move'
             if dup_keys:
                 if force:
                     action = 'overwrite'
-                    print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — --force: REPLACING ({len(dup_keys)} match)")
+                    print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — --force: REPLACING ({len(dup_keys)} match)")
                 elif interactive_choice == 'skip-all':
                     action = 'skip'
                 elif interactive_choice == 'replace-all':
                     action = 'overwrite'
-                    print(f"  ⚠ DUPLICATE in {dest_lib}: '{title}' ({year}) — replace all: REPLACING")
+                    print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — replace all: REPLACING")
                 else:
                     print()
-                    print(f"  ⚠  DUPLICATE in '{dest_lib}': '{title}' ({year}) matches:")
+                    print(f"  ⚠  DUPLICATE in '{dest_lib}': {title_disp} matches:")
                     for k in dup_keys[:5]:
                         o = PLEX_Media.OBJ_BY_ID.get(k)
                         print(f"      {k}   file: {o.get('file','?') if o is not None else '?'}")
@@ -41375,7 +41387,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
 
             if action == 'skip':
                 n_skipped += 1
-                print(f"  ⊘ SKIP  {cache_key}  '{title}' ({year})")
+                print(f"  ⊘ SKIP  {cache_key}  {title_disp}")
                 _log_op('skipped', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='duplicate-skip')
                 continue
 

@@ -10960,17 +10960,6 @@ class TestMove(unittest.TestCase):
         body = m.group(1)
         self.assertIn("_get_disk_map_scope(", body)
 
-    def test_cmd_move_duplicate_detection(self):
-        """cmd_move must check duplicate by title + originalTitle + year."""
-        src = self._read_script()
-        import re
-        m = re.search(r'def cmd_move\(.*?\n(.*?)def cmd_sort_new', src, re.DOTALL)
-        assert m is not None, "the pattern above did not match"
-        self.assertIsNotNone(m)
-        body = m.group(1)
-        self.assertIn("originalTitle", body)
-        self.assertIn("year", body)
-
     def test_cmd_move_interactive_prompt(self):
         """cmd_move must offer r/s/R/S/Q interactive choices for duplicates."""
         src = self._read_script()
@@ -14581,22 +14570,25 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 with open(os.path.join(folder, name), encoding='utf-8') as f:
                     self.assertEqual(f.read(), os.path.join(folder, was))
 
-    def _move_x(self, root: str, force: bool = False) -> str:
+    def _move_x(self, root: str, force: bool = False, years: tuple[object, object] = (2020, 2020),
+                other: dict[str, object] | None = None) -> str:
         """Episode:1, ROOT/library1/Show/X [a].mkv, moved by `--mv-to library2
-        Episode:1 --yes`; its stdout.  With FORCE library2 holds it already."""
+        Episode:1 --yes`; its stdout.  With FORCE library2 holds it already.
+        YEARS are the year of the one moved and of the one there ('missing': no
+        such key), OTHER what else differs in the one there."""
         from unittest import mock
         import types
         mp = self.mp
         libraries = {name: os.path.join(root, name) for name in ('library1', 'library2')}
         fp = os.path.join(libraries['library1'], 'Show', 'X [a].mkv')
         episode = _make_episode(1, 'Pilot', fp, 'Series:5', 'Show', 1, 1, library='library1')
-        episode['year'] = 2020
-        self._add('Episode:1', episode, fp)
+        self._add('Episode:1', self._with_year(episode, years[0]), fp)
         there: list[str] = []
         if force:
             copy = os.path.join(libraries['library2'], 'Show', 'X [a].mkv')
             duplicate = _make_episode(2, 'Pilot', copy, 'Series:6', 'Show', 1, 1, library='library2')
-            duplicate['year'] = 2020
+            duplicate = self._with_year(duplicate, years[1])
+            duplicate.update(other or {})  # pyright: ignore[reportCallIssue, reportArgumentType]  -- any field of the record
             self._add('Episode:2', duplicate, copy)
             there.append('Episode:2')
         mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Episode': ['Episode:1']}, 'library2': {'Episode': there}}
@@ -14623,6 +14615,48 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 os.remove(m.group(1))
         self.assertEqual(result, (1, 0, 0), buf.getvalue())
         return buf.getvalue()
+
+    @staticmethod
+    def _with_year(record: MediaRecord, year: object) -> MediaRecord:
+        """RECORD with YEAR; without the key when it is 'missing'."""
+        fields: dict[str, object] = {**record, 'year': year}
+        if year == 'missing':
+            del fields['year']
+        return fields  # pyright: ignore[reportReturnType]  -- a year no builder should write, as caches hold it
+
+    def test_moving_an_item_finds_the_one_there_when_neither_has_a_year(self):
+        """However each record says it has none; X.srt there is then replaced."""
+        unknown: tuple[object, ...] = (0, None, '', 'missing')
+        for years in ((2020, 2020), *((a, b) for a in unknown for b in unknown)):
+            with self.subTest(years=years), tempfile.TemporaryDirectory() as root:
+                source, target = (os.path.join(root, name, 'Show') for name in ('library1', 'library2'))
+                self._write(source, ('X [a].mkv', 'X.srt'))
+                self._write(target, ('X.srt',))
+                out = self._move_x(root, force=True, years=years)
+                shown = "'Pilot' (2020)" if years == (2020, 2020) else "'Pilot'"
+                self.assertIn(f"DUPLICATE in library2: {shown} — --force: REPLACING (1 match)", out)
+                with open(os.path.join(target, 'X.srt'), encoding='utf-8') as f:
+                    self.assertEqual(f.read(), os.path.join(source, 'X.srt'))
+
+    def test_moving_an_episode_never_takes_another_one_for_it(self):
+        """Many episodes have no year and no title of their own: 'Episode 1' of
+        another series, or of another season, is no duplicate."""
+        others: tuple[dict[str, object], ...] = (
+            {'series': 'Other show'}, {'S0XE0X': 'S02E01'}, {'title': 'Finale'}, {'year': 2020})
+        for other in others:
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as root:
+                self._write(os.path.join(root, 'library1', 'Show'), ('X [a].mkv',))
+                self.assertNotIn('DUPLICATE', self._move_x(root, force=True, years=(0, 0), other=other))
+
+    def test_a_movie_is_told_by_its_titles_and_its_year(self):
+        def _identity(year: object, original_title: str = '') -> tuple[str, ...]:
+            movie = _make_movie(1, 'A', '/m/library1/A/a.mkv', originalTitle=original_title)
+            return self.mp._move_identity(self._with_year(movie, year))
+        for year in (None, '', 'missing'):
+            self.assertEqual(_identity(year), _identity(0))
+        self.assertNotEqual(_identity(0), _identity(2020))
+        self.assertNotEqual(_identity(2019), _identity(2020))
+        self.assertNotEqual(_identity(0, 'B'), _identity(0))
 
     def test_moving_an_episode_takes_the_subtitle_without_its_marker_along(self):
         with tempfile.TemporaryDirectory() as root:
