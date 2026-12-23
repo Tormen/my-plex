@@ -30,7 +30,7 @@ import time
 import importlib.machinery
 import importlib.util
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, NoReturn, TYPE_CHECKING, cast
+from typing import Any, Final, NoReturn, TYPE_CHECKING, cast
 
 # The tool's names the tests call directly.  Only the tool loads this suite
 # (--run-tests, --unittest), after its own import, so this binds the very
@@ -14502,6 +14502,123 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertTrue(updated)
         self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
         self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    # beside 'X [a].mkv': two of its files without its [marker], one with it,
+    # and another video with its own
+    _EPISODE_FOLDER: Final = ('X [a].mkv', 'X.srt', 'X.de.srt', 'X [a].nfo', 'X.cut.mkv', 'X.cut.srt', 'Y.srt')
+
+    def _write(self, folder: str, names: tuple[str, ...]) -> None:
+        """Each of NAMES in FOLDER, holding its own path."""
+        os.makedirs(folder, exist_ok=True)
+        for name in names:
+            with open(os.path.join(folder, name), 'w', encoding='utf-8') as f:
+                f.write(os.path.join(folder, name))
+
+    def _rename_x(self, folder: str, dry_run: bool) -> tuple[str, str]:
+        """'X [a].mkv' in FOLDER renamed to 'S01E01.mkv' as --rename does it; stdout and stderr."""
+        from unittest import mock
+        mp = self.mp
+        fp = os.path.join(folder, 'X [a].mkv')
+        episode = _make_episode(1, 'Pilot', fp, 'Series:5', 'Show', 1, 1)
+        self._add('Episode:1', episode, fp)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = mp.PLEX_Media._rename_episode_file(episode, 'Episode:1', 'S01E01.mkv', dry_run=dry_run)
+        self.assertEqual(result, 'renamed')
+        return out.getvalue(), err.getvalue()
+
+    def test_renaming_an_episode_takes_the_subtitle_without_its_marker_along(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._write(folder, self._EPISODE_FOLDER)
+            out, err = self._rename_x(folder, dry_run=True)
+            self.assertEqual(sorted(os.listdir(folder)), sorted(self._EPISODE_FOLDER))
+            for line in ('X.srt → S01E01.srt', 'X.de.srt → S01E01.de.srt', 'X [a].nfo → S01E01.nfo'):
+                self.assertIn(f'[DRY-RUN] Sibling: {line}\n', out)
+            self.assertNotIn('cut', out)
+            self.assertEqual(err, '')
+            _out, err = self._rename_x(folder, dry_run=False)
+            self.assertEqual(sorted(os.listdir(folder)), sorted(
+                ('S01E01.mkv', 'S01E01.srt', 'S01E01.de.srt', 'S01E01.nfo', 'X.cut.mkv', 'X.cut.srt', 'Y.srt')))
+            self.assertEqual(err, '')
+
+    def test_renaming_an_episode_never_replaces_one_of_its_subtitles_by_another(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._write(folder, ('X [a].mkv', 'X.srt', 'X [a].srt', 'X.nfo', 'S01E01.nfo'))
+            for dry_run in (True, False):
+                _out, err = self._rename_x(folder, dry_run)
+                self.assertIn('X.srt -- there is a S01E01.srt already', err)
+                self.assertIn('X.nfo -- there is a S01E01.nfo already', err)
+            self.assertEqual(sorted(os.listdir(folder)), sorted(
+                ('S01E01.mkv', 'S01E01.srt', 'X.srt', 'X.nfo', 'S01E01.nfo')))
+            for name, was in (('S01E01.srt', 'X [a].srt'), ('S01E01.nfo', 'S01E01.nfo')):
+                with open(os.path.join(folder, name), encoding='utf-8') as f:
+                    self.assertEqual(f.read(), os.path.join(folder, was))
+
+    def _move_x(self, root: str, force: bool = False) -> str:
+        """Episode:1, ROOT/library1/Show/X [a].mkv, moved by `--mv-to library2
+        Episode:1 --yes`; its stdout.  With FORCE library2 holds it already."""
+        from unittest import mock
+        import types
+        mp = self.mp
+        libraries = {name: os.path.join(root, name) for name in ('library1', 'library2')}
+        fp = os.path.join(libraries['library1'], 'Show', 'X [a].mkv')
+        episode = _make_episode(1, 'Pilot', fp, 'Series:5', 'Show', 1, 1, library='library1')
+        episode['year'] = 2020
+        self._add('Episode:1', episode, fp)
+        there: list[str] = []
+        if force:
+            copy = os.path.join(libraries['library2'], 'Show', 'X [a].mkv')
+            duplicate = _make_episode(2, 'Pilot', copy, 'Series:6', 'Show', 1, 1, library='library2')
+            duplicate['year'] = 2020
+            self._add('Episode:2', duplicate, copy)
+            there.append('Episode:2')
+        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Episode': ['Episode:1']}, 'library2': {'Episode': there}}
+        def _sections() -> list[object]:
+            return []
+        fake_plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
+        trash = os.path.join(root, 'trash')
+        os.makedirs(trash, exist_ok=True)
+        buf = io.StringIO()
+        try:
+            with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+                 mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, fake_plex)), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', dict.fromkeys(libraries, 'Series')), \
+                 mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {n: [p] for n, p in libraries.items()}}}), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, 'get_trash_dir', return_value=trash), \
+                 mock.patch.object(mp, 'ensure_plex_api', return_value=fake_plex), \
+                 contextlib.redirect_stdout(buf):
+                result = mp.cmd_move(['library2', 'Episode:1'], yes=True, force=force)
+        finally:
+            m = re.search(r'log\s*:\s*(/tmp/my-plex\.move-log\.\S+\.json)', buf.getvalue())
+            if m and os.path.exists(m.group(1)):
+                os.remove(m.group(1))
+        self.assertEqual(result, (1, 0, 0), buf.getvalue())
+        return buf.getvalue()
+
+    def test_moving_an_episode_takes_the_subtitle_without_its_marker_along(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, target = (os.path.join(root, name, 'Show') for name in ('library1', 'library2'))
+            self._write(source, self._EPISODE_FOLDER)
+            self._move_x(root)
+            self.assertEqual(sorted(os.listdir(target)), sorted(('X [a].mkv', 'X.srt', 'X.de.srt', 'X [a].nfo')))
+            self.assertEqual(sorted(os.listdir(source)), sorted(('X.cut.mkv', 'X.cut.srt', 'Y.srt')))
+
+    def test_moving_an_episode_never_replaces_a_subtitle_in_the_other_library(self):
+        """It stays, and is named; --force puts the one there into the trash."""
+        for force in (False, True):
+            with self.subTest(force=force), tempfile.TemporaryDirectory() as root:
+                source, target = (os.path.join(root, name, 'Show') for name in ('library1', 'library2'))
+                self._write(source, ('X [a].mkv', 'X.srt'))
+                self._write(target, ('X.srt',))
+                out = self._move_x(root, force)
+                with open(os.path.join(target, 'X.srt'), encoding='utf-8') as f:
+                    self.assertEqual(f.read(), os.path.join(source if force else target, 'X.srt'))
+                self.assertEqual(os.listdir(source), [] if force else ['X.srt'])
+                self.assertEqual(len(os.listdir(os.path.join(root, 'trash'))), 1 if force else 0)
+                self.assertEqual('sibling stays: ' in out, not force)
 
     def test_cmd_move_cross_library_keeps_the_other_key(self):
         from unittest import mock

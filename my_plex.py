@@ -7219,9 +7219,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --force        : auto-replace all duplicates (no prompts)")
             print()
             print("SIBLINGS:")
-            print("  Files in the same directory sharing the same basename (e.g. foo.nfo,")
-            print("  foo.en.srt, foo-poster.jpg next to foo.mkv) move alongside the main")
-            print("  video file, so no sidecar is left behind.")
+            print("  A movie in a folder of its own moves as that whole folder.  Any other")
+            print("  video takes the files named after it along: foo.nfo and foo.en.srt next")
+            print("  to foo.mkv, or next to 'foo [marker].mkv'.  They keep their names.  One")
+            print("  whose name is taken in the destination stays behind, and is named; when")
+            print("  the duplicate is replaced, the file there goes to the trash instead.")
             print()
             print("PLEX SYNC:")
             print("  After all moves, triggers lib.update() on BOTH the source and the")
@@ -12558,20 +12560,67 @@ def rename_file(src_path: str, new_filename: str, remote_host: str | None = None
     return my_plex_file_operation('RENAME', src_path, remote_host, new_filename=new_filename)
 
 
-def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None = None,
-                         dry_run: bool = False, log_prefix: str = '') -> tuple[int, int]:
-    """Rename sibling files alongside a renamed media file.
+def siblings_that_follow(old_path: str, new_path: str, listing: list[str]) -> list[tuple[str, str]]:
+    """The files of LISTING that go with a video renamed or moved from OLD_PATH
+    to NEW_PATH: (full path today, file name beside NEW_PATH) of each, those
+    named exactly after the video first.
 
-    Sibling = any file in the same directory named after the old file: its
-    name without the extension, then '.' -- or that name without its trailing
-    [markers], then any markers and '.', because a subtitle or .nfo often
-    never carried the video's.  What follows the name is kept: 'X.de.srt'
-    beside 'X [a].mkv' becomes 'X [b].de.srt' when the video becomes
-    'X [b].mkv'.  A file that already carries the new name keeps it.
+    Sibling = any file of LISTING (the full paths in OLD_PATH's folder) named
+    after the old file: its name without the extension, then '.' -- or that
+    name without its trailing [markers], then any markers and '.', because a
+    subtitle or .nfo often never carried the video's.
+
+    When the video gets another name, what follows the name is kept:
+    'X.de.srt' beside 'X [a].mkv' becomes 'X [b].de.srt' when the video becomes
+    'X [b].mkv'.  A file that already carries the new name is not listed.  When
+    the video keeps its name and only changes folder, so does every sibling.
 
     Never a sibling: another video file (VIDEO_EXTENSIONS) -- a second
     version of the film, a media file of its own -- nor a file named after
     that one ('Film [720p].srt' beside 'Film [720p].mkv').
+    """
+    base_no_ext = os.path.splitext(old_path)[0]
+    new_base_no_ext = os.path.splitext(new_path)[0]
+    keeps_name = os.path.basename(base_no_ext) == os.path.basename(new_base_no_ext)
+    marker = r'(?:\s*\[[^\]\[/]+\])'
+    bare_name = re.sub(marker + r'+\s*$', '', base_no_ext)
+    # A name of markers only leaves no bare name: every dotfile would match it.
+    has_bare_name = bool(os.path.basename(bare_name))
+    named_bare = re.compile(re.escape(bare_name) + marker + r'*\.')
+    named_new = re.compile(re.escape(new_base_no_ext) + marker + r'*\.')
+
+    videos = {f for f in listing if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS} - {old_path, new_path}
+    video_prefixes = {os.path.splitext(f)[0] + '.' for f in videos}
+    named_exactly: list[tuple[str, str]] = []
+    named_without_markers: list[tuple[str, str]] = []
+    for sib in listing:
+        if sib == old_path or sib == new_path or sib in videos:
+            continue
+        # A file belongs to the video with the LONGEST name it starts with.
+        own_len = len(base_no_ext) + 1 if sib.startswith(base_no_ext + '.') else 0
+        if any(len(prefix) > own_len and sib.startswith(prefix) for prefix in video_prefixes):
+            continue
+        if own_len:
+            suffix, found = sib[len(base_no_ext):], named_exactly
+        elif has_bare_name and named_bare.match(sib):
+            # Named after both, it belongs to the longer name: 'X [b].srt' to the
+            # new 'X [b]', but 'X.2020.srt' to the old 'X.2020 [a]', not the new 'X'.
+            if len(new_base_no_ext) >= len(bare_name) and named_new.match(sib):
+                continue
+            suffix, found = sib[len(bare_name):], named_without_markers
+        else:
+            continue
+        found.append((sib, os.path.basename(sib if keeps_name else new_base_no_ext + suffix)))
+    return named_exactly + named_without_markers
+
+
+def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None = None,
+                         dry_run: bool = False, log_prefix: str = '') -> tuple[int, int]:
+    """Rename the sibling files of a renamed media file, those that
+    siblings_that_follow() names.
+
+    A sibling whose new name another file has keeps its own, an error: 'X.srt'
+    and 'X [a].srt' beside 'X [a].mkv' cannot both become 'X [b].srt'.
 
     Args:
         old_path:    Full path to the original file (already renamed on disk)
@@ -12583,43 +12632,21 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     Returns:
         tuple: (renamed_count, error_count)
     """
-    base_no_ext = os.path.splitext(old_path)[0]
-    new_base_no_ext = os.path.splitext(new_path)[0]
-    if base_no_ext == new_base_no_ext:
+    if os.path.splitext(old_path)[0] == os.path.splitext(new_path)[0]:
         return (0, 0)
-    marker = r'(?:\s*\[[^\]\[/]+\])'
-    bare_name = re.sub(marker + r'+\s*$', '', base_no_ext)
-    # A name of markers only leaves no bare name: every dotfile would match it.
-    has_bare_name = bool(os.path.basename(bare_name))
-    named_bare = re.compile(re.escape(bare_name) + marker + r'*\.')
-    named_new = re.compile(re.escape(new_base_no_ext) + marker + r'*\.')
-
     current_dir = os.path.dirname(old_path)
     ok, listing = my_plex_file_operation('LIST_DIR', current_dir, remote_host, maxdepth=1)
     if not ok or not listing:
         return (0, 0)
-    videos = {f for f in listing if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS} - {old_path, new_path}
-    video_prefixes = {os.path.splitext(f)[0] + '.' for f in videos}
+    names_taken = {os.path.basename(f) for f in listing}
     renamed = 0
     errors = 0
-    for sib in listing:
-        if sib == old_path or sib == new_path or sib in videos:
+    for sib, sib_new_basename in siblings_that_follow(old_path, new_path, listing):
+        if sib_new_basename in names_taken:
+            errors += 1
+            print(f"{log_prefix}ERROR renaming sibling: {sib} -- there is a {sib_new_basename} already", file=sys.stderr)
             continue
-        # A file belongs to the video with the LONGEST name it starts with.
-        own_len = len(base_no_ext) + 1 if sib.startswith(base_no_ext + '.') else 0
-        if any(len(prefix) > own_len and sib.startswith(prefix) for prefix in video_prefixes):
-            continue
-        if sib.startswith(base_no_ext + '.'):
-            sib_suffix = sib[len(base_no_ext):]
-        elif has_bare_name and named_bare.match(sib):
-            # Named after both, it belongs to the longer name: 'X [b].srt' to the
-            # new 'X [b]', but 'X.2020.srt' to the old 'X.2020 [a]', not the new 'X'.
-            if len(new_base_no_ext) >= len(bare_name) and named_new.match(sib):
-                continue
-            sib_suffix = sib[len(bare_name):]
-        else:
-            continue
-        sib_new_basename = os.path.basename(new_base_no_ext + sib_suffix)
+        names_taken.add(sib_new_basename)
         if dry_run:
             print(f"{log_prefix}Sibling: {os.path.basename(sib)} → {sib_new_basename}")
             renamed += 1
@@ -28648,16 +28675,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         if dry_run:
             if rename_siblings:
-                # Series sibling renames in dry-run
-                base_no_ext = os.path.splitext(filepath)[0]
-                new_base_no_ext = os.path.splitext(new_filepath)[0]
-                ok, listing = my_plex_file_operation('LIST_DIR', current_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
-                if ok and listing:
-                    for sib in listing:
-                        if sib != filepath and sib.startswith(base_no_ext + '.'):
-                            sib_ext = sib[len(base_no_ext):]
-                            sib_new = os.path.basename(new_base_no_ext + sib_ext)
-                            print(f"  {pfx}{sib_new}  \u2190  {os.path.basename(sib)}")
+                rename_file_siblings(filepath, new_filepath, PLEX_DB_REMOTE_HOST, dry_run=True, log_prefix=f"  {pfx}")
             return 'renamed'
 
         success, actual_new_path = rename_file(filepath, new_filename, remote_host=PLEX_DB_REMOTE_HOST)
@@ -28681,23 +28699,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 break
         ep['file'] = new_actual
 
-        # Rename sibling files (.srt, .nfo, etc.)
         if rename_siblings:
-            base_no_ext = os.path.splitext(filepath)[0]
-            new_base_no_ext = os.path.splitext(new_actual)[0]
-            ok, listing = my_plex_file_operation('LIST_DIR', current_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
-            if ok and listing:
-                for sib in listing:
-                    if sib != filepath and sib != new_actual and sib.startswith(base_no_ext + '.'):
-                        sib_ext = sib[len(base_no_ext):]
-                        sib_new = os.path.basename(new_base_no_ext + sib_ext)
-                        sib_ok, _ = rename_file(sib, sib_new, remote_host=PLEX_DB_REMOTE_HOST)
-                        if sib_ok:
-                            # Update OBJ_BY_FILEPATH for sibling if tracked
-                            if sib in PLEX_Media.OBJ_BY_FILEPATH:
-                                sib_key = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
-                                sib_actual = os.path.join(current_dir, sib_new)
-                                PLEX_Media.OBJ_BY_FILEPATH[sib_actual] = sib_key
+            rename_file_siblings(filepath, new_actual, PLEX_DB_REMOTE_HOST, log_prefix="  ")
 
         return 'renamed'
 
@@ -41011,7 +41014,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
          [R]eplace all, [S]kip all, [q]uit).
       5. Move each file with SSH `mv` to DEST_LIB rootpath, preserving the relative
          directory structure under the source library root.  Sibling files (.nfo, .srt
-         etc., same basename) move alongside.
+         etc., see siblings_that_follow) move alongside.
       6. Update cache: remove old OBJ_BY_FILEPATH / OBJ_BY_LIBRARY / OBJ_BY_ID / type-
          specific indices (Plex assigns a new ID after the cross-library scan; user
          runs --update-cache to repopulate destination entries).
@@ -41497,26 +41500,24 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     print(f"          {fp}")
                     print(f"       →  {actual_new}")
 
-                    # Move siblings (.nfo, .srt, etc., same basename prefix) —
-                    # Episode-only path; Movies took the whole-wrapper branch above.
-                    src_dir = os.path.dirname(fp)
-                    base_no_ext = os.path.splitext(fp)[0]
-                    new_base_no_ext = os.path.splitext(actual_new)[0]
-                    okls, listing = my_plex_file_operation('LIST_DIR', src_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
-                    if okls and listing:
-                        for sib in listing:
-                            if sib == fp or sib == actual_new:
-                                continue
-                            if sib.startswith(base_no_ext + '.'):
-                                sib_ext = sib[len(base_no_ext):]
-                                sib_new = new_base_no_ext + sib_ext
-                                ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
-                                if ok_sib:
-                                    print(f"          + sibling: {os.path.basename(sib)} → {os.path.basename(sib_new)}")
-                                    if sib in PLEX_Media.OBJ_BY_FILEPATH:
-                                        PLEX_Media.OBJ_BY_FILEPATH[sib_new] = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
-                                else:
-                                    print(f"          ! sibling move failed: {sib}")
+                    # Its siblings (.nfo, .srt, ...) follow it into its new folder.
+                    okls, listing = my_plex_file_operation('LIST_DIR', os.path.dirname(fp), PLEX_DB_REMOTE_HOST, maxdepth=1)
+                    for sib, sib_name in siblings_that_follow(fp, actual_new, listing if okls and listing else []):
+                        sib_new = os.path.join(os.path.dirname(actual_new), sib_name)
+                        exists, _ = my_plex_file_operation('CHECK', sib_new, PLEX_DB_REMOTE_HOST)
+                        if exists and action != 'overwrite':
+                            print(f"          ! sibling stays: {sib} -- {sib_new} is there already")
+                            continue
+                        if exists and not my_plex_file_operation('TRASH', sib_new, PLEX_DB_REMOTE_HOST)[0]:
+                            print(f"          ! sibling stays: {sib} -- failed to trash existing {sib_new}")
+                            continue
+                        ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
+                        if ok_sib:
+                            print(f"          + sibling: {os.path.basename(sib)} → {sib_name}")
+                            if sib in PLEX_Media.OBJ_BY_FILEPATH:
+                                PLEX_Media.OBJ_BY_FILEPATH[sib_new] = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
+                        else:
+                            print(f"          ! sibling move failed: {sib}")
 
             if item_failed:
                 n_errors += 1
