@@ -12552,16 +12552,12 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
                          dry_run: bool = False, log_prefix: str = '') -> tuple[int, int]:
     """Rename sibling files alongside a renamed media file.
 
-    Sibling = any file in the same directory whose name starts with EITHER:
-      (a) the old file's basename-without-extension + '.', OR
-      (b) the MARKER-STRIPPED prefix of the old/new basename + '.'
-          (so an .srt file that never carried the marker still matches
-          its parent .mkv when the .mkv gains/loses a [vu@…] marker).
-
-    v2.69 bugfix: variant (b) is required because subtitle / .nfo files
-    often live alongside a media file but never carried the in-flight
-    marker (e.g. .srt added later).  Without it, plex2disk's [vu@DATE]
-    rename of the .mkv left the .srt orphaned with a mismatched base.
+    Sibling = any file in the same directory named after the old file: its
+    name without the extension, then '.' -- or that name without its trailing
+    [markers], then any markers and '.', because a subtitle or .nfo often
+    never carried the video's.  What follows the name is kept: 'X.de.srt'
+    beside 'X [a].mkv' becomes 'X [b].de.srt' when the video becomes
+    'X [b].mkv'.  A file that already carries the new name keeps it.
 
     Never a sibling: another video file (VIDEO_EXTENSIONS) -- a second
     version of the film, a media file of its own -- nor a file named after
@@ -12581,18 +12577,12 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     new_base_no_ext = os.path.splitext(new_path)[0]
     if base_no_ext == new_base_no_ext:
         return (0, 0)
-    # v2.69: compute the marker-stripped common prefix.  Strip any trailing
-    # ` [marker]` runs from BOTH old and new basenames; the longer of the
-    # two leftovers (they should be equal) is the canonical sibling
-    # prefix.  A trailing space is also stripped.
-    import re as _re
-    def _strip_markers(s: str) -> str:
-        return _re.sub(r'(?:\s*\[[^\]\[/]+\])+\s*$', '', s)
-    _old_clean = _strip_markers(base_no_ext)
-    _new_clean = _strip_markers(new_base_no_ext)
-    # Use the SHORTER of the two clean prefixes so we don't risk including
-    # a `[…]` segment that's actually canonical and not a marker.
-    clean_prefix = _old_clean if len(_old_clean) <= len(_new_clean) else _new_clean
+    marker = r'(?:\s*\[[^\]\[/]+\])'
+    bare_name = re.sub(marker + r'+\s*$', '', base_no_ext)
+    # A name of markers only leaves no bare name: every dotfile would match it.
+    has_bare_name = bool(os.path.basename(bare_name))
+    named_bare = re.compile(re.escape(bare_name) + marker + r'*\.')
+    named_new = re.compile(re.escape(new_base_no_ext) + marker + r'*\.')
 
     current_dir = os.path.dirname(old_path)
     ok, listing = my_plex_file_operation('LIST_DIR', current_dir, remote_host, maxdepth=1)
@@ -12609,34 +12599,14 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
         own_len = len(base_no_ext) + 1 if sib.startswith(base_no_ext + '.') else 0
         if any(len(prefix) > own_len and sib.startswith(prefix) for prefix in video_prefixes):
             continue
-        # Compute the sibling's marker-stripped basename for matching.
-        sib_stripped = _strip_markers(os.path.splitext(sib)[0])
-        # Match (a) exact-prefix (legacy), OR (b) clean-prefix match
-        # ignoring any pre-existing markers on either side.
         if sib.startswith(base_no_ext + '.'):
             sib_suffix = sib[len(base_no_ext):]
-        elif clean_prefix and sib_stripped == clean_prefix:
-            # sib is e.g. 'X.de.srt' and clean_prefix is 'X'; rebuild
-            # sib_new_basename with marker-stripped sib + new marker
-            # appended onto new_base_no_ext.
-            _orig_ext_part = sib[len(sib_stripped):]   # '.de.srt'
-            sib_new_basename = os.path.basename(new_base_no_ext + _orig_ext_part)
-            if dry_run:
-                print(f"{log_prefix}Sibling (marker-stripped match): {os.path.basename(sib)} → {sib_new_basename}")
-                renamed += 1
+        elif has_bare_name and named_bare.match(sib):
+            # Named after both, it belongs to the longer name: 'X [b].srt' to the
+            # new 'X [b]', but 'X.2020.srt' to the old 'X.2020 [a]', not the new 'X'.
+            if len(new_base_no_ext) >= len(bare_name) and named_new.match(sib):
                 continue
-            sib_ok, _ = rename_file(sib, sib_new_basename, remote_host=remote_host)
-            if sib_ok:
-                renamed += 1
-                sib_actual = os.path.join(current_dir, sib_new_basename)
-                if sib in PLEX_Media.OBJ_BY_FILEPATH:
-                    sib_key = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
-                    PLEX_Media.OBJ_BY_FILEPATH[sib_actual] = sib_key
-                print(f"{log_prefix}Sibling renamed: {os.path.basename(sib)} → {sib_new_basename}")
-            else:
-                errors += 1
-                print(f"{log_prefix}ERROR renaming sibling: {sib}", file=sys.stderr)
-            continue
+            sib_suffix = sib[len(bare_name):]
         else:
             continue
         sib_new_basename = os.path.basename(new_base_no_ext + sib_suffix)

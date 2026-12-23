@@ -12816,29 +12816,33 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertIn('PROBLEM_CATEGORIES_ENABLED', self.m.CONFIG_DEFAULTS)
 
     def test_rename_file_siblings_marker_stripped_match(self):
-        """rename_file_siblings must detect siblings even when the parent
-        media file's basename carries a [marker] that the sibling lacks.
-
-        Repro of the bug user found: an EiP S01E07.mkv was renamed
-        `.mkv` → `... [vu@2026-06-09].mkv`.  The .srt sibling base was
-        `...S01E07.720p.NF.WEBRip.x264-GalaxyTV.de.srt`, which does NOT
-        start with `... [vu].` (because the .srt never had a marker).
-        The legacy detector missed it; orphans on disk.
-
-        Fix: the v2.69 sibling-detector ALSO matches by marker-stripped
-        prefix.  This test asserts the source contains the strip and
-        the alternate match branch.
-        """
-        src = self._read_script()
-        m_start = src.index('def rename_file_siblings(')
-        m_end = src.index('\ndef ', m_start + 1)
-        region = src[m_start:m_end]
-        self.assertIn('v2.69 bugfix', region)
-        self.assertIn('_strip_markers', region)
-        self.assertIn('marker-stripped match', region)
-        # The clean_prefix must be derived from BOTH old and new basenames.
-        self.assertIn('_old_clean', region)
-        self.assertIn('_new_clean', region)
+        """A companion without the video's [marker] follows it and keeps its
+        language suffix: 'X.de.srt' beside 'X [a].mkv'.  On real files."""
+        cases: list[tuple[str, str, list[str], list[str]]] = [
+            ('X [a].mkv', 'X [b].mkv', ['X.de.srt', 'X.nfo'], ['X [b].de.srt', 'X [b].nfo']),
+            ('X [a].mkv', 'X [b].mkv', ['X [a].de.srt', 'X [c].fr.srt'], ['X [b].de.srt', 'X [b] [c].fr.srt']),
+            ('Show.S01E07.720p [vu@2026-06-09].mkv', 'Show.S01E07.720p [vu@2026-06-10].mkv',
+             ['Show.S01E07.720p.de.srt', 'Show.S01E08.720p.de.srt'],
+             ['Show.S01E07.720p [vu@2026-06-10].de.srt', 'Show.S01E08.720p.de.srt']),
+            # It carries the new name already: nothing to do.
+            ('X [a].mkv', 'X.mkv', ['X.de.srt', 'X [c].srt'], ['X.de.srt', 'X [c].srt']),
+            ('X.mkv', 'X [b].mkv', ['X [b].de.srt', 'X [b].srt'], ['X [b].de.srt', 'X [b].srt']),
+            # Another title: the old name's companions follow, the new name's stay.
+            ('X.2020 [a].mkv', 'X.mkv', ['X.2020.de.srt'], ['X.de.srt']),
+            ('Film [a].mkv', 'Cut [b].mkv', ['Film.de.srt', 'Cut.de.srt'], ['Cut [b].de.srt', 'Cut.de.srt']),
+            # Not named after the video.
+            ('X [a].mkv', 'X [b].mkv', ['Xy.de.srt', 'X y.de.srt'], ['Xy.de.srt', 'X y.de.srt']),
+            ('[a].mkv', '[b].mkv', ['.hidden', '[c].srt'], ['.hidden', '[c].srt']),
+        ]
+        for old, new, before, after in cases:
+            with self.subTest(old=old, new=new, before=before), tempfile.TemporaryDirectory() as folder:
+                for name in (new, *before):    # OLD is renamed already
+                    with open(os.path.join(folder, name), 'w', encoding='utf-8'):
+                        pass
+                with contextlib.redirect_stdout(io.StringIO()):
+                    _renamed, errors = self.m.rename_file_siblings(os.path.join(folder, old), os.path.join(folder, new))
+                self.assertEqual(errors, 0)
+                self.assertEqual(sorted(os.listdir(folder)), sorted([new, *after]))
 
     def test_merge_disk_preserves_user_edited_marker(self):
         """AUDIO_LANG has merge='disk' — preserve sidecar value when Plex
