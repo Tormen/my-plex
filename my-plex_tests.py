@@ -14909,10 +14909,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             self.assertEqual(self._tree(os.path.join(root, 'library1')), [])
             self.assertIn(f"  REMOVED    {os.path.join(root, 'library1/Films')}  (empty)\n", out)
 
-    def _route_to_library2(self, root: str, when: str = '*') -> tuple[tuple[int, int, int], str, str]:
+    def _route_to_library2(self, root: str, when: str = '*', force: bool = False, dry_run: bool = False,
+                           host: str | None = None) -> tuple[tuple[int, int, int], str, str]:
         """`--sort-new --yes` routing the movies of ROOT/library1 that match
-        WHEN to library2 on the real files, the ssh command run by a shell
-        here; what _sort_new_movies() returned, its stdout and its stderr."""
+        WHEN to library2 on the real files, whose trash is ROOT/trash, the ssh
+        command (with a HOST, every one) run by a shell here; what
+        _sort_new_movies() returned, its stdout and its stderr."""
         from unittest import mock
         import types
         mp = self.mp
@@ -14924,6 +14926,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                                 for name in libraries}
         media.OBJ_BY_MOVIE = {}
         plex, _scans = _watching_plex()
+        trash = os.path.join(root, 'trash')
+        os.makedirs(trash, exist_ok=True)
         out, err = io.StringIO(), io.StringIO()
         try:
             with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
@@ -14931,11 +14935,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                  mock.patch.object(mp, 'SORT_NEW_MOVIE_ROUTES', [{'from': 'library1', 'when': when, 'to': 'library2'}]), \
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, types.SimpleNamespace())), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {n: [p] for n, p in libraries.items()}}}), \
-                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', host), \
                  mock.patch.object(mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
+                 mock.patch.object(mp, 'get_trash_dir', return_value=trash), \
                  mock.patch.object(mp, 'ensure_plex_api', plex), \
                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                result = mp._sort_new_movies(yes=True)
+                result = mp._sort_new_movies(dry_run=dry_run, yes=True, force=force)
         finally:
             m = re.search(r'log\s*:\s*(/tmp/my-plex\.sort-new\.\S+\.json)', out.getvalue())
             if m and os.path.exists(m.group(1)):
@@ -14996,6 +15001,189 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             self.assertEqual(result, (0, 0, 0), out)
             self.assertEqual(self._tree(os.path.join(root, 'library1')), ['A/One.mkv', 'B/One.mkv'])
             self.assertIn('my-plex --mv-to library2 Movie:1', out)
+
+    def _start_over(self) -> None:
+        """An empty cache for the next subTest."""
+        self.mp.PLEX_Media.OBJ_BY_ID.clear()
+        self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+
+    def test_a_forced_route_replaces_the_folder_there_instead_of_moving_into_it(self):
+        """library1/one onto library2/one: `mv -f` made library2/one/one/One.mkv and said MOVED."""
+        for host in (None, 'plexhost'):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                self._start_over()
+                self._movie(root, 1, 'One', 'library1', 'one/One.mkv', 'One.srt')
+                there = os.path.join(root, 'library2/one')
+                self._write(there, ('Old.mkv', 'Old.srt'))
+                result, out, err = self._route_to_library2(root, force=True, host=host)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv', 'one/One.srt'])
+                self.assertEqual(self._tree(os.path.join(root, 'library1')), [])
+                self.assertEqual([os.path.basename(name) for name in self._tree(os.path.join(root, 'trash'))],
+                                 ['Old.mkv', 'Old.srt'])
+                self.assertIn(f"  --force: REPLACING {there} by Movie:1 One\n  TRASHED    {there}\n       →  ", out)
+                self.assertIn(f"with it: {there}/Old.mkv  (a video Plex does not list)\n", out)
+                self.assertIn('  trashed : 1 path(s)', out)
+
+    def test_without_force_a_route_onto_a_folder_that_is_there_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            self._write(os.path.join(root, 'library2/one'), ('Old.mkv',))
+            result, out, _err = self._route_to_library2(root)
+            self.assertEqual(result, (0, 0, 1), out)
+            self.assertEqual(self._tree(root), ['library1/one/One.mkv', 'library2/one/Old.mkv', 'trash/'])
+            self.assertIn(f"{os.path.join(root, 'library2/one')} is there already", out)
+
+    def test_a_forced_route_shows_first_what_it_would_trash(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            old = self._movie(root, 2, 'One', 'library2', 'one/Old.mkv', 'Extra.mkv')
+            before = self._tree(root)
+            result, out, err = self._route_to_library2(root, force=True, dry_run=True)
+            self.assertEqual(err, '', out)
+            self.assertEqual(result[2], 0, out)
+            self.assertEqual(self._tree(root), sorted([*before, 'trash/']))
+            self.assertEqual(self._index().get(old), ['Movie:2'])
+            self.assertIn(f"TO THE TRASH: {os.path.dirname(old)}\n          it is Movie:2 One\n"
+                          f"          with it: {os.path.dirname(old)}/Extra.mkv  (a video Plex does not list)\n", out)
+            self.assertNotIn('REPLACING', out)
+
+    def test_a_forced_route_replaces_the_same_film_and_drops_it_from_the_cache(self):
+        """The same film by its title, or under another title by a shared id."""
+        for title, ids in (('One', {}), ('Eins', {'tmdb': '11'})):
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as root:
+                self._start_over()
+                media = self.mp.PLEX_Media
+                self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+                old = self._movie(root, 2, title, 'library2', 'ONE/Old.mkv' if ids else 'one/Old.mkv')
+                if ids:  # the disk's own spelling, where it ignores case
+                    if not os.path.exists(os.path.join(root, 'library2/one')):
+                        self.skipTest("this disk tells 'ONE' from 'one'")
+                    media.OBJ_BY_ID['Movie:1']['external_ids'] = {'tmdb': '11', 'imdb': 'tt1'}
+                    media.OBJ_BY_ID['Movie:2']['external_ids'] = ids
+                result, out, err = self._route_to_library2(root, force=True)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv'])
+                self.assertNotIn('Movie:2', media.OBJ_BY_ID)
+                self.assertNotIn(old, self._index())
+
+    def _assert_route_blocked(self, root: str, why: str, moved: int = 0) -> str:
+        """--force trashes nothing at the one place that is taken and says WHY; its stdout."""
+        result, out, err = self._route_to_library2(root, force=True)
+        self.assertEqual(result, (moved, 0, 1), out + err)
+        self.assertEqual(self._tree(os.path.join(root, 'trash')), [], out)
+        self.assertIn(why, err)
+        self.assertNotIn('REPLACING', out)
+        return out
+
+    def test_a_forced_route_never_trashes_another_movie(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            self._movie(root, 2, 'Two', 'library2', 'one/Two.mkv')
+            before = self._tree(root)
+            out = self._assert_route_blocked(root, 'it holds another item, Movie:2 Two')
+            self.assertEqual(self._tree(root), sorted([*before, 'trash/']))
+            self.assertIn('TAKEN, and not replaced: it holds another item, Movie:2 Two', out)
+
+    def test_a_forced_route_never_trashes_what_the_same_run_brings_there(self):
+        """Two folders named 'one' go to library2/one: the second would trash the first."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', ',new/one/One.mkv')
+            self._movie(root, 2, 'Two', 'library1', 'one/Two.mkv')
+            self._write(os.path.join(root, 'library2/one'), ('Old.mkv',))
+            result, out, err = self._route_to_library2(root, force=True)
+            self.assertEqual(result, (1, 0, 1), out + err)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv'])
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), [',new/', 'one/Two.mkv'])
+            self.assertIn('TAKEN, and not replaced: Movie:1 is to be moved there', out)
+            self.assertIn(f"{os.path.join(root, 'library2/one')} is there already", out)
+            self.assertEqual(len(self._tree(os.path.join(root, 'trash'))), 1)
+
+    def test_a_forced_route_of_one_file_replaces_that_file_and_its_sidecars(self):
+        """From a shared folder the film goes alone: the rest of library2/one stays."""
+        for host in (None, 'plexhost'):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                self._start_over()
+                self._movie(root, 1, 'One', 'library1', 'Films/One.mkv', 'One.srt')
+                self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv')
+                there = os.path.join(root, 'library2/one')
+                self._write(there, ('One.mkv', 'One.srt', 'notes.txt'))
+                result, out, err = self._route_to_library2(root, 'title:One', force=True, host=host)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv', 'one/One.srt', 'one/notes.txt'])
+                for name in ('One.mkv', 'One.srt'):
+                    with open(os.path.join(there, name), encoding='utf-8') as f:
+                        self.assertEqual(f.read(), os.path.join(root, 'library1/Films', name))
+                self.assertEqual(len(self._tree(os.path.join(root, 'trash'))), 2)
+
+    def test_a_forced_route_whose_movie_is_gone_trashes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            fp = self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            shutil.rmtree(os.path.dirname(fp))
+            self._write(os.path.join(root, 'library2/one'), ('Old.mkv',))
+            self._assert_route_blocked(root, f'{os.path.dirname(fp)} is not on the disk')
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/Old.mkv'])
+
+    def test_a_forced_route_moves_nothing_onto_what_it_could_not_trash(self):
+        from unittest import mock
+        mp = self.mp
+        real = mp.my_plex_file_operation
+
+        def no_trash(op: str, *args: object, **kwargs: object) -> object:
+            return (False, None) if op == 'TRASH' else real(op, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            self._write(os.path.join(root, 'library2/one'), ('Old.mkv',))
+            with mock.patch.object(mp, 'my_plex_file_operation', no_trash):
+                result, out, err = self._route_to_library2(root, force=True)
+            self.assertEqual(result, (0, 0, 1), out)
+            self.assertEqual(self._tree(root), ['library1/one/One.mkv', 'library2/one/Old.mkv', 'trash/'])
+            self.assertIn(f"failed to trash {os.path.join(root, 'library2/one')}", err)
+            self.assertNotIn('  TRASHED', out)
+
+    def test_a_forced_route_that_fails_after_trashing_says_where_what_was_there_is(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            self._write(os.path.join(root, 'library2/one'), ('Old.mkv',))
+            with mock.patch.object(self.mp, '_route_command', return_value='echo FAILED'):
+                result, out, err = self._route_to_library2(root, force=True)
+            self.assertEqual(result, (0, 0, 1), out)
+            self.assertIn('Movie:1', self.mp.PLEX_Media.OBJ_BY_ID)
+            self.assertIn('  TRASHED', out)
+            self.assertIn('what was TRASHED above for it stays in the trash', err)
+
+    def test_a_forced_route_never_trashes_a_library_or_a_landing_folder(self):
+        """The editor's DST column can name one."""
+        from unittest import mock
+        mp = self.mp
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None):
+            roots = [os.path.join(root, 'library1'), os.path.join(root, 'library2')]
+            self._movie(root, 1, 'One', 'library1', 'one/One.mkv')
+            for place in ('', 'library2', 'library2/,new', 'elsewhere'):
+                with self.subTest(place=place):
+                    self._write(os.path.join(root, place), ('Old.mkv',))
+                    entry = ('Movie:1', mp.PLEX_Media.OBJ_BY_ID['Movie:1'], 'library1', 'library2',
+                             os.path.join(root, 'library1/one'), os.path.join(root, place).rstrip('/'), 0)
+                    there = mp._plan_route_replacement(entry, [entry], roots)
+                    self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
+
+    def test_force_is_accepted_by_the_commands_that_document_it(self):
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00238."""
+        for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
+            with self.subTest(argv=argv):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertNotIn('00238', r.stderr)
+        for argv in (['--force'], ['--sort-new', '--help', '--force']):
+            with self.subTest(argv=argv):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
+                                   capture_output=True, text=True, timeout=60)
+                if '--help' in argv:
+                    self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
+                else:
+                    self.assertIn('ERROR 00238', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""

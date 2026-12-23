@@ -543,7 +543,7 @@ _my-plex() {
         '--reencode[List media files that need reencode: high bitrate, or outdated container with codecs that cannot stream-copy]'
         '--mark[Write on-disk labels for the files --reencode lists (use with --reencode; respects --try)]'
         '--detect[Deprecated alias for --reencode (candidates are now always listed)]'
-        '--force[With --reencode --mark: also remove labels from files that need no re-encode]'
+        '--force[With --sort-new: replace what is in the place of a routed movie; with --mv-to: replace duplicates; with --reencode --mark: also remove labels from files that need no re-encode]'
         '--now[With --reencode --resolve: run now, ignoring the window of REENCODE_SCHEDULE]'
         '--test-mail[Send ONE test mail through MAIL_CMD; exit 75 when it could only be queued]'
         '--scan[Trigger Plex lib.refresh() (re-walk disk on the server) + sync cache. Does NOT re-probe files via ffmpeg — add --force-metadata for that.]'
@@ -3214,7 +3214,9 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # `when` uses the same grammar as --list (e.g. 'original_lang:de OR lang:de').
 # `when` = '*' is a catch-all.
 # A movie's own folder moves whole; from a folder it shares with another item
-# only its file and sidecars move, into a new folder of its own.
+# only its file and sidecars move, into a new folder of its own.  One whose
+# place is taken stays, unless --force replaces what is there (it goes to the
+# trash).
 #
 # Default: {CONFIG_DEFAULTS['SORT_NEW_MOVIE_ROUTES']!r}  (empty → movies stay where they land; no cross-library routing)
 # Example — uncomment + adjust to YOUR library names to opt in:
@@ -4411,7 +4413,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --resolve [--now]        With --reencode: encode what is labelled (see --help reencode)")
             print("  --plex                   With --renumber: show Plex metadata issues")
             print("  --fix [--try]            With --renumber or --unsorted: apply changes")
-            print("  --force                  With --reencode --mark: also remove old labels")
+            print("  --force                  With --sort-new: replace what is in a routed movie's")
+            print("                           place; with --reencode --mark: also remove old labels")
             print("  --force-tsv              With --update-cache or --sort-new: re-scrape episode data")
             print("  --force-plex           With --update-cache: rebuild cache from zero")
             print("  --force-metadata         With --update-cache: re-probe all file metadata")
@@ -6532,10 +6535,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --sort-new processes ALL LIBRARIES — both series-type and movie-type.")
             print("  It is a shortcut for --unsorted --fix.")
             print()
-            print("Usage: my-plex --sort-new [--dry-run]")
-            print("       my-plex [SCOPE] --sort-new [--dry-run]")
-            print("       my-plex --unsorted --fix [--dry-run]          (equivalent)")
-            print("       my-plex [SCOPE] --unsorted --fix [--dry-run]  (equivalent)")
+            print("Usage: my-plex --sort-new [--dry-run] [--force]")
+            print("       my-plex [SCOPE] --sort-new [--dry-run] [--force]")
+            print("       my-plex --unsorted --fix [--dry-run] [--force]          (equivalent)")
+            print("       my-plex [SCOPE] --unsorted --fix [--dry-run] [--force]  (equivalent)")
             print()
             print("PHASE 0 — SEASON-TOKEN WRAPPER CONSOLIDATION (v3):")
             print()
@@ -6607,6 +6610,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("      route the wrapped movie to a destination library by language / filter:")
             print("      its own folder whole; from a folder it shares with another item, its")
             print("      file and sidecars alone, into a new folder <stem-lowercased-dots>/.")
+            print("      One whose place there is taken is not moved, and an error names the")
+            print("      place; --force replaces what is there.")
             print()
             print("  A sidecar is a file named after the video: 'X.srt' beside 'X [marker].mkv'")
             print("  included, another video ('Film.cut.mkv' beside 'Film.mkv') never.  One that")
@@ -6619,6 +6624,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  in the series directory, it is called instead.")
             print()
             print("  --dry-run / -n   Show what would be done without moving files.")
+            print()
+            print("  --force          A movie route whose place is taken replaces what is there: the")
+            print("                   folder of that name whole (the file and its sidecars, when a")
+            print("                   file moves alone) goes to the trash, and the output names it.")
+            print("                   --dry-run --force shows it first.  When another movie is in")
+            print("                   there, nothing is trashed, the movie is not moved, and an")
+            print("                   error says why.")
             print()
             print("  --redo           Un-sort first: files with S##E## in their name lose it and go")
             print("                   back to the series root, then everything is sorted afresh.")
@@ -41106,6 +41118,7 @@ class Replacement:
     trash: tuple[str, ...] = ()     # files, or a movie's own folder
     unlisted: tuple[str, ...] = ()  # videos in such a folder that Plex does not list
     gone: tuple[str, ...] = ()      # files of the items that are not on the disk any more
+    items: tuple[str, ...] = ()     # the cached items found at a path that is replaced
     blocked: str = ''               # why nothing of it can be done; '' = it can
 
 
@@ -41956,12 +41969,107 @@ def _route_move(key: str, filepaths: list[str], roots: list[str], dst_root: str)
     return '', ''
 
 
-def _route_command(src: str, dst: str, force: bool) -> str:
+def _same_film(one: ScopeRecord, other: ScopeRecord) -> bool:
+    """Whether two records are one movie: by what --mv-to compares, or by an
+    IMDb, TMDb or TVDb id, as its title can differ from library to library."""
+    if any((obj.get('type') or '').rstrip('*') != 'Movie' for obj in (one, other)):
+        return False
+    ids, others = ({(site, str(found)) for site, found in (obj.get('external_ids') or {}).items() if found}
+                   for obj in (one, other))
+    return _move_identity(one) == _move_identity(other) or not ids.isdisjoint(others)
+
+
+def _plan_route_replacement(entry: _MovieRoutePlanEntry, plan: list[_MovieRoutePlanEntry],
+                            roots: list[str]) -> Replacement:
+    """What --sort-new --force trashes so that ENTRY of PLAN takes the place of
+    what is at its destination already: the movie's folder there whole, or the
+    file there and its sidecars; nothing when the destination is free.  ROOTS
+    are the folders of every library.  Changes nothing."""
+    _key, obj, _src, _dst, sw, dw, _ri = entry
+    host = PLEX_DB_REMOTE_HOST
+
+    def there(path: str) -> bool:
+        # as the move will test it: this very path, no alternative root
+        return my_plex_file_operation('CHECK', path, host, skip_alternatives=True)[0]
+
+    def holds(folder: str, path: str) -> bool:
+        """Whether PATH is FOLDER or lies in it, on a disk that ignores case."""
+        return differ_only_in_case('/'.join(path.split('/')[:folder.count('/') + 1]), folder)
+
+    if not there(dw):
+        return Replacement()
+    if not _is_below(dw, set(roots)) or any(holds(dw, r) for r in roots) or _landing_folder([f"{dw}/_"], roots) == dw:
+        return Replacement(blocked="it is no movie's own place in a library")
+    if not there(sw):
+        return Replacement(blocked=f"{sw} is not on the disk")
+    mine = plan.index(entry)
+    for i, other in enumerate(plan):
+        if holds(dw, other[4]) or holds(other[4], dw):
+            return Replacement(blocked=f"{other[0]} is to be moved from there")
+        if i < mine and holds(dw, other[5]):
+            return Replacement(blocked=f"{other[0]} is to be moved there")
+
+    listed_files = [fp for fp in PLEX_Media.OBJ_BY_FILEPATH if holds(dw, fp)]
+    items = sorted({k for fp in listed_files for k in PLEX_Media.OBJ_BY_FILEPATH[fp] if k in PLEX_Media.OBJ_BY_ID})
+    for k in items:
+        if not _same_film(obj, found := PLEX_Media.OBJ_BY_ID[k]):
+            return Replacement(blocked=f"it holds another item, {k} {found.get('title') or '?'}")
+
+    folder = os.path.dirname(dw) if _is_video(dw) else dw
+    listed, files = my_plex_file_operation('LIST_DIR', folder, host, skip_alternatives=True)
+    if not listed:
+        return Replacement(blocked=f"cannot list {folder}")
+    if folder != dw:
+        name = os.path.basename(dw)
+        # the same name in another folder: every sidecar follows it there
+        sidecars = [sidecar for sidecar, _ in siblings_that_follow(
+            dw, '/' + name, [f for f in files if os.path.dirname(f) == folder])]
+        return Replacement(trash=(dw, *sidecars), items=tuple(items))
+    unlisted = [f for f in files if _is_video(f) and not any(differ_only_in_case(f, fp) for fp in listed_files)]
+    return Replacement(trash=(dw,), unlisted=tuple(unlisted), items=tuple(items))
+
+
+def _clear_destinations(plan: list[_MovieRoutePlanEntry],
+                        roots: list[str]) -> tuple[list[_MovieRoutePlanEntry], dict[str, list[str]]]:
+    """--sort-new --force: put what is at each destination of PLAN already into
+    the trash and out of the cache in memory, and say so.  The part of PLAN
+    reached before a Ctrl-C, and per movie the paths trashed for it."""
+    trashed: dict[str, list[str]] = {}
+    for n, entry in enumerate(plan):
+        if stop_requested():
+            return plan[:n], trashed
+        key, obj, _src, _dst, _sw, dw, _ri = entry
+        there = _plan_route_replacement(entry, plan, roots)
+        if there.blocked:
+            print(f"  ! {key}: {dw} is not replaced -- {there.blocked}", file=sys.stderr)
+        if not there.trash:
+            continue
+        print(f"  --force: REPLACING {dw} by {key} {obj.get('title') or '?'}")
+        for path in there.trash:
+            done, trash_path = my_plex_file_operation('TRASH', path, PLEX_DB_REMOTE_HOST, skip_alternatives=True)
+            if not done:
+                print(f"  ✗ ERROR replace: failed to trash {path}", file=sys.stderr)
+                break
+            trashed.setdefault(key, []).append(path)
+            print(f"  TRASHED    {path}")
+            print(f"       →  {trash_path}")
+        if key not in trashed:
+            continue
+        for path in there.unlisted:
+            print(f"          with it: {path}  (a video Plex does not list)")
+        for k in there.items:
+            PLEX_Media._drop_from_cache(k)
+    return plan, trashed
+
+
+def _route_command(src: str, dst: str) -> str:
     """The shell command that moves SRC, a movie's folder or its one file, to
     DST, and a file's siblings with it.  Prints one line, MOVED or FAILED; what
     was in the way goes to stderr."""
     s, d = shlex.quote(src), shlex.quote(dst)
-    free = '' if force else f"{{ [ ! -e {d} ] || {{ echo {shlex.quote(dst + ' is there already')} >&2; false; }}; }} && "
+    # tested first: mv moves INTO a folder that is there, and `mv -n` onto a
+    # file that is there does nothing and exits 0
+    free = f"{{ [ ! -e {d} ] || {{ echo {shlex.quote(dst + ' is there already')} >&2; false; }}; }}"
     along = ''
     if _is_video(src):
         listed, files = my_plex_file_operation('LIST_DIR', os.path.dirname(src), PLEX_DB_REMOTE_HOST, maxdepth=1)
@@ -41970,7 +42078,7 @@ def _route_command(src: str, dst: str, force: bool) -> str:
             stays = shlex.quote(f"sibling stays: {sib} -- {sib_dst} is there already")
             along += (f" if [ -e {shlex.quote(sib_dst)} ]; then echo {stays} >&2;"
                       f" else mv {shlex.quote(sib)} {shlex.quote(sib_dst)}; fi;")
-    return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && {free}mv {'-f' if force else '-n'} {s} {d};"
+    return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && {free} && mv -n {s} {d};"
             f" then echo MOVED;{along} else echo FAILED; fi")
 
 
@@ -41983,7 +42091,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     wrapper basename (TVOON suffix stripped — see _strip_tvoon_suffix).
     Shows a single plan, then asks [y]es / [n]o / [e]dit.  Execution is ONE SSH session
     of `mv` commands (ControlMaster-multiplexed) — fast, atomic-ish,
-    no per-item scan triggers.
+    no per-item scan triggers.  A destination that is taken fails its move;
+    with FORCE what is there goes to the trash first.
 
     Returns (n_moved, n_skipped, n_errors)."""
     # A rule is {'from': LIB, 'when': FILTER, 'to': LIB} (the config's own Python)
@@ -42000,6 +42109,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     print(f"\n{'='*76}\n--sort-new: MOVIE ROUTING ({len(routes)} rule(s) in SORT_NEW_MOVIE_ROUTES)\n{'='*76}")
 
     locations_by_lib: dict[str, list[str]] = CACHE.get('library_stats', {}).get('locations', {}) or {}
+    all_roots = [str(root).rstrip('/') for roots in locations_by_lib.values() for root in roots or []]
     libs_present = set(PLEX_Library.OBJ_DICT.keys())
 
     # NOTE: bare-movie wrap is handled UPSTREAM in `cmd_sort_new` (disk-scan
@@ -42072,7 +42182,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             _by_dst.setdefault(entry[3], []).append(entry)
         for dst, items in sorted(_by_dst.items()):
             print(f"\n  → {dst}  ({len(items)} item(s))")
-            for key, obj, _src, _dst, sw, dw, rule_idx in items[:50]:
+            for entry in items[:50]:
+                key, obj, _src, _dst, sw, dw, rule_idx = entry
                 yr = obj.get('year') or '----'
                 marker = f"[rule #{rule_idx+1}]"
                 renamed = ' (cleaned)' if os.path.basename(sw) != os.path.basename(dw) else ''
@@ -42090,6 +42201,17 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                     print(f"        URL : {_link}")
                 print(f"        FROM: {sw}")
                 print(f"        TO  : {dw}")
+                if not force:
+                    continue
+                there = _plan_route_replacement(entry, plan_to_show, all_roots)
+                if there.blocked:
+                    print(f"        TAKEN, and not replaced: {there.blocked}")
+                for path in there.trash:
+                    print(f"        TO THE TRASH: {path}")
+                for k in there.items:
+                    print(f"          it is {k} {PLEX_Media.OBJ_BY_ID[k].get('title') or '?'}")
+                for path in there.unlisted:
+                    print(f"          with it: {path}  (a video Plex does not list)")
             if len(items) > 50:
                 print(f"      … (+{len(items)-50} more)")
     _print_plan(plan)
@@ -42140,7 +42262,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                     parts = ln.split('\t')
                     if len(parts) < 3:
                         continue
-                    key, sw, dw = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                    key, sw, dw = parts[0].strip(), parts[1].strip(), parts[2].strip().rstrip('/')
                     base = _by_key.get(key)
                     if not base:
                         continue
@@ -42219,24 +42341,32 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     # Phase 4: bulk SSH mv.  ONE session.  Per-op outcome on its own
     # stdout line so we can attribute MOVED/FAILED back to plan entries.
     import subprocess
-    # What is there already fails its move, unless --force.  Cross-library
+    # What is there already fails its move; --force trashes it first.  Cross-library
     # duplicates are the user's to spot, in the preview and the edit step.
-    payload = " ; ".join(_route_command(sw, dw, force) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
-    cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
-    print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
-    if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
     with ctrl_c_stops_between_items():
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, start_new_session=True)
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
-            return (0, 0, len(plan))
-        outcomes = result.stdout.splitlines()
+        trashed: dict[str, list[str]] = {}
+        if force:
+            print()
+            plan, trashed = _clear_destinations(plan, all_roots)
+        outcomes: list[str] = []
+        errors = ''
+        if plan:
+            payload = " ; ".join(_route_command(sw, dw) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
+            cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
+            print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
+            if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, start_new_session=True)
+                outcomes, errors = result.stdout.splitlines(), result.stderr.strip()
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"ERROR: SSH bulk-mv failed: {e}", file=sys.stderr)
+        # a move the shell said nothing about is not known to have happened
+        outcomes += [''] * (len(plan) - len(outcomes))
         n_moved = sum(1 for ln in outcomes if ln.strip() == 'MOVED')
         n_errors = len(plan) - n_moved
         print(f">>> Bulk done: {n_moved} moved, {n_errors} failed.")
-        if result.stderr.strip():
-            print(f"    stderr: {result.stderr.strip()}")
+        if errors:
+            print(f"    stderr: {errors}")
 
         # Phase 5: cache invalidation.  Plex assigns NEW IDs on cross-library
         # re-scan; remove the OLD cache entries so --update-cache cleanly picks
@@ -42245,6 +42375,9 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         moved_keys: list[str] = []
         for (key, obj, src, dst, sw, dw, _ri), outcome in zip(plan, outcomes):
             if outcome.strip() != 'MOVED':
+                if key in trashed:
+                    print(f"  ✗ ERROR {key}: not moved to {dw}; what was TRASHED above for it stays in the trash", file=sys.stderr)
+                    folders.setdefault(dst, set()).add(os.path.dirname(dw))
                 continue
             moved_keys.append(key)
             if sw in (filepaths := _get_all_filepaths(obj)):
@@ -42267,7 +42400,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                     _unindex_filepath(fp, key)
             if key in PLEX_Media.OBJ_BY_MOVIE: del PLEX_Media.OBJ_BY_MOVIE[key]
             if key in PLEX_Media.OBJ_BY_ID:    del PLEX_Media.OBJ_BY_ID[key]
-        if moved_keys and not READ_ONLY_MODE:
+        if (moved_keys or trashed) and not READ_ONLY_MODE:
             update_and_save_cache(CACHE)
 
         # v2.69: mark each successfully-moved item's state file as 'moved'
@@ -42305,7 +42438,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         # v2.69: refresh cache in-process (CACHE INTEGRITY rule) so new
         # ratingKeys land in the cache, then drain pending state files so
         # Playlists/Collections/Labels are restored on the new keys.
-        if moved_keys and not dry_run and not READ_ONLY_MODE:
+        if (moved_keys or trashed) and not dry_run and not READ_ONLY_MODE:
             print()
             print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
             update_cache_for_library(None)
@@ -42331,6 +42464,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                     'key': key, 'type': obj.get('type', ''), 'title': obj.get('title', ''),
                     'src_lib': src, 'dst_lib': dst, 'rule_idx': ri,
                     'src': sw, 'dst': dw, 'status': outcome.strip().lower() or 'unknown',
+                    'trashed': trashed.get(key, []),
                 })
             with open(_path, 'w') as _f:
                 _json.dump(_log, _f, indent=2, default=str)
@@ -42340,6 +42474,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
 
         print(f"\n{'='*76}\n--sort-new MOVIE ROUTING SUMMARY")
         print(f"  moved   : {n_moved}")
+        if trashed:
+            print(f"  trashed : {sum(map(len, trashed.values()))} path(s) that were in the place of {len(trashed)} movie(s)")
         print(f"  errors  : {n_errors}")
         print(f"{'='*76}")
     if stop_requested():
@@ -48424,7 +48560,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--reencode', metavar='SCOPE', nargs='*', default=None, help=f"List media files that need reencode: high bitrate (> {REENCODE_THRESHOLD_MBPS} Mbps) OR outdated container with codecs that can't stream-copy.  Files with safe codecs in outdated containers go to --remux instead, not here.  Use --mark to write on-disk labels.")
     GLOBAL_CMD_PARSER.add_argument('--mark', action='store_true', default=False, help="Write on-disk labels for the files --reencode lists (use with --reencode). Respects --try for dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--detect', action='store_true', default=False, help=argparse.SUPPRESS)  # Deprecated — candidates are always listed by --reencode
-    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --reencode --mark: also remove labels from files that need no re-encode.")
+    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --sort-new: replace what is in a routed movie's place (it goes to the trash). With --mv-to: replace duplicates. With --reencode --mark: also remove labels from files that need no re-encode.")
     GLOBAL_CMD_PARSER.add_argument('--renumber', metavar='SCOPE', nargs='*', default=None, help="List episodes with incorrect S0xE0x numbering in filename. Use --fix to rename files. Use --plex to show Plex metadata numbering issues.")
     GLOBAL_CMD_PARSER.add_argument('--fix', action='store_true', default=False, help="With --renumber: rename episode files to correct numbering. With --unsorted: sort files into season dirs (= --sort-new). Respects --try/--dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--plex', action='store_true', default=False, help="With --renumber: show Plex metadata numbering issues instead of filename issues (replaces --episode-numbering-issues).")
@@ -48528,9 +48664,13 @@ def main():
     # NOTE: Plex API connection parameters removed - now using direct database access via SSH
     # Database configuration is in PLEX_DB_PATH and accessed via 'my-plex' SSH host
 
-    # Check if --force is used without --update-cache
-    if args.force and not args.update_cache:
-        err("00238", "--force can only be used together with --update-cache.\nExample: my-plex --update-cache --force")
+    # Check if --force is used without a command that takes it
+    if args.force and not (
+            args.update_cache or args.sort_new or args.mv or args.reencode is not None
+            or (args.unsorted and args.fix)
+            or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
+        err("00238", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode"
+            " or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache:
