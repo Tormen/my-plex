@@ -12181,16 +12181,17 @@ class TestSyncCommands(unittest.TestCase):
 
     def _run_tool(self, *argv: str, scope: tuple[str, ...] = ('file',), watched: tuple[str, ...] = (),
                   renamed: 'dict[str, str] | None' = None, sidecar: 'dict[str, dict[str, str]] | None' = None,
-                  ) -> 'subprocess.CompletedProcess[str]':
+                  config: str = '') -> 'subprocess.CompletedProcess[str]':
         """Run my-plex with ARGV. WATCHED: the keys Plex counts as watched;
         RENAMED: a movie's or an episode's key -> its file's name on disk;
-        SIDECAR: such a key -> the markers my-plex wrote into its name."""
+        SIDECAR: a key -> the markers my-plex wrote into its file's or folder's
+        name; CONFIG: more config lines, read last."""
         with tempfile.TemporaryDirectory() as d:
             conf = _fixture_library(d)
             cache_file, sidecar_file = os.path.join(d, 'cache.pkl'), os.path.join(d, 'disk_map.json')
             with open(conf, 'a') as f:
                 f.write(f"DISK_PLEX_MAP = {{'WATCHED': {{'scope': {list(scope)!r}, 'values': {self.WATCHED_VU!r}}}}}\n")
-                f.write(f"DISK_MAP_FILE = {sidecar_file!r}\n")
+                f.write(f"DISK_MAP_FILE = {sidecar_file!r}\n{config}\n")
             with open(cache_file, 'rb') as f:
                 cache = pickle.load(f)
             for key in watched:
@@ -12221,6 +12222,133 @@ class TestSyncCommands(unittest.TestCase):
         r = self._run_tool('--plex2disk', 'Episode:12', '--dry-run', scope=scope, watched=('Episode:12', 'Episode:13'))
         self.assertIn('library_fr|Season:11| Rename: /lib/library_fr/Une Serie/S01 → S01 [vu]\n', r.stdout)
         self.assertIn('library_fr|Series:10| Rename: /lib/library_fr/Une Serie → Une Serie [vu]\n', r.stdout)
+
+    MOVIE, MARKED_MOVIE = 'some.movie.2001.mkv', 'some.movie.2001 [vu].mkv'
+
+    def test_plex2disk_without_a_scope_runs(self):
+        """A bare `--plex2disk --dry-run` ended with rc 0 and printed nothing."""
+        r = self._run_tool('--plex2disk', '--dry-run', watched=('Movie:1',))
+        self.assertIn(f'→ {self.MARKED_MOVIE}\n', r.stdout)
+
+    def test_plex2disk_force_previews_the_markers_it_removes(self):
+        """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
+        00238; Plex says unwatched, whoever wrote the marker."""
+        rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
+        for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
+                             ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
+            with self.subTest(markers=markers):
+                renamed = {'Movie:1': self.MARKED_MOVIE}
+                sidecar = {'Movie:1': markers} if markers else None
+                r = self._run_tool('--plex2disk', '--dry-run', '--force', renamed=renamed, sidecar=sidecar)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn('ERROR', r.stderr)
+                self.assertIn(f'library1|Movie:1| Removing [WATCHED] ({why}): {self.MARKED_MOVIE}\n', r.stdout)
+                self.assertIn(rename, r.stdout)
+                r = self._run_tool('--plex2disk', '--dry-run', renamed=renamed, sidecar=sidecar)
+                self.assertNotIn(rename, r.stdout, "control: without --force the marker stays")
+
+    def test_plex2disk_force_keeps_a_marker_plex_agrees_with(self):
+        """A value the library's name already says is not written, which is not
+        the same as Plex having none."""
+        r = self._run_tool('--plex2disk', '--dry-run', '--force', watched=('Movie:1',),
+                           renamed={'Movie:1': self.MARKED_MOVIE},
+                           config="DPM_LIBRARY_SUPPRESS = {'library1': {'WATCHED': True}}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('Removing', r.stdout)
+        self.assertNotIn('Rename:', r.stdout)
+
+    def test_plex2disk_force_marks_no_series_by_the_markers_it_removes(self):
+        """Every episode has a hand-written [vu], and Plex says unwatched."""
+        renamed = {'Episode:12': 'une.serie.s01e01 [vu].mkv', 'Episode:13': 'une.serie.s01e02 [vu].mkv'}
+        r = self._run_tool('--plex2disk', 'library_fr', '--dry-run', '--force', scope=('file', 'series_dir'),
+                           renamed=renamed)
+        self.assertEqual(r.stdout.count('Removing [WATCHED]'), 2, r.stdout + r.stderr)
+        self.assertNotIn('Une Serie [vu]', r.stdout)
+
+    def test_disk2plex_force_previews_what_it_clears(self):
+        """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
+        00238; the movie is watched in Plex and has no marker."""
+        r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('ERROR', r.stderr)
+        self.assertIn('To be cleared in Plex (no marker on disk):\nMovie:1 ', r.stdout)
+        self.assertIn(f' WATCHED  {self.MOVIE}\n', r.stdout)
+        self.assertIn('cleared=1', r.stdout)
+        self.assertIn('DRY RUN: no changes applied.', r.stdout)
+        r = self._run_tool('--disk2plex', '--dry-run', watched=('Movie:1',))
+        self.assertIn('Nothing to push', r.stdout, "control: without --force Plex keeps it")
+
+    def test_disk2plex_force_clears_nothing_the_disk_does_not_deny(self):
+        """No marker means unwatched only where --plex2disk would write one."""
+        both = ('Episode:12', 'Episode:13')
+        audio = {'*': {'plex2disk': '[{AUDIO_LANG}]', 'disk2plex': [r'\[(?P<AUDIO_LANG>[a-z]{2})\]']}}
+        cases: dict[str, dict[str, Any]] = {
+            'its file is marked': {'watched': ('Movie:1',), 'renamed': {'Movie:1': self.MARKED_MOVIE}},
+            'its series is marked': {'watched': both, 'scope': ('file', 'series_dir'),
+                                     'sidecar': {'Series:10': {'WATCHED': 'vu'}}},
+            'only a series watched whole gets a marker': {'watched': both[:1], 'scope': ('series_dir',)},
+            'the library shows no marker': {
+                'watched': ('Movie:1',), 'config': "DPM_LIBRARY_SUPPRESS = {'library1': {'WATCHED': True}}"},
+            'an audio language is no value to clear': {
+                'config': f"DISK_PLEX_MAP = {{'AUDIO_LANG': {{'scope': ['file'], 'values': {audio!r}}}}}"},
+        }
+        for case, given in cases.items():
+            with self.subTest(case):
+                r = self._run_tool('--disk2plex', '--dry-run', '--force', **given)
+                self.assertIn('Nothing to push', r.stdout, r.stderr)
+        r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=both, scope=('series_dir',))
+        self.assertIn('cleared=2', r.stdout, "control: watched whole, and its folder has no marker")
+
+    def test_disk2plex_force_clears_plex_and_the_cache(self):
+        """Marked unwatched in Plex; the cache agrees at once, and the sidecar
+        records no marker for a name that has none."""
+        from unittest import mock
+        m = _main_module()
+        record: dict[str, Any] = {
+            'type': 'Movie', 'type_str': 'Movie', 'title': 'T', 'item_id': 7, 'library': 'library1',
+            'file': '/x/T/T.mkv', 'files': {}, 'viewCount': 2, 'lastViewedAt': 1700000000}
+        media, save_cache, save_sidecar, sweep = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(return_value=(0, 1))
+        plex = mock.Mock(fetchItem=mock.Mock(return_value=media))
+        out = io.StringIO()
+        with mock.patch.multiple(
+                m, DISK_PLEX_MAP={'WATCHED': {'scope': ['file'], 'values': self.WATCHED_VU}}, DPM_LIBRARY_SUPPRESS={},
+                OFFLINE=False, READ_ONLY_MODE=False, PLEX_DB_PATH='/srv/x.db', sync_view_state_into_cache=sweep,
+                load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=save_sidecar,
+                _get_disk_map_scope=mock.Mock(return_value=[('Movie:7', record)]),
+                ensure_plex_api=mock.Mock(return_value=plex), update_and_save_cache=save_cache), \
+                mock.patch.multiple(m.PLEX_Media, OBJ_BY_ID={'Movie:7': record}, OBJ_BY_SERIES={},
+                                    OBJ_BY_SERIES_EPISODES={}), \
+                contextlib.redirect_stdout(out):
+            m.cmd_disk2plex(None, yes=True)
+            self.assertEqual((media.mock_calls, sweep.call_count), ([], 0), "control: not without --force")
+            m.cmd_disk2plex(None, force=True, yes=True)
+        self.assertEqual(media.mock_calls, [mock.call.markUnwatched()], out.getvalue())
+        self.assertEqual((record['viewCount'], record['lastViewedAt']), (0, None))
+        self.assertEqual((sweep.call_count, save_cache.call_count), (1, 1))
+        self.assertEqual([c.args[0] for c in save_sidecar.mock_calls], [{}])
+
+    def test_sync_with_force_names_the_two_commands_that_take_it(self):
+        for argv in (['--sync'], ['--sync', 'library1'], ['--plex-disk-sync']):
+            with self.subTest(argv=argv):
+                r = self._run_tool(*argv, '--dry-run', '--force')
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stderr, 'ERROR 002(14|22)')
+                self.assertIn('my-plex --plex2disk --force', r.stderr)
+                self.assertIn('my-plex --disk2plex --force', r.stderr)
+                r = self._run_tool(*argv, '--dry-run')
+                self.assertIn('=== Phase 2: Syncing Plex metadata', r.stdout, "control: runs without --force")
+
+    def test_the_help_and_error_00238_name_the_same_commands(self):
+        def commands(what: str, text: str) -> set[str]:
+            found = re.search(what, text, re.S)
+            assert found is not None, text
+            return set(re.findall(r'--[a-z][a-z0-9-]+', found.group(1))) - {'--force', '--help', '--mark'}
+        refused = self._run_tool('--force').stderr
+        named = commands(r'together with (.*?)\n', refused)
+        self.assertLessEqual({'--plex2disk', '--disk2plex'}, named)
+        page = subprocess.run([sys.executable, MAIN_SCRIPT, '--help', 'options'], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(commands(r'\n  --force +(With .*?)\n  --', page.stdout), named)
 
 
 class TestV269RetroactiveCoverage(unittest.TestCase):
@@ -20873,7 +21001,7 @@ class TestPlexDbPathRequired(unittest.TestCase):
             return None
 
         def _one_movie(t: object) -> list[tuple[str, dict[str, object]]]:
-            return [('Movie:7', {'title': 'T', 'item_id': 7})]
+            return [('Movie:7', {'type': 'Movie', 'title': 'T', 'item_id': 7})]
 
         def _unwatched(o: object, k: object) -> dict[str, object]:
             return {'WATCHED': False}

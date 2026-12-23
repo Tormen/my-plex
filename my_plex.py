@@ -549,7 +549,7 @@ _my-plex() {
         '--reencode[List media files that need reencode: high bitrate, or outdated container with codecs that cannot stream-copy]'
         '--mark[Write on-disk labels for the files --reencode lists (use with --reencode; respects --try)]'
         '--detect[Deprecated alias for --reencode (candidates are now always listed)]'
-        '--force[With --sort-new: replace what is in the place of a routed movie; with --mv-to: replace duplicates; with --reencode --mark: also remove labels from files that need no re-encode]'
+        '--force[With --update-cache: rebuild it whole; with --sort-new: replace what is in the place of a routed movie; with --mv-to: replace duplicates; with --reencode --mark: also remove labels from files that need no re-encode; with --plex2disk: remove the markers Plex has no value for; with --disk2plex: mark unwatched in Plex what has no marker on disk; with a pipeline: passed to its steps]'
         '--now[With --reencode --resolve: run now, ignoring the window of REENCODE_SCHEDULE]'
         '--test-mail[Send ONE test mail through MAIL_CMD; exit 75 when it could only be queued]'
         '--scan[Trigger Plex lib.refresh() (re-walk disk on the server) + sync cache. Does NOT re-probe files via ffmpeg — add --force-metadata for that.]'
@@ -4419,8 +4419,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --resolve [--now]        With --reencode: encode what is labelled (see --help reencode)")
             print("  --plex                   With --renumber: show Plex metadata issues")
             print("  --fix [--try]            With --renumber or --unsorted: apply changes")
-            print("  --force                  With --sort-new: replace what is in a routed movie's")
-            print("                           place; with --reencode --mark: also remove old labels")
+            print("  --force                  With --update-cache: rebuild it whole; --sort-new: replace")
+            print("                           what is in a routed movie's place; --mv-to: replace")
+            print("                           duplicates; --reencode --mark: also remove old labels;")
+            print("                           --plex2disk: remove markers Plex has no value for;")
+            print("                           --disk2plex: mark unwatched what has no marker on disk;")
+            print("                           a pipeline (--help pipelines): passed to its steps")
             print("  --force-tsv              With --update-cache or --sort-new: re-scrape episode data")
             print("  --force-plex           With --update-cache: rebuild cache from zero")
             print("  --force-metadata         With --update-cache: re-probe all file metadata")
@@ -6798,8 +6802,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  --dry-run / --try / -n  Show what would change without renaming")
             print("  --force                 Plex is authoritative: REMOVE markers when Plex")
-            print("                          has no value.  Without --force, existing")
-            print("                          markers are preserved (additive merge).")
+            print("                          has no value, those you wrote yourself too.  A marker")
+            print("                          is kept when Plex has the value but it is not written")
+            print("                          there (the folder above or the library says it).")
+            print("                          Without --force, existing markers are preserved")
+            print("                          (additive merge).")
             print("  --replace               Stale / legacy marker rewrite — re-canonicalise")
             print("                          existing markers.  For each scope, every DPM entry's")
             print("                          'disk2plex' regex is compiled and matched against the")
@@ -6908,7 +6915,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  plex_var handler registry.")
             print()
             print("  Built-in push handlers:")
-            print("    WATCHED      → markWatched + last_viewed_at (Plex API + DB).")
+            print("    WATCHED      → markWatched + last_viewed_at (Plex API + DB);")
+            print("                   markUnwatched for a marker that says unwatched.")
             print("                   A dated marker writes the DB: with one pending")
             print("                   and PLEX_DB_PATH empty, the run stops after the")
             print("                   plan, before Plex is changed.")
@@ -6947,8 +6955,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    Items without disk markers are left alone — Plex is not touched.")
             print()
             print("  With --force (DESTRUCTIVE):")
-            print("    Disk is authoritative.  Items with NO marker for an aspect have")
-            print("    that value actively REMOVED from Plex (e.g. WATCHED → unwatched).")
+            print("    Disk is authoritative.  A movie or episode that is WATCHED in Plex")
+            print("    and has NO marker -- not in its file's name, not in its folders' --")
+            print("    is marked unwatched, its play count and date are lost.  Only where")
+            print("    --plex2disk would have written one: run that first to keep what")
+            print("    you watched in Plex only.  No other plex_var is cleared.")
+            print("    The plan lists every item it would clear: run --dry-run first.")
             print()
             print("CONFIGURATION:")
             print("  DISK_PLEX_MAP — see --help plex2disk for the full schema.  The")
@@ -13071,7 +13083,8 @@ def finalize_disk_plex_map_uniform_fields(disk_plex_map: dict[str, Any] | None) 
                 series_obj[f'{p}_uniform'] = None
 
 
-def _check_all_children_watched(obj: Mapping[str, Any], type_str: str) -> tuple[bool, int | None]:
+def _check_all_children_watched(obj: Mapping[str, Any], type_str: str,
+                                plex_only: bool = False) -> tuple[bool, int | None]:
     """Check if all child episodes of a Show or Season are watched.
 
     Both Plex AND disk are ground truth. An episode counts as "watched" if:
@@ -13080,6 +13093,8 @@ def _check_all_children_watched(obj: Mapping[str, Any], type_str: str) -> tuple[
 
     A Season is watched if all its episodes are watched.
     A Series is watched if all episodes across all seasons are watched.
+
+    PLEX_ONLY: the disk does not count (--force, where one side decides).
 
     Returns:
         tuple: (all_watched: bool, max_last_viewed: float|None)
@@ -13122,7 +13137,7 @@ def _check_all_children_watched(obj: Mapping[str, Any], type_str: str) -> tuple[
                     # Check disk: look for [vu] marker in the filename
                     ep_watched_disk = False
                     ep_file = ep_obj.get('file', '')
-                    if ep_file:
+                    if ep_file and not plex_only:
                         ep_basename = os.path.basename(ep_file)
                         if _extract_legacy_vu_marker(ep_basename):
                             ep_watched_disk = True
@@ -13137,7 +13152,7 @@ def _check_all_children_watched(obj: Mapping[str, Any], type_str: str) -> tuple[
     return all_watched, max_last_viewed
 
 def resolve_disk_map_variables(obj: Mapping[str, Any], cache_key: str | None = None,
-                               _bottom_up_pass: bool = False) -> dict[str, Any]:
+                               _bottom_up_pass: bool = False, plex_only: bool = False) -> dict[str, Any]:
     """Build variable dict from an OBJ_BY_ID cache entry for disk map substitution.
 
     Args:
@@ -13148,6 +13163,8 @@ def resolve_disk_map_variables(obj: Mapping[str, Any], cache_key: str | None = N
                         of child markers based on parent uniformity is
                         SKIPPED in this mode (otherwise the finalize pass
                         would read uniforms it hasn't computed yet).
+        plex_only: A season or series is WATCHED by its episodes' state in
+                   Plex alone, not by the markers in their file names.
 
     Returns:
         dict: Maps variable names to their resolved values (mixed types for eval() engine).
@@ -13165,7 +13182,7 @@ def resolve_disk_map_variables(obj: Mapping[str, Any], cache_key: str | None = N
     if type_str in ('Series', 'Season'):
         # For Series/Season: WATCHED = all child episodes are watched (in Plex)
         # An episode counts as "watched" if viewCount > 0 OR lastViewedAt is set
-        watched, max_last_viewed = _check_all_children_watched(obj, type_str)
+        watched, max_last_viewed = _check_all_children_watched(obj, type_str, plex_only)
         var['WATCHED'] = watched
         var['VIEW_COUNT'] = 1 if watched else 0
         last_viewed = max_last_viewed if watched else last_viewed
@@ -38231,6 +38248,19 @@ def _marker_owner(scope: DpmScope, cache_key: str, obj: FileScopeRecord) -> tupl
     return (owner_key, owner) if owner_key and owner is not None else None
 
 
+def _markers_plex_denies(scope: DpmScope, cache_key: str, obj: FileScopeRecord, tracked: Mapping[str, Any],
+                         new_markers: Mapping[str, str]) -> list[str]:
+    """The aspects --plex2disk --force removes from a name at SCOPE: none of
+    NEW_MARKERS, and either my-plex wrote their marker (TRACKED, the sidecar's)
+    or Plex has no value for them.  A value that is only not written here -- the
+    folder above or the library's name says it -- is one Plex has."""
+    raw = resolve_disk_map_variables(obj, cache_key, _bottom_up_pass=True, plex_only=True)
+    return [aspect for aspect in {**DISK_PLEX_MAP, **tracked}
+            if not new_markers.get(aspect)
+            and (tracked.get(aspect)
+                 or all(not value or value == 'unknown' for value in (raw.get(aspect), obj.get(f'{aspect}_uniform'))))]
+
+
 def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[str, str, FileScopeRecord]],
                                   sidecar: dict[str, dict[str, Any]], dry_run: bool,
                                   is_dir: bool = False,
@@ -38314,7 +38344,7 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
                 clean = stripped
 
         # Compute new markers from Plex via the DPM engine.
-        plex_vars = resolve_disk_map_variables(obj, cache_key)
+        plex_vars = resolve_disk_map_variables(obj, cache_key, plex_only=force)
         new_markers = compute_markers_dpm(DISK_PLEX_MAP, plex_vars, scope)
 
         # v2.69 bugfix: also strip any EXISTING same-aspect marker from the
@@ -38355,11 +38385,15 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
                     new_markers[aspect] = old_val
                     if VRB or dry_run:
                         print(f"{prefix}Preserving [{aspect}] ({old_val}): {name}  (merge={_merge_mode!r}; --force to remove)")
-        elif sidecar_entry and 'markers' in sidecar_entry and force:
-            # --force: drop any aspect whose Plex value went empty
-            for aspect, old_val in sidecar_entry['markers'].items():
-                if old_val and not new_markers.get(aspect):
-                    print(f"{prefix}Removing [{aspect}] (was {old_val}): {name}")
+        elif force:
+            tracked: dict[str, Any] = (sidecar_entry or {}).get('markers') or {}
+            for aspect in _markers_plex_denies(scope, cache_key, obj, tracked, new_markers):
+                old_val = tracked.get(aspect)
+                _unmarked = _strip_aspect_markers(clean, aspect, scope)
+                if _unmarked != clean or (old_val and strip_fn(name, {'markers': {aspect: old_val}}) != name):
+                    print(f"{prefix}Removing [{aspect}]"
+                          f" ({f'was {old_val}' if old_val else 'not written by my-plex'}): {name}")
+                clean = _unmarked
 
         # apply_fn / sidecar convention: store the BARE value (no outer brackets)
         # for scalar markers (apply_fn re-wraps).  For list-valued plex_vars
@@ -38830,9 +38864,10 @@ def _scope_paths_for_obj(obj: ScopeRecord) -> Iterator[tuple[DpmScope, str, str]
 # ============================================================================
 
 class Disk2PlexChange(TypedDict):
-    """One disk marker --disk2plex would push to Plex."""
+    """One disk marker --disk2plex would push to Plex, or, with --force, one
+    Plex value it would clear: SOURCE_PATH then lacks the marker."""
     plex_var: str
-    disk_val: object
+    disk_val: object        # None: clear it
     plex_val: object
     source_path: str
     scope: DpmScope
@@ -38848,15 +38883,19 @@ def _watched_date(change: Disk2PlexChange) -> object:
 
 
 def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> bool:
-    """Push WATCHED (and optional WATCHED_DATE from extras) to Plex."""
+    """Push WATCHED (and optional WATCHED_DATE from extras) to Plex: a disk
+    value that is false or None marks the item unwatched, in the cache too."""
     title = obj.get('title', '?')
     item_id = obj.get('item_id')
-    if not item_id:
+    if obj['type'] == 'Collection' or obj['type'] == 'Folder' or not item_id:
         print(f"    ERROR: no item_id for {title}", file=sys.stderr)
         return False
     wd = _watched_date(change)
+    watched = bool(change['disk_val'])
     if dry_run:
-        if wd:
+        if not watched:
+            print(f"    Would mark unwatched: {title}")
+        elif wd:
             print(f"    Would mark watched (date={wd}): {title}")
         else:
             print(f"    Would mark watched: {title}")
@@ -38865,6 +38904,12 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
     try:
         plex = ensure_plex_api()
         media = plex.fetchItem(int(item_id))
+        if not watched:
+            media.markUnwatched()
+            obj['viewCount'] = 0
+            obj['lastViewedAt'] = None
+            print(f"  Marked unwatched: {title}")
+            return True
         media.markWatched()
         # v2.69: Plex's public API has no endpoint for arbitrary
         # last_viewed_at — `media.markWatched()` always timestamps with
@@ -38932,6 +38977,36 @@ _DISK2PLEX_PUSH_HANDLERS = {
 }
 
 
+SYNC_REFUSES_FORCE = (
+    "--force cannot be used with --sync / --plex-disk-sync\n"
+    "  --force is destructive and requires an explicit direction:\n"
+    "    my-plex --plex2disk --force   (Plex overwrites disk — removes markers for unwatched items)\n"
+    "    my-plex --disk2plex --force   (disk overwrites Plex — marks unwatched in Plex where no marker)")
+
+# The Plex values --disk2plex --force clears where the disk has no marker.
+_DISK2PLEX_CLEARABLE = ('WATCHED',)
+
+
+def _path_without_its_marker(plex_var: str, cache_key: str, obj: FileScopeRecord) -> tuple[DpmScope, str] | None:
+    """Where --plex2disk would write PLEX_VAR's marker for an item whose names
+    have none, and --disk2plex would read it back: its scope and path.  None:
+    nowhere, so that the missing marker says nothing about Plex's value."""
+    for scope, basename, fullpath in _scope_paths_for_obj(obj):
+        owner = _marker_owner(scope, cache_key, obj)
+        if owner is None:
+            continue
+        owner_key, owner_obj = owner
+        plex_vars = resolve_disk_map_variables(owner_obj, owner_key, plex_only=True)
+        marker = compute_markers_dpm(DISK_PLEX_MAP, plex_vars, scope).get(plex_var)
+        if not marker:
+            continue
+        shape = {plex_var: marker if '][' in marker else marker.strip('[]')}
+        marked = apply_markers(basename, shape) if scope == 'file' else apply_markers_to_dir(basename, shape)
+        if read_markers_from_disk(marked, DISK_PLEX_MAP, plex_vars, scope).get(plex_var):
+            return scope, fullpath
+    return None
+
+
 def _ensure_disk_plex_map_uniforms_computed() -> None:
     """If any DISK_PLEX_MAP plex_var has series_strategy='bottom_up' AND any
     Series cache entry is missing the corresponding '<plex_var>_uniform' key,
@@ -38957,6 +39032,11 @@ def _ensure_disk_plex_map_uniforms_computed() -> None:
             update_and_save_cache(CACHE)
 
 
+def _shown_disk_val(change: Disk2PlexChange) -> str:
+    """A change's new value as the plan of --disk2plex prints it."""
+    return 'cleared' if change['disk_val'] is None else repr(str(change['disk_val']))
+
+
 def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = False, yes: bool = False) -> None:
     """v1.2 --disk2plex: push disk markers back to Plex via DISK_PLEX_MAP.
 
@@ -38973,6 +39053,9 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     Without --force (default, additive): items with no disk markers are
     skipped.  Plex is not touched for those.
 
+    With --force (destructive): a movie or episode watched in Plex is marked
+    unwatched when none of its names has the marker --plex2disk would write.
+
     Args:
         target:   None (all), library name, or media identifier.
         dry_run:  Phase 1 only — print what would happen.
@@ -38983,6 +39066,12 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         err("00174", "DISK_PLEX_MAP is empty — nothing to push.\n"
               "  Configure DISK_PLEX_MAP in ~/.my-plex.conf "
               "(see `my-plex --help disk2plex`).")
+
+    # What is cleared is what Plex says NOW, as in cmd_plex2disk().
+    if force and not OFFLINE and not READ_ONLY_MODE and PLEX_DB_PATH:
+        n_changed, _n_total = sync_view_state_into_cache()
+        if n_changed:
+            print(f"  state-sync: refreshed view-state for {n_changed} item(s) from Plex DB")
 
     _ensure_disk_plex_map_uniforms_computed()
 
@@ -39002,6 +39091,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
 
     for cache_key, obj in items:
         plex_vars = resolve_disk_map_variables(obj, cache_key)
+        marked_vars: list[str] = []
         for scope, basename, fullpath in _scope_paths_for_obj(obj):
             # Read user-authored markers from filename + previously-tracked
             # markers from the sidecar.  Both contribute.
@@ -39020,6 +39110,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                     continue  # filename match takes precedence
                 if val:
                     disk_assignments.setdefault(aspect, val)
+            marked_vars.extend(disk_assignments)
 
             for plex_var, disk_val in disk_assignments.items():
                 if plex_var not in DISK_PLEX_MAP:
@@ -39047,6 +39138,24 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                     'obj':        obj,
                 }
 
+        if force and (obj['type'] == 'Movie' or obj['type'] == 'Episode'):
+            raw = resolve_disk_map_variables(obj, cache_key, _bottom_up_pass=True)
+            for plex_var in _DISK2PLEX_CLEARABLE:
+                if plex_var not in DISK_PLEX_MAP or plex_var in marked_vars or not raw.get(plex_var):
+                    continue
+                unmarked = _path_without_its_marker(plex_var, cache_key, obj)
+                if unmarked is not None:
+                    pending_by_item.setdefault(cache_key, {})[plex_var] = {
+                        'plex_var':   plex_var,
+                        'disk_val':   None,
+                        'plex_val':   raw[plex_var],
+                        'source_path': unmarked[1],
+                        'scope':      unmarked[0],
+                        'extras':     {},
+                        'cache_key':  cache_key,
+                        'obj':        obj,
+                    }
+
     # ---------- Phase 1 summary ----------
     flat = [c for changes in pending_by_item.values() for c in changes.values()]
     if not flat:
@@ -39068,9 +39177,9 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         # Per-value breakdown
         by_val: dict[str, int] = {}
         for op in ops:
-            by_val.setdefault(str(op['disk_val']), 0)
-            by_val[str(op['disk_val'])] += 1
-        breakdown = ', '.join(f"{v!r}={n}" for v, n in sorted(by_val.items()))
+            shown = _shown_disk_val(op)
+            by_val[shown] = by_val.get(shown, 0) + 1
+        breakdown = ', '.join(f"{v}={n}" for v, n in sorted(by_val.items()))
         handler_note = '' if plex_var in _DISK2PLEX_PUSH_HANDLERS else '  [no push handler — will skip]'
         print(f"  {plex_var:<14}  {len(ops):>5}  {breakdown}{handler_note}")
     if skipped_in_sync:
@@ -39084,8 +39193,14 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
             title = obj.get('title', cache_key) if obj else cache_key
             for plex_var, c in sorted(changes.items()):
                 print(f"  {cache_key:<16}  {plex_var:<14}  "
-                      f"{str(c['plex_val'])!r:<20} → {str(c['disk_val'])!r}  "
+                      f"{str(c['plex_val'])!r:<20} → {_shown_disk_val(c)}  "
                       f"[{c['scope']}]  {title}")
+    else:
+        cleared = [c for c in flat if c['disk_val'] is None]
+        if cleared:
+            print("\nTo be cleared in Plex (no marker on disk):")
+            for c in cleared:
+                print(f"{c['cache_key']:<16}  {c['plex_var']}  {os.path.basename(c['source_path'])}")
 
     if no_handler_vars:
         print(f"\nNote: no push handler for: {', '.join(no_handler_vars)} — "
@@ -39114,6 +39229,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     # ---------- Phase 2: dispatch to push handlers ----------
     ensure_plex_api()
     pushed = 0
+    unwatched = 0
     skipped = 0
     errors = 0
     # Ctrl-C ends the loop between two changes: the pushed ones are recorded
@@ -39145,7 +39261,9 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                     # Record the source marker in sidecar so future --plex2disk
                     # --replace calls can canonicalise.
                     src = change.get('source_path')
-                    if src:
+                    if not change['disk_val']:
+                        unwatched += 1
+                    elif src:
                         sc = sidecar.setdefault(src, {})
                         sc.setdefault('markers', {})[plex_var] = str(change['disk_val'])
                 else:
@@ -39154,6 +39272,10 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         # Still held: a Ctrl-C now does not cut the save short.
         if pushed:
             save_disk_map_sidecar(sidecar)
+        if unwatched:
+            finalize_disk_plex_map_uniform_fields(DISK_PLEX_MAP)
+            if not READ_ONLY_MODE:
+                update_and_save_cache(CACHE)
         print(f"\nDone: pushed {pushed}, skipped {skipped + skipped_unknown_handler}, errors {errors}.")
     if stop_requested():
         ctrl_c_stopped("--disk2plex",
@@ -46651,16 +46773,18 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     # When main_parser consumes the flag first, cmd_args.* stays None;
     # fall through to args.* so the dispatch still fires.  Fix for the
     # silent-no-op bug discovered while testing S26 sync.
+    # `or` alone loses [], the bare --plex-disk-sync: every library.
     sync_target = (safe_getattr(cmd_args, 'plex_disk_sync', None) or
                    safe_getattr(cmd_args, 'sync', None) or
                    safe_getattr(args, 'plex_disk_sync', None) or
                    safe_getattr(args, 'sync', None))
+    if sync_target is None:
+        sync_target = safe_getattr(cmd_args, 'plex_disk_sync', None)
+    if sync_target is None:
+        sync_target = safe_getattr(args, 'plex_disk_sync', None)
     if sync_target is not None:
         if args.force:
-            err("00214", "--force cannot be used with --sync / --plex-disk-sync\n"
-                "  --force is destructive and requires an explicit direction:\n"
-                "    my-plex --plex2disk --force   (Plex overwrites disk — removes markers for unwatched items)\n"
-                "    my-plex --disk2plex --force   (disk overwrites Plex — marks unwatched in Plex where no marker)")
+            err("00214", SYNC_REFUSES_FORCE)
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         target = _collapse_scope_arg(sync_target)
         print("=== Phase 1: Syncing disk markers → Plex ===")
@@ -46671,7 +46795,9 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         sys.exit(0)
 
     # Handle --plex2disk command (and --map-to-filename alias)
-    plex2disk_target = safe_getattr(cmd_args, 'plex2disk', None) or safe_getattr(cmd_args, 'map_to_filename', None)
+    plex2disk_target = safe_getattr(cmd_args, 'plex2disk', None)
+    if plex2disk_target is None:    # [] is the bare flag: every library
+        plex2disk_target = safe_getattr(cmd_args, 'map_to_filename', None)
     if plex2disk_target is not None:
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         force = args.force
@@ -47477,11 +47603,12 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
     # but at the loop-entry level rather than the namespace-fallback
     # level.
     # argparse's nargs='*' list, or True / a str set by a caller of its own
-    _early_sync: list[str] | str | Literal[True] | None = (
-        safe_getattr(args, 'plex_disk_sync', None) or safe_getattr(args, 'sync', None))
+    _early_sync: list[str] | str | Literal[True] | None = safe_getattr(args, 'plex_disk_sync', None)
+    if _early_sync is None:    # [] is the bare flag: every library
+        _early_sync = safe_getattr(args, 'sync', None)
     if _early_sync is not None and not remaining_args:
         if args.force:
-            err("00222", "--force cannot be used with --sync / --plex-disk-sync")
+            err("00222", SYNC_REFUSES_FORCE)
         _dry_run = safe_getattr(args, 'dry_run', False)
         # Inline equivalent of execute_global_commands._collapse_scope_arg.
         if _early_sync is True:
@@ -48596,7 +48723,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--reencode', metavar='SCOPE', nargs='*', default=None, help=f"List media files that need reencode: high bitrate (> {REENCODE_THRESHOLD_MBPS} Mbps) OR outdated container with codecs that can't stream-copy.  Files with safe codecs in outdated containers go to --remux instead, not here.  Use --mark to write on-disk labels.")
     GLOBAL_CMD_PARSER.add_argument('--mark', action='store_true', default=False, help="Write on-disk labels for the files --reencode lists (use with --reencode). Respects --try for dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--detect', action='store_true', default=False, help=argparse.SUPPRESS)  # Deprecated — candidates are always listed by --reencode
-    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --sort-new: replace what is in a routed movie's place (it goes to the trash). With --mv-to: replace duplicates. With --reencode --mark: also remove labels from files that need no re-encode.")
+    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --update-cache: rebuild it whole. With --sort-new: replace what is in a routed movie's place (it goes to the trash). With --mv-to: replace duplicates. With --reencode --mark: also remove labels from files that need no re-encode. With --plex2disk: remove the markers Plex has no value for. With --disk2plex: mark unwatched in Plex what has no marker on disk. With a pipeline: passed to its steps.")
     GLOBAL_CMD_PARSER.add_argument('--renumber', metavar='SCOPE', nargs='*', default=None, help="List episodes with incorrect S0xE0x numbering in filename. Use --fix to rename files. Use --plex to show Plex metadata numbering issues.")
     GLOBAL_CMD_PARSER.add_argument('--fix', action='store_true', default=False, help="With --renumber: rename episode files to correct numbering. With --unsorted: sort files into season dirs (= --sort-new). Respects --try/--dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--plex', action='store_true', default=False, help="With --renumber: show Plex metadata numbering issues instead of filename issues (replaces --episode-numbering-issues).")
@@ -48625,7 +48752,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--remux',     metavar='SCOPE', nargs='*', default=None, help="Stream-copy outdated-container files (e.g. .avi) to the configured target (default .mkv) and attach the resolved audio language as track metadata. SCOPE: library / cache key / Plex ID / type filter / lang filter / full filepath / no-audio-language filter — pass multiple tokens to AND-combine (e.g. `--remux lib1 country:france year>2020`). Default behavior: PREVIEW only. Re-run with --yes to execute. Combine with --no-audio-language to filter to items where Plex has no audio language yet. Use --help remux for details.")
     GLOBAL_CMD_PARSER.add_argument('--mv-to', '--move-to', nargs='+', metavar='ARG', default=None, dest='mv', help="Move media files (Movies / Episodes) to another Plex library. Usage: --mv-to DEST_LIB [SCOPE...]. The `-to` suffix makes it explicit that the FIRST arg is the destination library. SCOPE: library / cache key / Plex ID / title / filepath / filter expression — multiple tokens AND-combine. On duplicate (title+originalTitle+year) matches in DEST_LIB, prompts interactively ([r]eplace this, [s]kip, [R]eplace all, [S]kip all, [q]uit). Use --force to auto-replace. Default: PREVIEW. Re-run with --yes to execute. Triggers Plex library scans on source AND destination libs. Use --help mv for details.")
     GLOBAL_CMD_PARSER.add_argument('--unrecognized', '--alien', metavar='LIB', nargs='?', const=True, default=None, dest='unrecognized', help="List top-level entries in each library rootpath that Plex DB doesn't have a media_part for. Catches download leftovers, mis-classified folders, or content dropped at a library root that Plex never matched. Optional LIB scope (single library). Use --help unrecognized for details. Synonym: --alien.")
-    GLOBAL_CMD_PARSER.add_argument('--disk2plex', metavar='SCOPE', nargs='*', default=None, help="Sync disk markers back to Plex metadata. Pushes writable fields (watched, rating, labels, collections). Use --dry-run to preview.")
+    GLOBAL_CMD_PARSER.add_argument('--disk2plex', metavar='SCOPE', nargs='*', default=None, help="Sync disk markers back to Plex metadata. Pushes the watched state. Use --dry-run to preview.")
     GLOBAL_CMD_PARSER.add_argument('--plex-disk-sync', metavar='SCOPE', nargs='*', default=None, help="Bidirectional sync: first --disk2plex (push disk changes to Plex), then --plex2disk (write unified state back to disk). Use --dry-run to preview. Use --help plex-disk-sync for details.")
     GLOBAL_CMD_PARSER.add_argument('--sync', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden alias for --plex-disk-sync
     GLOBAL_CMD_PARSER.add_argument('--strip', action='store_true', default=False, help="Used with --plex2disk: strip all markers from disk instead of adding them.")
@@ -48703,10 +48830,13 @@ def main():
     # Check if --force is used without a command that takes it
     if args.force and not (
             args.update_cache or args.sort_new or args.mv or args.reencode is not None
+            or args.plex2disk is not None or safe_getattr(args, 'map_to_filename', None) is not None
+            or args.disk2plex is not None
+            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00214 / 00222
             or (args.unsorted and args.fix)
             or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
-        err("00238", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode"
-            " or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
+        err("00238", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
+            " --plex2disk, --disk2plex or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache:
