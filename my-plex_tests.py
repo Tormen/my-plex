@@ -3395,6 +3395,46 @@ class TestOndiskLabels(unittest.TestCase):
             PLEX_Media.reencode_item('Movie:1', force_mark=True)
         self.assertEqual(renames, [(folder, 'Film (2023) [reencode]')])
 
+    def test_reencode_mark_of_an_item_never_labels_a_folder_it_shares(self):
+        """<item> --reencode --mark labels a folder only when every cached file
+        below it is the item's, and never a library's own.  Movie:1 at
+        /lib/library1/Film.mkv had /lib/library1 renamed to
+        'library1 [reencode]', and Plex lost the whole library."""
+        lib = '/lib/library1'
+        show = f'{lib}/tagesschau'
+        cases: list[tuple[str, dict[str, tuple[int, str]], list[str], list[tuple[str, str]]]] = [
+                # given, {episode's path: (season, its key)}, the movies' paths, the renames
+                ('Movie:1', {}, [f'{lib}/Film.mkv'], [(f'{lib}/Film.mkv', 'Film [reencode].mkv')]),
+                ('Movie:1', {}, [f'{lib}/Film (2023)/Film.mkv'], [(f'{lib}/Film (2023)', 'Film (2023) [reencode]')]),
+                ('Movie:1', {}, [f'{lib}/new/a.mkv', f'{lib}/new/b.mkv'], [(f'{lib}/new/a.mkv', 'a [reencode].mkv')]),
+                ('Series:9', {f'{lib}/a.mkv': (1, 'Episode:11')}, [], [(f'{lib}/a.mkv', 'a [reencode].mkv')]),
+                ('Season:8', {f'{lib}/a.mkv': (1, 'Episode:11')}, [], [(f'{lib}/a.mkv', 'a [reencode].mkv')]),
+                # no season folders: the folder of the episodes is the series'
+                ('Series:9', {f'{show}/a.mkv': (1, 'Episode:11'), f'{show}/b.mkv': (2, 'Episode:12')}, [],
+                 [(show, 'tagesschau [reencode]')]),
+                ('Season:8', {f'{show}/a.mkv': (1, 'Episode:11'), f'{show}/b.mkv': (2, 'Episode:12')}, [],
+                 [(f'{show}/a.mkv', 'a [reencode].mkv')])]
+        for given, episodes, movies, renamed in cases:
+            with self.subTest(given=given, paths=[*episodes, *movies]):
+                objs: Any = {f'Movie:{n}': _make_movie(n, f'Film {n}', path) for n, path in enumerate(movies, 1)}
+                seasons: dict[str, Any] = {}
+                for n, (path, (season, key)) in enumerate(episodes.items(), 1):
+                    objs[key] = _make_episode(int(key.split(':')[1]), f'e{n}', path, 'Series:9', 'tagesschau', season, n,
+                                              version='orig')
+                    seasons.setdefault(f'S{season:02d}', {})[f'E{n:02d}'] = {'orig': [key]}
+                if episodes:
+                    objs['Season:8'] = {'type': 'Season', 'title': 'Season 1', 'series_key': 'Series:9', 'S_str': 'S01', 'files': {}}
+                    objs['Series:9'] = {'type': 'Series', 'title': 'tagesschau', 'files': {}}
+                renames = self._on_library(objs, {'Series:9': seasons}, cache=self.LIBRARY1)
+                with contextlib.redirect_stdout(io.StringIO()) as tried:
+                    PLEX_Media.reencode_item(given, dry_run=True, force_mark=True)
+                self.assertEqual(renames, [])
+                self.assertIn(f'Would rename: {os.path.basename(renamed[0][0])}\n', tried.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    PLEX_Media.reencode_item(given, force_mark=True)
+                    PLEX_Media.reencode_item(given, force_mark=True)    # labelled: nothing left to rename
+                self.assertEqual(renames, renamed)
+
     # --- parse_ondisk_labels ---
 
     def test_parse_ondisk_labels_basic(self):

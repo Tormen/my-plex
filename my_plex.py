@@ -709,7 +709,7 @@ if not _AS_ROOT:
 
 from abc import ABC, abstractmethod
 import argparse
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import contextlib
 import csv
@@ -6146,9 +6146,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("LABEL LEVEL (with --mark):")
             print("  The level at which [reencode] is written on disk honors the scope you")
             print("  pass on the command line — labeling never escalates above what you asked:")
-            print("    my-plex Show:XXX    --reencode --mark   → may label series dir")
-            print("                                              (whatever the bitrates)")
-            print("    my-plex Season:XXX  --reencode --mark   → always labels the season dir")
+            print("    my-plex Movie:XXX   --reencode --mark   → the movie's folder")
+            print("    my-plex Show:XXX    --reencode --mark   → the series dir")
+            print("    my-plex Season:XXX  --reencode --mark   → the season dir")
             print("                                              (never escalates to series,")
             print("                                               even if it's the only season)")
             print("    my-plex Episode:XXX --reencode --mark   → always labels the episode file")
@@ -6156,7 +6156,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    my-plex --reencode --mark                → the files --reencode lists, on the")
             print("                                              highest folder of the item below")
             print("                                              which every file qualifies, else on")
-            print("                                              the file; never a library's folder")
+            print("                                              the file")
+            print("  An item given is labeled whatever its bitrates.  A folder that also holds")
+            print("  files of another item, or is a library's own, is never labeled: the")
+            print("  folders below it are, else the files.")
             print()
             print("  A labeled file's siblings (.srt, .nfo) are renamed with it.  The cache")
             print("  follows every rename: the paths of the series, season, movie and episodes.")
@@ -28769,8 +28772,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def reencode_item(media_identifier: object, dry_run: bool = False, force_mark: bool = False) -> None:
-        """List reencode candidates for a specific item; with force_mark=True write on-disk label
-        at the appropriate level (series dir, season dir, or episode file) regardless of threshold.
+        """List reencode candidates for a specific item; with force_mark=True write the on-disk
+        label for all its files, whatever their bitrate, where _reencode_label_places puts it --
+        never on a folder above the item given.
 
         media_identifier: cache key (e.g. 'Series:102639'), title string, or ID:xxx.
         """
@@ -28792,116 +28796,32 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if not force_mark:
             return
 
-        # Force-mark: label at the highest applicable level (series → season → file),
-        # bypassing the bitrate threshold. We derive the series/season/file path from obj_keys.
         pfx = "[DRY-RUN] " if dry_run else ""
         print(f"\n--- {pfx}Force-labeling with [{labeltext}] ---")
 
-        # Group episode keys by show → figure out highest level to label
-        series_groups: dict[str, dict[str, list[str]]] = {}  # series_key → {s_str → [fp, ...]}
-        movie_fps: list[str] = []
+        # Every file of the item, whatever its bitrate.  The folders above the
+        # item given get no label: the series' for a Season, both for an Episode.
+        files = _reencode_files_in(obj_keys, None)
+        above: set[str] = set()
+        for f in files:
+            if f.key in explicit_episodes:
+                above.update(_item_folders(f))
+            elif (f.obj.get('series_key'), f.obj.get('S_str')) in explicit_seasons:
+                above.update(_item_folders(f)[:-1])
 
-        for key in set(obj_keys):
-            obj = media_record(key)
-            if not obj:
-                continue
-            # Skip non-leader siblings of Plex multi-episode files.
-            if PLEX_Media._is_multi_ep_non_leader(key, obj):
-                continue
-            obj_type = obj.get('type', '')
-            files_dict = obj.get('files', {})
-            fps = [fi.get('filepath', '') for fi in files_dict.values() if fi.get('filepath')]
-            if obj_type in ('Movie', 'Movie*'):
-                movie_fps.extend(fps)
-            elif obj_type in ('Episode', 'Episode*'):
-                series_key = obj.get('series_key', '')
-                s_str: str = obj.get('S_str', 'S?')  # pyright: ignore[reportAssignmentType]  # an Episode always carries S_str (None only on a Movie / Series)
-                if series_key:
-                    series_groups.setdefault(series_key, {}).setdefault(s_str, []).extend(fps)
-
+        file_paths = {f.path for f in files}
         new_names: dict[str, str] = {}      # path to label → its name with the label
-        file_paths: set[str] = set()        # those of them that are files
-        already_labeled: set[str] = set()
-
-        def _label(path: str, is_file: bool = False) -> None:
-            old_name = os.path.basename(path)
-            new_name = _with_label(old_name, is_file)
+        already_labeled = 0
+        for place in _reencode_label_places(files, above):
+            old_name = os.path.basename(place)
+            new_name = _with_label(old_name, is_file=place in file_paths)
             if new_name == old_name:
-                if path not in already_labeled:
-                    print(f"  Already labeled: {old_name}")
-                already_labeled.add(path)
-                return
-            new_names[path] = new_name
-            if is_file:
-                file_paths.add(path)
-
-        # Movies: label movie directory
-        for fp in movie_fps:
-            _label(os.path.dirname(fp))
-
-        # Series: try to label at series dir level first; fall back to season/file
-        for series_key, seasons in series_groups.items():
-            all_seasons_data = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-            non_special = [s for s in all_seasons_data if s != 'S00']
-            flagged_non_special = [s for s in seasons if s != 'S00']
-            series_obj  = media_record(series_key)
-            _series_title = series_obj['title'] if series_obj else series_key
-
-            # Sample a filepath to derive directories
-            sample_fp = next((fp for s_fps in seasons.values() for fp in s_fps if fp), None)
-            if not sample_fp:
-                print(f"  WARNING: no filepath found for {series_key}", file=sys.stderr)
-                continue
-
-            season_dir = os.path.dirname(sample_fp)
-            series_dir = os.path.dirname(season_dir)
-
-            # The series folder is labelled only for a series given as such: a
-            # Season or an Episode of it given never escalates to it, not even
-            # the only season, or one episode of the only season.
-            given_below_series = any(
-                (series_key, s_str) in explicit_seasons for s_str in seasons
-            ) or any((media_record(k) or {}).get('series_key') == series_key for k in explicit_episodes)
-            can_escalate_to_series = (not given_below_series) and set(flagged_non_special) >= set(non_special) and non_special
-
-            if can_escalate_to_series:
-                # All seasons covered → label series directory
-                _label(series_dir)
+                print(f"  Already labeled: {old_name}")
+                already_labeled += 1
             else:
-                # Only some seasons → label each season directory (respecting explicit input)
-                for s_str, fps in seasons.items():
-                    s_fp = next((fp for fp in fps if fp), None)
-                    if not s_fp:
-                        continue
-                    s_dir = os.path.dirname(s_fp)
-                    all_in_season = set(PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).get(s_str, {}).keys())
-                    # Episode keys in this season that the caller actually pulled in
-                    keys_in_this_season = [
-                        k for k in obj_keys
-                        if (obj := media_record(k)) and obj.get('series_key') == series_key and obj.get('S_str') == s_str
-                    ]
-                    flagged_in_season = set(
-                        (obj.get('E_str', '') if (obj := media_record(k)) else '')
-                        for k in keys_in_this_season
-                    )
-                    # If user explicitly passed Episode(s) in this season, never escalate to season dir.
-                    has_explicit_episode_in_season = any(k in explicit_episodes for k in keys_in_this_season)
-                    # If user explicitly passed this Season, always label at season level.
-                    has_explicit_this_season       = (series_key, s_str) in explicit_seasons
+                new_names[place] = new_name
 
-                    if has_explicit_episode_in_season:
-                        # Per-file labeling — user asked for specific episodes only
-                        for fp in fps:
-                            _label(fp, is_file=True)
-                    elif has_explicit_this_season or (flagged_in_season >= all_in_season and all_in_season):
-                        # Whole season (or user explicitly passed Season) → label season directory
-                        _label(s_dir)
-                    else:
-                        # Individual episodes → label files
-                        for fp in fps:
-                            _label(fp, is_file=True)
-
-        labeled = len(_rename_for_label(new_names, file_paths, dry_run)) + len(already_labeled)
+        labeled = len(_rename_for_label(new_names, file_paths, dry_run)) + already_labeled
         print(f"\n  {pfx}Total: {labeled} path(s) labeled with [{labeltext}]")
 
     ############################################################
@@ -37337,7 +37257,8 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
 
 def _item_folders(file: ReencodeFile) -> list[str]:
     """The folders that belong to FILE's item, highest first: a movie's own,
-    an episode's series and season folder."""
+    an episode's series and season folder.  By position alone: for a file
+    directly in its library's folder that one is among them."""
     parent = os.path.dirname(file.path)
     return [parent] if file.obj['type'].startswith('Movie') else [os.path.dirname(parent), parent]
 
@@ -37348,15 +37269,17 @@ def _cached_media_paths() -> set[str]:
             for entry in (obj.get('files') or {}).values() if (path := entry.get('filepath') or '')}
 
 
-def _reencode_label_places(needed: list[ReencodeFile]) -> dict[str, list[ReencodeFile]]:
+def _reencode_label_places(needed: list[ReencodeFile], above: AbstractSet[str] = frozenset()
+                           ) -> dict[str, list[ReencodeFile]]:
     """Where the [reencode] label of the files NEEDED goes: {path: the files
     it covers}.  A label on a folder has every file below it encoded, so the
     path is the highest folder of the item below which every cached file is
-    one of NEEDED, else the file itself; never a library's own folder."""
+    one of NEEDED, else the file itself; never a library's own folder, nor
+    one of ABOVE."""
     needed_paths = {f.path for f in needed}
     library_stats: dict[str, Any] = CACHE.get('library_stats', {}) or {}
     locations: dict[str, list[str]] = library_stats.get('locations', {}) or {}
-    closed = {'', '/'}
+    closed = {'', '/', *above}
     # a path under each library folder closes that folder and all above it
     for path in [os.path.join(p, '_') for paths in locations.values() for p in (paths or []) if p] + sorted(
             _cached_media_paths() - needed_paths):
