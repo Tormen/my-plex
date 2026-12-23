@@ -14635,11 +14635,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertEqual(result, (1, 0, 0), out)
         return out
 
-    def _mv_to_library2(self, root: str, key: str, force: bool = False,
-                        answer: str = '', host: str | None = None) -> tuple[tuple[int, int, int], str, str]:
+    def _mv_to_library2(self, root: str, key: str, force: bool = False, answer: str = '',
+                        host: str | None = None, plex: object = None) -> tuple[tuple[int, int, int], str, str]:
         """`--mv-to library2 KEY --yes` on the real files below ROOT, whose
         trash is ROOT/trash, with ANSWER to the duplicate's prompt; with a
-        HOST, what goes to it over ssh is run by a shell here.  What
+        HOST, what goes to it over ssh is run by a shell here.  The cache is
+        read-only unless a PLEX is given to scan and restore on.  What
         cmd_move() returned, its stdout and its stderr."""
         from unittest import mock
         import types
@@ -14653,13 +14654,13 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         mp.PLEX_Media.OBJ_BY_LIBRARY = by_library
         def _sections() -> list[object]:
             return []
-        fake_plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
+        fake_plex = plex or types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
         lib_type = 'Movie' if key.startswith('Movie:') else 'Series'
         trash = os.path.join(root, 'trash')
         os.makedirs(trash, exist_ok=True)
         out, err = io.StringIO(), io.StringIO()
         try:
-            with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+            with mock.patch.object(mp, 'READ_ONLY_MODE', plex is None), \
                  mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, fake_plex)), \
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', dict.fromkeys(libraries, lib_type)), \
@@ -14815,6 +14816,70 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 self.assertEqual(self._tree(os.path.join(root, 'library1')), ['Films/poster.jpg'])
                 self.assertIn(f"sibling stays: {os.path.join(root, 'library1/Films/poster.jpg')} -- ", out)
                 self.assertIn(f"  NOT EMPTY  {os.path.join(root, 'library1/Films')}  (1 file(s), no video)\n", out)
+
+    def test_q_at_the_duplicate_prompt_finishes_the_moves_done(self):
+        """2026-12-23: q left them half finished -- no scan by Plex, no cache
+        refresh, no watched state, no SUMMARY and no log."""
+        from unittest import mock
+        import types
+        media = self.mp.PLEX_Media
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/S01E01.mkv', title='First')
+            media.OBJ_BY_ID['Episode:1']['viewCount'] = 3
+            stays = self._episode(root, 2, 'library1', 'Show/S01E02.mkv', number=2)
+            there = self._episode(root, 3, 'library2', 'Show/Pilot.mkv', number=2)
+            moved = os.path.join(root, 'library2/Show/S01E01.mkv')
+            scans: list[str] = []
+            watched: list[int] = []
+
+            def section(name: str) -> object:
+                return types.SimpleNamespace(title=name, update=lambda: scans.append(name))
+
+            def sections() -> list[object]:
+                return [section('library1'), section('library2')]
+
+            def item(key: int) -> object:
+                return types.SimpleNamespace(labels=[], collections=[], markPlayed=lambda: watched.append(key))
+
+            def playlists() -> list[object]:
+                return []
+
+            def refresh(_library: str | None) -> None:
+                """Plex lists the moved file under a new key."""
+                self._add('Episode:11', _make_episode(
+                    11, 'First', moved, 'Series:library2', 'Show', 1, 1, library='library2'), moved)
+
+            plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=sections),
+                                         fetchItem=item, playlists=playlists)
+            state = os.path.join(root, 'state')
+            with mock.patch.object(self.mp, '_MOVE_STATE_DIR', state), \
+                 mock.patch.object(self.mp, 'update_and_save_cache') as save, \
+                 mock.patch.object(self.mp, 'update_cache_for_library', side_effect=refresh) as refreshed:
+                result, out, err = self._mv_to_library2(root, 'library1', answer='q', plex=plex)
+            self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Show/Pilot.mkv', 'Show/S01E01.mkv'])
+            self.assertTrue(os.path.exists(stays) and os.path.exists(there))
+            self.assertEqual(scans, ['library1', 'library2'], out)
+            self.assertTrue(save.called)
+            refreshed.assert_called_once_with(None)
+            self.assertEqual(watched, [11], out)
+            self.assertEqual(os.listdir(state), [])
+            self.assertIn('Quit: Episode:2 and the items after it are not moved.\n', out)
+            self.assertIn('SUMMARY  --mv  →  library2\n  moved   : 1 item(s)\n', out)
+            self.assertIn('  log     : /tmp/my-plex.move-log.', out)
+
+    def test_q_at_the_first_duplicate_prints_the_summary(self):
+        """2026-12-23: `--mv-to library2 Episode:1 --yes`, answered q, said
+        'Moved so far: 0' and printed no SUMMARY."""
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/X.mkv')
+            self._episode(root, 2, 'library2', 'Show/S01E01.mkv')
+            result, out, err = self._mv_to_library2(root, 'Episode:1', answer='q')
+            self.assertEqual((result, err), ((0, 0, 0), ''), out)
+            self.assertIn('SUMMARY  --mv  →  library2\n  moved   : 0 item(s)\n', out)
+            self.assertNotIn('Triggering Plex library scans', out)
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), ['Show/X.mkv'])
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Show/S01E01.mkv'])
 
     def test_moving_a_movie_takes_its_own_folder_whole(self):
         """Its own is the topmost one no other item has a file in."""

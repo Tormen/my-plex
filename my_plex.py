@@ -7238,7 +7238,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    [s]  skip this one")
             print("    [R]  replace ALL remaining duplicates")
             print("    [S]  skip ALL remaining duplicates")
-            print("    [q]  quit: the moves done stay, no further moves (Ctrl-C too)")
+            print("    [q]  quit: the moves done stay and are finished as below (Plex scan,")
+            print("         cache, SUMMARY, log), no further moves (Ctrl-C too)")
             print("  --force        : auto-replace all duplicates (no prompts)")
             print("  Replacing takes the duplicate away wherever it lies in the destination")
             print("  library: a movie's own folder goes to the trash whole, any other video")
@@ -7259,9 +7260,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("CACHE UPDATE:")
             print("  Cross-library moves cause Plex to assign NEW IDs to the moved items.")
-            print("  The old cache entries are removed from the in-memory cache. Run")
-            print("  `my-plex --update-cache` afterwards to repopulate the cache with the")
-            print("  new entries in the destination library.")
+            print("  The command refreshes the cache with them before it ends, and gives the")
+            print("  moved items their watched state, rating, labels, collections and")
+            print("  playlists back; no --update-cache is needed.")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -41639,11 +41640,10 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                         interactive_choice = 'replace-all'
                         action = 'overwrite'
                         replacing = "replace all: REPLACING"
-                    else:   # q: every move so far is done already -- quit keeps them
-                        print(f"\nQuit at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
-                        if (n_moved or n_trashed) and not READ_ONLY_MODE:
-                            update_and_save_cache(CACHE)
-                        return (n_moved, n_skipped, n_errors)
+                    else:   # q: every move so far is done already -- Plex, the
+                        # cache, the SUMMARY and the log below are told of them
+                        print(f"\nQuit: {cache_key} and the items after it are not moved.")
+                        break
 
             if action == 'skip':
                 n_skipped += 1
