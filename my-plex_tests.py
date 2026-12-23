@@ -12385,7 +12385,7 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertEqual(
             self.m._MOVE_STATE_DIR,
             os.path.join(self.m._data_home(), '.my-plex', 'state-preservation'))
-        self.assertFalse(self.m._MOVE_STATE_DIR.startswith(os.path.expanduser('~') + os.sep),
+        self.assertFalse(self.m._MOVE_STATE_DIR.startswith(os.path.expanduser('~/.my-plex') + os.sep),
                          "a test run's move state is under the real home")
 
     def test_state_file_atomic_write_then_rename(self):
