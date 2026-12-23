@@ -713,6 +713,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import contextlib
 import csv
+import errno
 import fcntl
 import functools
 import http.client
@@ -6186,11 +6187,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print(f"  hidden beside it: .<name>{REENCODE_TEMP_SUFFIX}")
             print(f"  The check: duration within {REENCODE_DURATION_TOLERANCE_S:g}s of the original's and a clean end")
             print("  (ffprobe).  Failed: TMP trashed, the original kept and still labelled.")
-            print("  Passed: the original to the trash, the encode takes its name -- .mkv,")
-            print("  without the label -- and its .srt/.nfo follow.  A labelled folder loses")
-            print("  the label at its first file done; the files under it not done yet carry")
-            print("  it instead.  The cache follows in the same run; Plex scans each folder")
-            print("  a swap changed, that folder alone, even when it watches the disk itself.")
+            print("  Passed: the original is removed for good (no trash), the encode takes")
+            print("  its name -- .mkv, without the label -- and its .srt/.nfo follow.  A")
+            print("  labelled folder loses the label at its first file done; the files under")
+            print("  it not done yet carry it instead.  The cache follows in the same run;")
+            print("  Plex scans each folder a swap changed, that folder alone, even when it")
+            print("  watches the disk itself.")
             print("  Log: ~/.my-plex/logs/reencode_resolve_<TS>.json (my-handbrake's output")
             print("  beside it, .handbrake.log).")
             print()
@@ -6199,8 +6201,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  started runs on to its end, whatever the clock -- a power cut ends it with")
             print("  no warning.  SIGTERM (a restart, a launchctl stop) or Ctrl-C stops it: TMP")
             print("  trashed, the original kept, labelled; exit 143/130.")
-            print("  THE SWAP: the checked encode is renamed .<name>.reencode.DONE.mkv, the")
-            print("  original trashed, DONE given its name; the cache is saved after each.")
+            print("  THE SWAP: the checked encode is renamed .<name>.reencode.DONE.mkv and")
+            print("  flushed to disk, the original removed for good, DONE given its name; the")
+            print("  cache is saved after each.")
             print("  A run first takes up what a cut left (where lsof finds no process): a")
             print("  half-written TMP is trashed; a DONE file is trashed while its original")
             print("  is there (encoded again), its swap finished when the original is gone.")
@@ -11214,7 +11217,23 @@ def run_tool_on_PLEX_server(tool_name: str, args: list[str], remote_host: str | 
             return None
 
 
-def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'],
+def flush_to_disk(path: str) -> None:
+    """Return once PATH's data is on the disk itself, so a power cut can no
+    longer take it; OSError when that fails.  macOS's fsync stops at the
+    drive's cache: F_FULLFSYNC goes past it, where the volume knows it."""
+    with open(path, 'rb') as f:
+        full = getattr(fcntl, 'F_FULLFSYNC', None)
+        if full is not None:
+            try:
+                fcntl.fcntl(f.fileno(), full)
+                return
+            except OSError as e:
+                if e.errno not in (errno.ENOTSUP, errno.ENOTTY, errno.EINVAL):
+                    raise
+        os.fsync(f.fileno())
+
+
+def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'],
                            filepath: str, remote_host: str | None = None,
                            **kwargs: Any) -> tuple[bool, Any]:
     # **kwargs: Any -- each operation reads its own keys (a path, a flag, a depth).
@@ -11236,11 +11255,16 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
     it will automatically use the existing alternative path.
 
     Args:
-        operation: Operation to perform - 'CHECK', 'TRASH', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'
+        operation: Operation to perform - 'CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'
+            (REMOVE_REPLACED deletes a file for good, only once its
+            replacement is there, not empty, and flushed to disk -- over ssh by
+            `sync`, which macOS starts and does not wait for; every other
+            removal of a file is TRASH)
         filepath: Full path to source file or directory (for LIST_DIR)
         remote_host: SSH host for remote operations, None for local
         **kwargs: Additional arguments depending on operation:
             - trash_dir: For TRASH operation
+            - replacement: For REMOVE_REPLACED operation, the file that takes its place
             - new_filename: For RENAME operation
             - dest_path: For MOVE operation
             - skip_alternatives: Set to True to skip alternative path resolution (default: False)
@@ -11249,7 +11273,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
     Returns:
         For CHECK: (exists: bool, resolved_filepath or None)
         For TRASH/RENAME/MOVE: (success: bool, result_path: str or None)
-        For RMDIR: (success: bool, None)
+        For REMOVE_REPLACED/RMDIR: (success: bool, None)
         For LIST_DIR: (success: bool, list_of_files: list or None)
     """
     # Resolve filepath using alternative paths (unless explicitly disabled)
@@ -11321,6 +11345,21 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
                 print("  - Source file doesn't exist on remote host")
                 print("  - Permission denied for moving the file")
                 print("  - Trash directory doesn't have write permissions\n")
+                return (False, None)
+
+        elif operation == 'REMOVE_REPLACED':
+            replacement = kwargs['replacement']
+            cmd = [*_ssh_args(remote_host),
+                   f"[ -f {escaped_src} ] && [ -s {shlex.quote(replacement)} ] && sync && rm -f {escaped_src}"
+                   f" && echo REMOVED || echo FAILED"]
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
+
+            if result.returncode == 0 and result.stdout.strip() == 'REMOVED':
+                if VRB: print(f"{VRBPFX}Removed for good on {remote_host}: {filepath}")
+                return (True, None)
+            else:
+                print_ssh_error(remote_host, "remove replaced file", cmd=cmd, stderr=result.stderr,
+                               extra_context={'file': filepath, 'replacement': replacement})
                 return (False, None)
 
         elif operation == 'RENAME':
@@ -11425,6 +11464,19 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'RENAME', 'MOVE'
                 return (True, trash_path)
             except OSError as e:
                 print(f"ERROR: Failed to move file to trash: {e}", file=sys.stderr)
+                return (False, None)
+
+        elif operation == 'REMOVE_REPLACED':
+            replacement = kwargs['replacement']
+            try:
+                if not os.path.getsize(replacement):
+                    raise OSError(f"its replacement {replacement} is empty")
+                flush_to_disk(replacement)
+                os.unlink(filepath)
+                if VRB: print(f"{VRBPFX}Removed for good: {filepath}")
+                return (True, None)
+            except OSError as e:
+                print(f"ERROR: Failed to remove replaced file {filepath}: {e}", file=sys.stderr)
                 return (False, None)
 
         elif operation == 'RENAME':
@@ -40362,7 +40414,7 @@ class _ReencodeRun:
           .<name>.reencode.UNFINISHED.mkv  a half-written encode: trashed;
           .<name>.reencode.DONE.mkv        a checked encode whose swap was cut:
               its original still there -- the swap never began: trashed, and
-              the original is encoded again; the original gone (trashed by
+              the original is encoded again; the original gone (removed by
               the swap): the swap is finished, as an encode's own is.
         Returns the files trashed or finished (with DRY_RUN: that would be)."""
         host = self.host
@@ -40406,7 +40458,7 @@ class _ReencodeRun:
                     continue
                 probed = _probe(f, host)
                 print(f">>> finishing a swap a cut stopped: {f} -> {os.path.basename(final)}  (its original is"
-                      f" in the trash)")
+                      f" gone)")
                 rec: dict[str, Any] = {'key': item.key, 'file': item.path, 'repaired': f}
                 self.records.append(rec)
                 self.complete(item, item.path, f, final, probed[1] if probed else 0, rec)
@@ -40415,22 +40467,25 @@ class _ReencodeRun:
     def complete(self, item: ReencodeItem, src: str, done: str, final: str, size: int, rec: dict[str, Any],
                  media_s: float = 0.0, took: float = 0.0) -> None:
         """The swap of a checked encode DONE, and all that follows it: the
-        original SRC to the trash (when it is still there), DONE to FINAL,
-        the siblings, the cache -- saved now, so a cut later in the night
-        loses nothing -- and the folder labels."""
+        original SRC removed for good (when it is still there), DONE to
+        FINAL, the siblings, the cache -- saved now, so a cut later in the
+        night loses nothing -- and the folder labels."""
         host = self.host
         if my_plex_file_operation('CHECK', src, host, skip_alternatives=True)[0]:
-            trashed, _where = my_plex_file_operation('TRASH', src, host, skip_alternatives=True)
-            if not trashed:
+            removed, _none = my_plex_file_operation('REMOVE_REPLACED', src, host, replacement=done,
+                                                    skip_alternatives=True)
+            # Looked at again before the encode goes: an ssh lost after the
+            # server's rm reports a failure too, and DONE is then the only copy.
+            if not removed and my_plex_file_operation('CHECK', src, host, skip_alternatives=True)[0]:
                 my_plex_file_operation('TRASH', done, host, skip_alternatives=True)
-                rec['result'] = _reencode_failed("00182", f"could not trash {src} -- its encode trashed, the"
+                rec['result'] = _reencode_failed("00182", f"could not remove {src} -- its encode trashed, the"
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
         renamed, _new = rename_file(done, os.path.basename(final), remote_host=host)
         if not renamed:
-            rec['result'] = _reencode_failed("00183", f"the original of {final} is in the trash and its encode at"
-                                                      f" {done}: the next run finishes the swap")
+            rec['result'] = _reencode_failed("00183", f"could not give {done}, a checked encode, its name"
+                                                      f" {os.path.basename(final)}: the next run takes the swap up")
             self.failed.append(rec['result'])
             return
         rename_file_siblings(src, final, remote_host=host)
@@ -40460,7 +40515,7 @@ class _ReencodeRun:
         if took:
             _record_reencode_speed(media_s, took)
         rec.update({'result': 'encoded', 'final': final, 'size_before': before, 'size_after': size})
-        print(f"    > renamed: {os.path.basename(final)}; original trashed"
+        print(f"    > renamed: {os.path.basename(final)}; original removed"
               + "".join(f"; {n}" for n in notes if not n.startswith('could not')))
 
     def wait(self, child: 'subprocess.Popen[bytes]', current: ReencodeItem) -> int:
@@ -40548,8 +40603,9 @@ class _ReencodeRun:
             self.failed.append(rec['result'])
             return True
         # The swap, in an order no cut can lose both files by: the checked
-        # encode is renamed DONE (still hidden), the original trashed, DONE
-        # given its name -- the next run repairs a cut between any two.
+        # encode is renamed DONE (still hidden) and flushed to disk, the
+        # original removed for good, DONE given its name -- the next run
+        # repairs a cut between any two.
         done = reencode_temp_path(src, REENCODE_DONE_SUFFIX)
         if not rename_file(tmp, os.path.basename(done), remote_host=host)[0]:
             trash_tmp()
@@ -40649,7 +40705,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
                   f"{_hm(i.media_s) if i.media_s else '?'}{est})")
         print(f">>> --try: nothing encoded")
         sys.exit(0)
-    if not yes and not prompt_yes_no(f"Encode {len(items)} file(s) now, each replacing its original?"):
+    if not yes and not prompt_yes_no(f"Encode {len(items)} file(s) now, each replacing its original for good?"):
         print(">>> nothing encoded")
         sys.exit(0)
     _REENCODE_STOP = 0

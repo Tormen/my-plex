@@ -196,16 +196,19 @@ episode files). `--reencode --resolve [SCOPE]` encodes everything labelled:
   original's within 2 seconds, and its last packet reaches its end with no
   error (ffprobe). A file that fails is trashed; the original stays,
   labelled, and the failure is printed (`ERROR <code> [1]`) and logged.
-- **The swap:** the checked encode is renamed `.<name>.reencode.DONE.mkv`,
-  the original goes to the trash on the server (never `rm`), and the encode
-  takes the original's name, as `.mkv` and without ` [reencode]`; its
-  `.srt` / `.nfo` follow. In that order, a power cut at any point leaves the
-  original or the checked encode, never neither: the next run trashes a DONE
-  file whose original is still there (and encodes it again), and finishes the
-  swap of one whose original is in the trash. A name already taken by another file stops that
-  file before it is encoded. A labelled folder loses its label at the first
-  file done under it, and the files under it not encoded yet carry the label
-  instead -- so a series cut off by the window is taken up where it stopped.
+- **The swap:** the checked encode is renamed `.<name>.reencode.DONE.mkv` and
+  flushed to disk (over ssh: `sync`), the original is removed for good -- not
+  trashed: a night's originals, ~1 GB each, would fill the Trash -- and the
+  encode takes the original's name, as `.mkv` and without ` [reencode]`; its
+  `.srt` / `.nfo` follow. An original that cannot be removed stays, labelled,
+  and its encode is trashed. In that order, a power cut at any point leaves
+  the original or the checked encode, never neither: the next run trashes a
+  DONE file whose original is still there (and encodes it again), and finishes
+  the swap of one whose original is gone. A name already taken by another file
+  stops that file before it is encoded. A labelled folder loses its label at
+  the first file done under it, and the files under it not encoded yet carry
+  the label instead -- so a series cut off by the window is taken up where it
+  stopped.
 - **The cache** follows each swap and is saved at once (temp file + rename),
   so a cut later in the night loses nothing; Plex scans each folder a swap
   changed, that folder alone (`section.update(path=)`) -- also when its
@@ -241,7 +244,7 @@ $ my-plex --reencode --resolve --yes
 >>> 3 file(s) labelled [reencode] -- window 18:30-00:30, about 2h10 of work at 4.1x
 >>> Episode:63767 Season 01/une.serie.s01e01 [reencode].mkv  (1.4 GB, 44:02)
     > done in 10:51 -- 1.4 GB -> 610 MB; checked: duration 44:02 = 44:02, ends cleanly
-    > renamed: une.serie.s01e01.mkv; original trashed; folder label removed: Une Serie (moved onto 1 file(s) not encoded yet)
+    > renamed: une.serie.s01e01.mkv; original removed; folder label removed: Une Serie (moved onto 1 file(s) not encoded yet)
     > waiting: Plex is transcoding (Plex Transcoder pid 4711, stream: une.serie.s01e01.mkv) -- next look 21:15
 ...
 >>> SUMMARY: 3 encoded (12.7 GB -> 5.45 GB)

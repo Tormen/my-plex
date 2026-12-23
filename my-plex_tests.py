@@ -15682,6 +15682,44 @@ class TestTrashNotRemove(unittest.TestCase):
                          "os.remove is back: it cannot remove a directory, and what a "
                          "person may want back belongs in TRASH")
         self.assertNotIn("'REMOVE'", body, "the REMOVE operation is back")
+        self.assertEqual((body.count('os.unlink('), len(re.findall(r'\brm -f ', body))), (1, 1),
+                         "only REMOVE_REPLACED may delete a file for good, once here and once over ssh")
+
+    def test_only_a_checked_reencode_removes_a_file_for_good(self):
+        """REMOVE_REPLACED is the re-encode's alone (the user, 2026-12-22);
+        every other removal stays recoverable."""
+        import inspect
+        src = io.open(TOOL_SOURCE, encoding='utf-8').read()
+        self.assertEqual(src.count("my_plex_file_operation('REMOVE_REPLACED'"), 1)
+        self.assertIn("my_plex_file_operation('REMOVE_REPLACED'",
+                      inspect.getsource(_main_module()._ReencodeRun.complete))
+
+    def _replaced(self, replacement: str | None, flush_fails: bool = False) -> tuple[bool, bool]:
+        """REMOVE_REPLACED on a file whose replacement holds REPLACEMENT
+        (None: is not there) -- (what it returned, the file is still there)."""
+        from unittest import mock
+        m = _main_module()
+        d = tempfile.mkdtemp(prefix='my-plex-replaced-')
+        self.addCleanup(shutil.rmtree, d, True)
+        old, new = os.path.join(d, 'old.mkv'), os.path.join(d, '.new.mkv')
+        with open(old, 'w') as f:
+            f.write('the original')
+        if replacement is not None:
+            with open(new, 'w') as f:
+                f.write(replacement)
+        flush = mock.patch.object(m, 'flush_to_disk', side_effect=OSError(5, 'Input/output error')) \
+            if flush_fails else contextlib.nullcontext()
+        with flush, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ok, _ = self._op()('REMOVE_REPLACED', old, None, replacement=new, skip_alternatives=True)
+        return ok, os.path.exists(old)
+
+    def test_a_replaced_file_is_removed_only_beside_its_replacement(self):
+        """How it would lose a film: no replacement, an empty one, or one a
+        power cut could still take because it never reached the disk."""
+        self.assertEqual(self._replaced('the encode'), (True, False))
+        self.assertEqual(self._replaced(None), (False, True))
+        self.assertEqual(self._replaced(''), (False, True))
+        self.assertEqual(self._replaced('the encode', flush_fails=True), (False, True))
 
     def test_an_overwrite_trashes_what_it_replaces(self):
         """Both --move --overwrite paths: the wrapper, and the bare file."""
@@ -17523,6 +17561,12 @@ class TestRemoteQuoting(unittest.TestCase):
 
     def test_rmdir(self):
         self.assertIn(['rmdir', self.PATH], self._op('RMDIR'))
+
+    def test_remove_replaced(self):
+        new = self.DIR + "/.it's $new `n`.mkv"
+        cmds = self._op('REMOVE_REPLACED', replacement=new)
+        self.assertIn(['rm', '-f', self.PATH], cmds)
+        self.assertIn(['[', '-s', new, ']'], cmds)
 
     def test_list_dir(self):
         self.assertIn(['find', self.PATH, '-maxdepth', '10', '-type', 'f'], self._op('LIST_DIR'))
@@ -21669,8 +21713,10 @@ class TestReencodeResolve(unittest.TestCase):
     # -- the swap ---------------------------------------------------------
     def test_the_encode_takes_the_name_without_the_label_and_its_siblings_follow(self):
         """The whole path of one labelled file: encoded, checked, swapped in
-        as .mkv without ` [reencode]`, the original trashed, the subtitle
-        renamed with it, the cache pointing at the new file."""
+        as .mkv without ` [reencode]`, the original removed for good, the
+        subtitle renamed with it, the cache pointing at the new file.  The
+        real case (ada's Bin, 2026-12-22 10:58): dozens of
+        '<stamp>_<title> [reencode].mkv' of 0.8-1.25 GB each."""
         src = self.put('Some Movie (2001)/movie [reencode].avi')
         srt = self.put('Some Movie (2001)/movie [reencode].de.srt', text='subs')
         self.cache('Movie:1', src)
@@ -21678,7 +21724,8 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(code, 0, out + errs)
         folder = os.path.dirname(src)
         self.assertEqual(sorted(os.listdir(folder)), ['movie.de.srt', 'movie.mkv'], out + errs)
-        self.assertEqual(self.trashed(), ['movie [reencode].avi'])
+        self.assertEqual(self.trashed(), [], "the original of a checked encode fills the Trash")
+        self.assertIn('; original removed', out)
         new = os.path.join(folder, 'movie.mkv')
         self.assertEqual(self.cached_path('Movie:1'), new)
         self.assertEqual(PLEX_Media.OBJ_BY_FILEPATH.get(new), ['Movie:1'])
@@ -21926,7 +21973,7 @@ class TestReencodeResolve(unittest.TestCase):
 
     def cut_case(self, original_there: bool) -> tuple[int, str, str, str]:
         """A checked encode the swap left behind, as a cut leaves it: the
-        DONE file, the original there or (trashed already) not, a subtitle
+        DONE file, the original there or (removed already) not, a subtitle
         still with the label, the cache still naming the original."""
         src = os.path.join(self.media, 'Cut (2006)', 'cut [reencode].avi')
         self.put('Cut (2006)/.cut [reencode].reencode.DONE.mkv', text='duration=3000 end=3000 encoded\n')
@@ -21934,14 +21981,14 @@ class TestReencodeResolve(unittest.TestCase):
         self.put('Cut (2006)/cut [reencode].avi')
         self.cache('Movie:16', src)
         if not original_there:
-            os.rename(src, os.path.join(self.trash, 'cut [reencode].avi'))
+            os.remove(src)
         code, out, errs = self.resolve()
         return code, out, errs, os.path.dirname(src)
 
-    def test_a_cut_after_the_original_was_trashed_is_finished_by_the_next_run(self):
-        """The worst point of the swap: the original in the trash, the
-        encode not yet named.  Taken for a leftover, it would be trashed too
-        -- and the film gone from the library."""
+    def test_a_cut_after_the_original_was_removed_is_finished_by_the_next_run(self):
+        """The worst point of the swap: the original gone for good, the
+        encode not yet named.  Taken for a leftover, the only copy of the
+        film would be trashed."""
         code, out, errs, folder = self.cut_case(original_there=False)
         self.assertEqual(code, 0, out + errs)
         self.assertEqual(sorted(os.listdir(folder)), ['cut.mkv', 'cut.srt'], out + errs)
@@ -21949,9 +21996,46 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(self.lines('hb_calls'), [], "it encoded again what was done")
         self.assertEqual(self.cached_path('Movie:16'), os.path.join(folder, 'cut.mkv'))
         self.assertTrue(self.saved_cache, "the cache was not saved")
+        self.assertEqual(self.trashed(), [])
 
-    def test_a_cut_before_the_original_was_trashed_keeps_the_original(self):
-        """Cut between the rename to DONE and the trash: the original is
+    def failed_removal(self, original_gone: bool) -> tuple[int, str, str, str]:
+        """A swap whose removal of the original reports a failure: nothing
+        removed, or (ORIGINAL_GONE) removed all the same -- ssh lost after
+        the server's rm, before its answer came."""
+        src = self.put('Fail (2008)/fail [reencode].mkv')
+        self.cache('Movie:18', src)
+        real = self.m.my_plex_file_operation
+
+        def op(operation: str, filepath: str, remote_host: str | None = None, **kwargs: Any) -> Any:
+            if operation == 'REMOVE_REPLACED':
+                if original_gone:
+                    os.remove(filepath)
+                return False, None
+            return real(operation, filepath, remote_host, **kwargs)
+        self.m.my_plex_file_operation = op
+        try:
+            code, out, errs = self.resolve()
+        finally:
+            self.m.my_plex_file_operation = real
+        return code, out, errs, os.path.dirname(src)
+
+    def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
+        code, out, errs, folder = self.failed_removal(original_gone=False)
+        self.assertEqual(code, 1, out + errs)
+        self.assertIn('ERROR 00182', errs)
+        self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
+        self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
+
+    def test_a_removal_that_failed_only_in_its_answer_never_trashes_the_encode(self):
+        """Believed, that failure would trash the encode of an original that
+        is gone: neither file left in the library."""
+        code, out, errs, folder = self.failed_removal(original_gone=True)
+        self.assertEqual(code, 0, out + errs)
+        self.assertEqual(os.listdir(folder), ['fail.mkv'], out + errs)
+        self.assertEqual(self.trashed(), [])
+
+    def test_a_cut_before_the_original_was_removed_keeps_the_original(self):
+        """Cut between the rename to DONE and the removal: the original is
         whole, so the DONE file goes and the original is encoded again --
         nothing is lost either way."""
         code, out, errs, folder = self.cut_case(original_there=True)
@@ -21961,7 +22045,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(folder)), ['cut.mkv', 'cut.srt'], out + errs)
 
     def test_the_swap_never_leaves_the_encode_under_its_leftover_name_once_checked(self):
-        """The order of the swap itself: before the original is trashed, the
+        """The order of the swap itself: before the original is removed, the
         checked encode has left the UNFINISHED name -- which a run trashes --
         for the DONE one, which a run finishes."""
         src = self.put('Ord (2007)/ord [reencode].mkv')
@@ -21970,7 +22054,7 @@ class TestReencodeResolve(unittest.TestCase):
         real = self.m.my_plex_file_operation
 
         def spy(operation: str, filepath: str, remote_host: str | None = None, **kwargs: Any) -> Any:
-            if operation == 'TRASH' and filepath == src:
+            if operation == 'REMOVE_REPLACED' and filepath == src:
                 seen.append(sorted(os.listdir(os.path.dirname(src))))
             return real(operation, filepath, remote_host, **kwargs)
         self.m.my_plex_file_operation = spy
@@ -21980,7 +22064,7 @@ class TestReencodeResolve(unittest.TestCase):
             self.m.my_plex_file_operation = real
         self.assertEqual(code, 0, out + errs)
         self.assertEqual(seen, [['.ord [reencode].reencode.DONE.mkv', 'ord [reencode].mkv']],
-                         "when the original went to the trash, the encode was not under its DONE name")
+                         "when the original was removed, the encode was not under its DONE name")
 
     # -- the load and the window ------------------------------------------
     def test_no_new_file_starts_while_Plex_transcodes(self):
