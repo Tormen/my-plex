@@ -13628,6 +13628,17 @@ class TestPlexConnectNotRequired(unittest.TestCase):
         self.assertIsNone(why, "a fatal connect has nothing to hand back")
 
 
+def _link_my_term(work: str) -> str:
+    """Make the tool copy in `work` what a checkout holds: my_term.py a link to
+    the my-term beside it, outside its repo; returns the file behind it."""
+    term = os.path.join(os.path.dirname(work), 'my-term', 'my_term.py')
+    os.makedirs(os.path.dirname(term))
+    link = os.path.join(work, 'my_term.py')
+    os.rename(link, term)
+    os.symlink('../my-term/my_term.py', link)
+    return term
+
+
 class TestVersionAndStamp(unittest.TestCase):
     """--version identifies the exact build; --stamp-version [go] records the
     release commit and refuses every amend that would do harm.  Each stamp
@@ -13784,6 +13795,27 @@ class TestVersionAndStamp(unittest.TestCase):
         self.assertIn('nothing to do', r.stdout)
         self.assertEqual(self.git('rev-parse', 'HEAD'), head, "restamping must not walk the commit forward")
 
+    def test_my_term_linked_from_outside_the_repo_stamps_once(self):
+        """git refuses a path outside its repository: asked about my-term's
+        own file, --stamp-version refused every commit, and the second one
+        compared the link's text with the file behind it."""
+        _link_my_term(self.work)
+        self.git('add', 'my_term.py'); self.git('commit', '-q', '-m', 'link')
+        self.git('push', '-q')
+        self.new_commit()
+        r = self.run_tool('--stamp-version', 'go')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_tool('--stamp-version', 'go')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('nothing to do', r.stdout)
+
+    def test_a_change_behind_the_my_term_link_is_a_new_build(self):
+        term = _link_my_term(self.work)
+        before = self.run_tool('--version').stdout.splitlines()[0]
+        with open(term, 'a') as f:
+            f.write('\n# changed\n')
+        self.assertNotEqual(before, self.run_tool('--version').stdout.splitlines()[0])
+
     def test_refuses_when_something_is_staged(self):
         self.new_commit()
         with open(os.path.join(self.work, 'sibling.txt'), 'w') as f:
@@ -13903,6 +13935,22 @@ class TestVersionNamesItsRelease(unittest.TestCase):
         self.assertRegex(self.first_line(launcher),
                          rf'^my-plex v4\+1 \(commit {base}, 1 commit\(s\) past the v4 release, '
                          rf'unreleased, {self.BUILD}\)$')
+
+    def test_my_term_linked_from_outside_the_repo_keeps_the_count(self):
+        """Asked about a path outside the repository, git counts nothing: a
+        checkout past its release called itself the release."""
+        work = os.path.join(self.root, 'work')
+        self.git(self.root, 'init', '-q', '-b', 'main', work)
+        launcher = _tool_copy(work)
+        _link_my_term(work)
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'work')
+        base = self.git(work, 'rev-parse', '--short', 'HEAD')
+        self.stamp(work, 'v4', base)
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'release v4')
+        with open(os.path.join(work, 'my_plex.py'), 'a') as f:
+            f.write('\n# a change after the release\n')
+        self.git(work, 'add', '.'); self.git(work, 'commit', '-q', '-m', 'after')
+        self.assertRegex(self.first_line(launcher), rf'^my-plex v4\+1 \(commit {base}, 1 commit\(s\) past')
 
     def test_this_build_names_its_own_number(self):
         with open(TOOL_SOURCE) as f:
@@ -15737,10 +15785,10 @@ class TestKeyPrompts(unittest.TestCase):
 
     def test_a_key_not_offered_is_refused_and_the_next_one_counts(self):
         """input() took 'yes' as a word and anything else as no; a key line
-        offers y and n only, so 'x' rings and the next line answers."""
+        offers y and n only, so 'x' is told and the next line answers."""
         got, out = self._answer("x\ny\n", lambda: self.mp.confirmed("Go?"))
         self.assertIs(got, True)
-        self.assertIn("\a", out)
+        self.assertIn("'x' is no key here", out)
 
     def test_the_end_of_the_input_is_eoferror(self):
         with self.assertRaises(EOFError):
@@ -16162,6 +16210,29 @@ class TestLauncherAndModules(unittest.TestCase):
         self.assertIn('my_plex.py', out)
         self.assertIn(os.path.join(os.path.realpath(self.d), 'lib', 'my-plex'), out,
                       "the directory it looked in is not named")
+
+    def test_a_checkout_without_my_term_beside_it_says_so(self):
+        """my-plex cloned alone: my_term.py is a link to ../my-term/my_term.py,
+        which leads nowhere."""
+        d = os.path.join(self.d, 'my-plex')
+        launcher = _tool_copy(d)
+        os.remove(os.path.join(d, 'my_term.py'))
+        os.symlink('../my-term/my_term.py', os.path.join(d, 'my_term.py'))
+        r = subprocess.run([launcher, '--help'], capture_output=True, text=True,
+                           timeout=60, env=self.env)
+        out = self._one_line_error(r, 'no my-term')
+        self.assertRegex(out, r'ERROR \d{5} \[1\]: my_term\.py is not beside', f"not the house error:\n{out}")
+        self.assertIn('https://github.com/Tormen/my-term', out)
+
+    def test_my_term_is_my_terms_own_file_never_a_copy(self):
+        """my-plex held a copy of my_term.py nine days old, 54 kB short of
+        my-term's: fixes of keys and pasting never reached it, and a change of
+        my-term ran none of its tests."""
+        here = os.path.dirname(TERM_SOURCE)
+        if not os.path.isfile(os.path.join(here, '..', 'my-term', 'my_term.py')):
+            self.skipTest("no my-term beside my-plex: a deployed or frozen copy")
+        self.assertTrue(os.path.islink(TERM_SOURCE), f"{TERM_SOURCE} is a file of its own")
+        self.assertEqual(os.readlink(TERM_SOURCE), '../my-term/my_term.py')
 
     def test_the_tool_module_started_directly_refuses(self):
         """`python3 my_plex.py <command>` -- how the old my-plex.py was run --

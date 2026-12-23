@@ -96,7 +96,7 @@ import sys
 from typing import IO, Any, Callable, Final, Literal, NoReturn, TYPE_CHECKING, TypedDict, cast
 
 import my_plex_boot as _boot
-import my_term  # every key prompt: the house key line (py/my-term), a tracked copy
+import my_term  # every key prompt: the house key line (my-term's; in a checkout a link to it)
 from my_plex_boot import err
 
 # Started as a script (`python3 my_plex.py ...`, the way the old my-plex.py
@@ -117,9 +117,11 @@ def _tool_files() -> "list[str]":
     """The files this build IS, in the order they run: the launcher, the boot
     module, this module, the key-prompt module.  The launcher is the one main()
     was given; a module imported without it (a test) has none, and its build
-    reads 'unknown'."""
+    reads 'unknown'.  my_term.py is named where it was found, not where it
+    leads: in a checkout it is a link into my-term's, and git refuses a path
+    outside its repository -- the link is what my-plex's git tracks."""
     return [_boot.LAUNCHER, os.path.realpath(_boot.__file__), os.path.realpath(__file__),
-            os.path.realpath(my_term.__file__)]
+            os.path.join(os.path.realpath(os.path.dirname(my_term.__file__)), os.path.basename(my_term.__file__))]
 
 
 def _script_build_id() -> str:
@@ -234,7 +236,7 @@ def _stamp_version_and_exit(go: bool) -> NoReturn:
     if not top:
         _stamp_fail("00010", f"'{self_path}' is not inside a git checkout -- there is no commit to stamp from.")
     rel = os.path.relpath(self_path, top)
-    rels = [os.path.relpath(os.path.realpath(p), top) for p in _tool_files()]
+    rels = [os.path.relpath(p, top) for p in _tool_files()]
     sha = git('rev-parse', '--short', 'HEAD').stdout.strip()
     if not sha:
         _stamp_fail("00011", f"'{top}' has no commit to stamp from.")
@@ -250,8 +252,12 @@ def _stamp_version_and_exit(go: bool) -> NoReturn:
     if SCRIPT_COMMIT:
         def unchanged(r: str) -> bool:
             was = git('show', f'{SCRIPT_COMMIT}:{r}')
-            with open(os.path.join(top, r), 'r') as f:
-                now = f.read()
+            path = os.path.join(top, r)
+            if os.path.islink(path):    # git holds a link as the path it names
+                now = os.readlink(path)
+            else:
+                with open(path, 'r') as f:
+                    now = f.read()
             return was.returncode == 0 and stamp_re.sub('', was.stdout) == stamp_re.sub('', now)
         if all(unchanged(r) for r in rels):
             print(f"--stamp-version: {', '.join(rels)} unchanged since the stamp ({SCRIPT_COMMIT}) -- nothing to do.")
@@ -566,7 +572,7 @@ _my-plex() {
         '(--delete --del)'{--delete,--del}'[Delete Plex entry (metadata only)]'
         '--run-tests[Run the test suite: FILTER is a scope or part of a test title]:filter:'
         '--install[As root, write the firewall rules (and, on the Plex server, the reencode LaunchDaemon); then, as the user, the ssh Host entry]'
-        '--version[Print version, released commit and a build id hashed from the launcher and both modules]'
+        '--version[Print version, released commit and a build id hashed from the launcher and its modules]'
         '--stamp-version[Record the commit this file is released from; analyze only unless go]:go:(go)'
         '(-C --config-file)'{-C,--config-file}'[Config file path]:file:_files'
         '--config[Print current config (no arg) or use FILE (with arg)]::file:_files'
@@ -48422,7 +48428,7 @@ def main():
     main_parser.add_argument('--plex-xml-url', metavar="XML_URL", help=f"Plex XML URL from 'View XML' (extracts server URL and token automatically; the URL CONTAINS the token, so '-' and '@FILE' work here too). Overrides --plex-url and --plex-token. Default: {'<set>' if PLEX_XML_URL else '<not set>'}", default=PLEX_XML_URL)
     # --version / --stamp-version are handled before the venv bootstrap and exit
     # there; they are declared here only so --help lists them.
-    main_parser.add_argument('--version', action='store_true', help="Print version, released commit and a build id hashed from the launcher and both modules. Comparing two installs: run it on each and diff the output.")
+    main_parser.add_argument('--version', action='store_true', help="Print version, released commit and a build id hashed from the launcher and its modules. Comparing two installs: run it on each and diff the output.")
     main_parser.add_argument('--stamp-version', nargs='?', const='', metavar='go', help="Record the commit this file is released from, then amend that commit. Run it BEFORE pushing a release. Analyze only, unless followed by 'go'.")
     main_parser.add_argument('--plex-url', metavar="URL", help=f"Plex server URL - defaults to '{PLEX_URL}'", default=PLEX_URL)
     main_parser.add_argument('--plex-token', metavar="TOKEN", help=f"Plex authentication token. '-' reads it from stdin, '@FILE' from a file; a literal lands in your shell history. Defaults to {'<set>' if PLEX_TOKEN else '<not set>'}", default=PLEX_TOKEN)

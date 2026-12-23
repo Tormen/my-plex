@@ -160,10 +160,13 @@ def _import_tool():
     try:
         import my_plex
     except ModuleNotFoundError as e:
-        if e.name != "my_plex":
+        if e.name not in ("my_plex", "my_term"):
             raise
-        err("00003", f"my_plex.py is not beside my_plex_boot.py in "
-                     f"{os.path.dirname(os.path.realpath(__file__))} -- a copy of part of my-plex")
+        why = ("a copy of part of my-plex" if e.name == "my_plex" else
+               "it draws the key prompts; a checkout links to my-term's: "
+               "clone https://github.com/Tormen/my-term beside my-plex")
+        err("00003", f"{e.name}.py is not beside my_plex_boot.py in "
+                     f"{os.path.dirname(os.path.realpath(__file__))} -- {why}")
     return my_plex
 
 

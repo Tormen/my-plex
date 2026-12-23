@@ -295,7 +295,8 @@ jobs nobody installed knows it is my-plex's.
 ## Installation
 
 ```bash
-# Clone and add to PATH
+# Clone my-term and my-plex into one folder, and add my-plex to PATH
+git clone https://github.com/Tormen/my-term.git
 git clone https://github.com/Tormen/my-plex.git
 ln -s "$(pwd)/my-plex/my-plex" /usr/local/bin/my-plex      # or anywhere in your PATH
 
@@ -315,7 +316,8 @@ my-plex --install
 Nothing else to install by hand: `my-plex` is a launcher of a few lines that
 finds its three modules beside itself -- `my_plex_boot.py`, which decides who
 runs and in what interpreter, `my_plex.py`, the tool, and `my_term.py`, which
-draws every key prompt (a copy of py/my-term's) -- and on its first run it
+draws every key prompt (a link to `../my-term/my_term.py`, of
+[my-term](https://github.com/Tormen/my-term)) -- and on its first run it
 - creates its own virtualenv (`~/.python.venv/my-plex/`) with the stdlib
   `venv` module and re-executes itself inside it,
 - installs its one dependency there (`plexapi`),
@@ -941,6 +943,8 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 - A checkout whose git holds `SCRIPT_COMMIT` counts the commits to the tool's
   files past the release: `v4+3 (commit a16da3b, 3 commit(s) past the v4
   release, unreleased, build ...)`. A copy anywhere else is the release it names.
+  A change of my-term's `my_term.py` is no commit of my-plex's: it changes the
+  build id alone.
 - The **build id** is a hash of the launcher `my-plex`, `my_plex_boot.py`,
   `my_plex.py` and `my_term.py` together, so two installs that differ in any of them never
   report the same `--version`; compare installs by diffing it.
