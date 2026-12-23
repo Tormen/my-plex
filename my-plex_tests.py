@@ -12173,6 +12173,56 @@ class TestSyncDispatchAndDoubleMarkerFix(unittest.TestCase):
 # v2.69 retroactive coverage — tests for code shipped earlier this
 # session.  Each test documents the bug or behaviour it pins so a
 # future regression has a paper trail.
+class TestSyncCommands(unittest.TestCase):
+    """--plex2disk, --disk2plex and --sync as typed, on the fixture library
+    with a DISK_PLEX_MAP that writes and reads WATCHED as [vu]."""
+
+    WATCHED_VU = {True: {'plex2disk': '[vu]', 'disk2plex': [r'\[vu\]']}}
+
+    def _run_tool(self, *argv: str, scope: tuple[str, ...] = ('file',), watched: tuple[str, ...] = (),
+                  renamed: 'dict[str, str] | None' = None, sidecar: 'dict[str, dict[str, str]] | None' = None,
+                  ) -> 'subprocess.CompletedProcess[str]':
+        """Run my-plex with ARGV. WATCHED: the keys Plex counts as watched;
+        RENAMED: a movie's or an episode's key -> its file's name on disk;
+        SIDECAR: such a key -> the markers my-plex wrote into its name."""
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            cache_file, sidecar_file = os.path.join(d, 'cache.pkl'), os.path.join(d, 'disk_map.json')
+            with open(conf, 'a') as f:
+                f.write(f"DISK_PLEX_MAP = {{'WATCHED': {{'scope': {list(scope)!r}, 'values': {self.WATCHED_VU!r}}}}}\n")
+                f.write(f"DISK_MAP_FILE = {sidecar_file!r}\n")
+            with open(cache_file, 'rb') as f:
+                cache = pickle.load(f)
+            for key in watched:
+                cache['obj_by_id'][key]['viewCount'] = 1
+            for key, name in (renamed or {}).items():
+                record = cache['obj_by_id'][key]
+                path = os.path.join(os.path.dirname(record['file']), name)
+                cache['obj_by_filepath'][path] = cache['obj_by_filepath'].pop(record['file'])
+                record['file'] = path
+                for entry in record['files'].values():
+                    entry['filepath'] = path
+            with open(sidecar_file, 'w') as f:
+                json.dump({cache['obj_by_id'][key]['file']: {'markers': markers}
+                           for key, markers in (sidecar or {}).items()}, f)
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            return subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '--offline', *argv],
+                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+    def test_one_watched_episode_does_not_mark_its_season_or_series(self):
+        """`--plex2disk Episode:12` with episode 13 unwatched renamed S01 and
+        the series folder to `... [vu]` as well."""
+        scope = ('file', 'season_dir', 'series_dir')
+        r = self._run_tool('--plex2disk', 'Episode:12', '--dry-run', scope=scope, watched=('Episode:12',))
+        self.assertIn('une.serie.s01e01 [vu].mkv', r.stdout)
+        self.assertNotIn('S01 [vu]', r.stdout)
+        self.assertNotIn('Une Serie [vu]', r.stdout)
+        r = self._run_tool('--plex2disk', 'Episode:12', '--dry-run', scope=scope, watched=('Episode:12', 'Episode:13'))
+        self.assertIn('library_fr|Season:11| Rename: /lib/library_fr/Une Serie/S01 → S01 [vu]\n', r.stdout)
+        self.assertIn('library_fr|Series:10| Rename: /lib/library_fr/Une Serie → Une Serie [vu]\n', r.stdout)
+
+
 class TestV269RetroactiveCoverage(unittest.TestCase):
     """Backfilled tests for state preservation, cross-library uncollected,
     auto-refresh fast-path, and the disk2plex date-roundtrip fix.
@@ -25528,7 +25578,7 @@ _UNITTEST_SCOPES = {
     'layout':             [TestLayoutFilter, TestUncataloguedFolderMove],
     'compound':           [TestCompoundFilter],
     'sort':               [TestSortToken],
-    'sync':               [TestSyncDispatchAndDoubleMarkerFix],
+    'sync':               [TestSyncDispatchAndDoubleMarkerFix, TestSyncCommands],
     'naming':             [TestNaming],
     'v269':               [TestV269RetroactiveCoverage],
     'version':            [TestVersionAndStamp, TestVersionNamesItsRelease, TestRunViaSymlink],

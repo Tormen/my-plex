@@ -38216,6 +38216,21 @@ def _strip_aspect_markers(name: str, aspect: str, scope: DpmScope) -> str:
     return name
 
 
+def _marker_owner(scope: DpmScope, cache_key: str, obj: FileScopeRecord) -> tuple[str, FileScopeRecord] | None:
+    """The record, with its key, whose Plex values decide the marker at SCOPE
+    of an item's path: for the directories of an episode its season or series
+    -- one episode says nothing about the others in there --, else the item
+    itself.  None when the cache has no record of that season or series."""
+    if scope not in ('season_dir', 'series_dir') or obj.get('type_str') != 'Episode':
+        return cache_key, obj
+    series_key = obj.get('series_key') or ''
+    owner_key: str | None = series_key
+    if scope == 'season_dir':
+        owner_key = PLEX_Media.OBJ_BY_SERIES.get(series_key, {}).get(obj.get('S_str') or '')
+    owner = media_record(owner_key) if owner_key else None
+    return (owner_key, owner) if owner_key and owner is not None else None
+
+
 def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[str, str, FileScopeRecord]],
                                   sidecar: dict[str, dict[str, Any]], dry_run: bool,
                                   is_dir: bool = False,
@@ -38247,18 +38262,12 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
     warning_count = 0
     error_count = 0
 
-    # Deduplicate paths — for dir scopes, prefer Season/Series/Movie owner objects
+    # Deduplicate paths: a directory's own record first, then what an episode names as the owner.
     seen_paths: dict[str, tuple[str, FileScopeRecord]] = {}
-    for path, cache_key, obj in items_with_paths:
-        type_str = obj.get('type_str', '')
-        if path in seen_paths:
-            existing_type = seen_paths[path][1].get('type_str', '')
-            if scope == 'season_dir' and type_str == 'Season' and existing_type != 'Season':
-                seen_paths[path] = (cache_key, obj)
-            elif scope == 'series_dir' and type_str == 'Series' and existing_type != 'Series':
-                seen_paths[path] = (cache_key, obj)
-            continue
-        seen_paths[path] = (cache_key, obj)
+    for path, cache_key, obj in sorted(items_with_paths, key=lambda item: item[2].get('type_str') == 'Episode'):
+        owner = _marker_owner(scope, cache_key, obj)
+        if owner is not None:
+            seen_paths.setdefault(path, owner)
 
     # Pre-compile every disk2plex regex for this scope so --replace can strip
     # non-canonical markers before writing.
