@@ -22392,7 +22392,105 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
             'tagesschau/X S01E02 [a].mkv', 'tagesschau/X S01E02 [a].srt', 'tagesschau/X S01E02.srt'], said)
         self.assertIn(f'sidecar stays: {self.lib}/tagesschau/X S01E02.srt -- ', said)
 
+    # -- --sort-new, a location marked 'touch' or 'touch-all'
+
+    def _touch(self, mode: str, host: str, *, mounted: bool = True) -> None:
+        """The scanned location is marked MODE; its files are read here (MOUNTED), or over ssh."""
+        self.mp.SORT_NEW_SCAN_LOCATIONS = [('.', mode)]
+        self.mp._SORT_NEW_LOCATIONS_COMPILED = None
+        self.mp.PLEX_DB_REMOTE_HOST = host
+
+        def local_path(path: str) -> str:
+            return path if mounted else '/nonexistent' + path
+        self.mp.get_local_path, before = local_path, self.mp.get_local_path
+        self.addCleanup(setattr, self.mp, 'get_local_path', before)
+
+    _TOUCHED: Final = (('touch', '', True), ('touch', 'fixture-server', True), ('touch', 'fixture-server', False),
+                       ('touch-all', '', True), ('touch-all', 'fixture-server', True),
+                       ('touch-all', 'fixture-server', False))
+
+    def test_a_second_sort_new_leaves_a_movie_and_its_placeholder(self):
+        for mode, host, mounted in self._TOUCHED:
+            with self.subTest(mode=mode, host=host, mounted=mounted):
+                self._touch(mode, host, mounted=mounted)
+                self._write('Film.mkv', 'Film.srt')
+                said = self._sort_new()
+                sorted_once = {'film/Film.mkv': 'Film.mkv', 'film/Film.srt': 'Film.srt', 'Film.mkv': ''}
+                if mode == 'touch-all':
+                    sorted_once['Film.srt'] = ''
+                self.assertEqual(self._tree(), sorted_once, said)
+                said = self._sort_new()
+                self.assertEqual(self._tree(), sorted_once, said)
+                self.assertNotIn('without directory', said)
+                self.assertNotIn('ERROR', said)
+                shutil.rmtree(self.lib)
+
+    def test_a_second_sort_new_leaves_an_episode_and_its_placeholder(self):
+        for mode, host, mounted in self._TOUCHED:
+            with self.subTest(mode=mode, host=host, mounted=mounted):
+                self._touch(mode, host, mounted=mounted)
+                self._series('X S01E02.mkv', 'X S01E02.srt')
+                said = self._sort_new('Series:1')
+                sorted_once = {'tagesschau/s01/S01E02 - X S01E02.mkv': 'tagesschau/X S01E02.mkv',
+                               'tagesschau/s01/S01E02 - X S01E02.srt': 'tagesschau/X S01E02.srt',
+                               'tagesschau/X S01E02.mkv': ''}
+                if mode == 'touch-all':
+                    sorted_once['tagesschau/X S01E02.srt'] = ''
+                self.assertEqual(self._tree(), sorted_once, said)
+                said = self._sort_new('Series:1')
+                self.assertEqual(self._tree(), sorted_once, said)
+                self.assertNotIn('unsorted file(s)', said)
+                self.assertNotIn('ERROR', said)
+                shutil.rmtree(self.lib)
+
+    def test_a_new_file_of_a_placeholders_name_is_sorted_without_the_empty_sidecar(self):
+        """The first film went elsewhere; its name comes again, with content."""
+        for mode, host, mounted in self._TOUCHED:
+            with self.subTest(mode=mode, host=host, mounted=mounted):
+                self._touch(mode, host, mounted=mounted)
+                self._write('Film.mkv')
+                with open(os.path.join(self.lib, 'Film.srt'), 'w'):
+                    pass
+                said = self._sort_new()
+                self.assertEqual(self._tree(), {'film/Film.mkv': 'Film.mkv', 'Film.mkv': '', 'Film.srt': ''}, said)
+                self.assertIn('1 movies sorted, 0 failed', said)
+                shutil.rmtree(self.lib)
+
+    def test_a_new_episode_of_a_placeholders_name_is_sorted_without_the_empty_sidecar(self):
+        for mode, host, mounted in self._TOUCHED:
+            with self.subTest(mode=mode, host=host, mounted=mounted):
+                self._touch(mode, host, mounted=mounted)
+                self._series('X S01E02.mkv')
+                with open(os.path.join(self.lib, 'tagesschau', 'X S01E02.srt'), 'w'):
+                    pass
+                said = self._sort_new('Series:1')
+                self.assertEqual(self._tree(), {
+                    'tagesschau/s01/S01E02 - X S01E02.mkv': 'tagesschau/X S01E02.mkv',
+                    'tagesschau/X S01E02.mkv': '', 'tagesschau/X S01E02.srt': ''}, said)
+                self.assertNotIn('ERROR', said)
+                shutil.rmtree(self.lib)
+
+    def test_an_empty_file_in_an_unmarked_location_is_sorted_as_before(self):
+        with open(os.path.join(self.lib, 'Film.mkv'), 'w'):
+            pass
+        said = self._sort_new()
+        self.assertEqual(self._tree(), {'film/Film.mkv': ''}, said)
+
     # -- --sort-new --redo
+
+    def test_redo_leaves_the_name_of_a_placeholder_alone(self):
+        """The placeholder's own name holds an S01E02: it is no sorted file."""
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                self._touch('touch', host)
+                self._series('s01/S01E02 - X S01E02.mkv')
+                with open(os.path.join(self.lib, 'tagesschau', 'X S01E02.mkv'), 'w'):
+                    pass
+                said = self._sort_new('Series:1', redo=True)
+                self.assertIn('1 file(s) to un-sort.', said)
+                self.assertEqual(self._tree().get('tagesschau/X S01E02.mkv'), '', said)
+                self.assertNotIn('ERROR', said)
+                shutil.rmtree(self.lib)
 
     def test_redo_puts_a_file_back_over_its_own_placeholder(self):
         """A 'touch' location holds an empty file under the name the video had."""

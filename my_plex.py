@@ -3169,6 +3169,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #                         taken" by filename presence.
 #   (path, 'touch-all') — same as 'touch' but ALSO touches placeholders
 #                         for moved sidecars (.nfo / .srt / artwork / …).
+# An empty file in a 'touch' or 'touch-all' location is such a placeholder:
+# it is never sorted or moved.
 #
 # `.` = the dir itself (today's default behaviour).  Scans are depth-1.
 # Non-existent paths are silently skipped.  Order matters (top-to-bottom,
@@ -6579,6 +6581,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                          purely by filename presence.")
             print("    (path, 'touch-all') → same, but also touch placeholders for moved")
             print("                          sidecar files (.nfo / .srt / artwork / …).")
+            print("    An empty file in a 'touch' or 'touch-all' location is such a placeholder:")
+            print("    it is never sorted or moved.")
             print()
             print("  Non-existent locations are silently skipped.  Scans are depth-1; no")
             print("  recursion into subdirs of `s0x` etc.  Order matters: scanned top-to-bottom,")
@@ -11273,6 +11277,14 @@ def differ_only_in_case(name: str, other: str) -> bool:
     return unicodedata.normalize('NFC', name).casefold() == unicodedata.normalize('NFC', other).casefold()
 
 
+def _is_empty_file(path: str) -> bool:
+    """Whether path is a file of zero bytes; one that is gone is not."""
+    try:
+        return os.path.isfile(path) and not os.path.getsize(path)
+    except OSError:
+        return False
+
+
 def _path_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
     """Whether moving src_path to dst_path would meet another file or folder
     there: mv and shutil.move replace a file, and move INTO a folder.
@@ -11282,7 +11294,7 @@ def _path_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
     empty file is not in the way."""
     if not os.path.lexists(src_path) or not os.path.lexists(dst_path):
         return False
-    if over_placeholder and os.path.isfile(dst_path) and not os.path.islink(dst_path) and not os.path.getsize(dst_path):
+    if over_placeholder and not os.path.islink(dst_path) and _is_empty_file(dst_path):
         return False
     # samefile() would let a link replace the file it points to
     return not (differ_only_in_case(src_path, dst_path)
@@ -11346,6 +11358,8 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
               at dest_path (what --sort-new's 'touch' leaves behind)
             - skip_alternatives: Set to True to skip alternative path resolution (default: False)
             - maxdepth: For LIST_DIR operation (default: 10)
+            - skip_empty: For LIST_DIR operation, True to leave out files of zero
+              bytes (what --sort-new's 'touch' leaves behind)
 
     Returns:
         For CHECK: (exists: bool, resolved_filepath or None)
@@ -11511,7 +11525,8 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
         elif operation == 'LIST_DIR':
             # List all files in directory recursively
             maxdepth = kwargs.get('maxdepth', 10)
-            cmd = [*_ssh_args(remote_host), f"find {escaped_src} -maxdepth {maxdepth} -type f"]
+            not_empty = " -size +0c" if kwargs.get('skip_empty', False) else ""
+            cmd = [*_ssh_args(remote_host), f"find {escaped_src} -maxdepth {maxdepth} -type f{not_empty}"]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0:
@@ -11615,6 +11630,8 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 for root, _dirs, filenames in os.walk(filepath):
                     for filename in filenames:
                         files.append(os.path.join(root, filename))
+                if kwargs.get('skip_empty', False):
+                    files = [f for f in files if not _is_empty_file(f)]
                 return (True, files)
             except OSError as e:
                 if VRB:
@@ -42576,7 +42593,9 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
         if redo:
             _sxxeyy_re = re.compile(SORT_NEW_SXXEYY_REGEX, re.IGNORECASE)
             print(f"\n{series_key}: [{library_name}] [{series_title}] --redo: scanning subtree …")
-            ok, file_list = my_plex_file_operation('LIST_DIR', series_dir_server, remote_host, maxdepth=10)
+            # A 'touch' placeholder is no sorted file: it stays under the name it holds.
+            ok, file_list = my_plex_file_operation('LIST_DIR', series_dir_server, remote_host, maxdepth=10,
+                                                   skip_empty=any(mode for _path, mode in _parse_sort_new_locations()))
             unsort_planned: list[tuple[str, str, str]] = []
             unsort_done: list[tuple[str, str]] = []
             if ok and file_list:
@@ -42635,7 +42654,8 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
         # Find unsorted video files across every SORT_NEW_SCAN_LOCATIONS
         # entry (relative to the series dir).  Each candidate carries the
         # touch_mode of the location it was found in, so _sort_move can
-        # leave a zero-byte placeholder if requested.
+        # leave a zero-byte placeholder if requested.  An empty file in such
+        # a location is that placeholder, not a recording.
         # Candidate tuple: (filename, src_path_server, touch_mode, location_path)
         unsorted: list[tuple[str, str, str | None, str]] = []
         seen_files: set[str] = set()  # dedupe across locations (top-to-bottom first wins)
@@ -42651,13 +42671,16 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                 except OSError:
                     files_here = []
             elif not use_local:
-                ok, file_list = my_plex_file_operation('LIST_DIR', scan_dir_server, remote_host, maxdepth=1)
+                ok, file_list = my_plex_file_operation('LIST_DIR', scan_dir_server, remote_host, maxdepth=1,
+                                                       skip_empty=touch_mode is not None)
                 if ok and file_list:
                     files_here = [(os.path.basename(p), None, p) for p in file_list]
             for fn, fp_local, src_server in files_here:
                 if fn.startswith('.'):
                     continue
                 if fp_local is not None and not os.path.isfile(fp_local):
+                    continue
+                if fp_local is not None and touch_mode and _is_empty_file(fp_local):
                     continue
                 ext = os.path.splitext(fn)[1].lower()
                 if ext not in VIDEO_EXTENSIONS:
@@ -42739,11 +42762,11 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             src_dir = os.path.dirname(src_server)
             files_in_src_dir: list[str]   # LIST_DIR answers with the paths in the directory
             try:
-                ok_ls, files_in_src_dir = my_plex_file_operation('LIST_DIR', src_dir, remote_host, maxdepth=1)
+                ok_ls, files_in_src_dir = my_plex_file_operation(
+                    'LIST_DIR', src_dir, remote_host, maxdepth=1, skip_empty=_current_touch_mode is not None)
             except (OSError, subprocess.SubprocessError):
                 ok_ls, files_in_src_dir = False, []
             moved_sidecar_src_paths: list[str] = []
-            # One that went with an earlier video may have a placeholder here.
             candidates = [f for f in files_in_src_dir or []
                           if os.path.dirname(f) == src_dir and f not in sidecars_settled]
             for sib_src, new_sib_name in siblings_that_follow(src_server, dst_server, candidates if ok_ls else []):
@@ -43171,7 +43194,8 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             # Iterate over every SORT_NEW_SCAN_LOCATIONS entry relative to
             # the library root.  For each scan_dir we collect (bare_files,
             # all_root_files) and remember the touch_mode so a placeholder
-            # can be left after the move if configured.
+            # can be left after the move if configured.  An empty file in such
+            # a location is that placeholder: no movie, and no sidecar.
             # Per-iteration: (scan_dir_server, bare_files_list, all_files_set, touch_mode)
             location_scans: list[tuple[str, list[str], list[str], str | None]] = []
             for location_path, touch_mode in _parse_sort_new_locations():
@@ -43187,7 +43211,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                             if fn.startswith('.'):
                                 continue
                             fp = os.path.join(scan_dir_local, fn)
-                            if not os.path.isfile(fp):
+                            if not os.path.isfile(fp) or (touch_mode and _is_empty_file(fp)):
                                 continue
                             all_files_local.append(fn)
                             ext = os.path.splitext(fn)[1].lower()
@@ -43196,7 +43220,8 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                     except OSError:
                         continue
                 else:
-                    ok, file_list = my_plex_file_operation('LIST_DIR', scan_dir_server, remote_host, maxdepth=1)
+                    ok, file_list = my_plex_file_operation('LIST_DIR', scan_dir_server, remote_host, maxdepth=1,
+                                                           skip_empty=touch_mode is not None)
                     if not ok or not file_list:
                         continue
                     for fp in file_list:
