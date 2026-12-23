@@ -28813,11 +28813,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         label_marker  = f"{ONDISK_LABEL_START_MARKER}{labeltext}{ONDISK_LABEL_END_MARKER}"
 
-        def _add_label(name: str) -> str:
-            if label_marker in name:
-                return name
-            return name.rstrip() + f" {label_marker}"
-
         # Group episode keys by show → figure out highest level to label
         series_groups: dict[str, dict[str, list[str]]] = {}  # series_key → {s_str → [fp, ...]}
         movie_fps: list[str] = []
@@ -28844,13 +28839,13 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         renamed_dirs: dict[str, str] = {}       # old_dir → new_dir (for updating cache filepaths on actual rename)
         target_labeled_dirs: set[str] = set()  # set of final labeled on-disk dir paths (includes already-labeled)
 
-        def _do_rename_tracked(path: str) -> bool:
+        def _do_rename_tracked(path: str, is_file: bool = False) -> bool:
             """Rename and track old→new mapping for cache filepath updates.
             Records the target labeled dir in `target_labeled_dirs` regardless of whether
             an actual rename happened (so the post-step cache sync can heal stale entries)."""
             parent = os.path.dirname(path)
             old_name = os.path.basename(path)
-            new_name = _add_label(old_name)
+            new_name = _with_label(old_name, is_file)
             new_path = os.path.join(parent, new_name)
             if new_name == old_name:
                 print(f"  Already labeled: {old_name}")
@@ -28895,12 +28890,13 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             season_dir = os.path.dirname(sample_fp)
             series_dir = os.path.dirname(season_dir)
 
-            # Escalation rule: only escalate to series-level labeling when the user
-            # explicitly passed a Show (or ran without a scope). If the user passed
-            # one or more Season:XXX for this series, NEVER escalate — even if that
-            # season happens to be the only non-special season.
-            has_explicit_season_input = any((series_key, s_str) in explicit_seasons for s_str in seasons)
-            can_escalate_to_series    = (not has_explicit_season_input) and set(flagged_non_special) >= set(non_special) and non_special
+            # The series folder is labelled only for a series given as such: a
+            # Season or an Episode of it given never escalates to it, not even
+            # the only season, or one episode of the only season.
+            given_below_series = any(
+                (series_key, s_str) in explicit_seasons for s_str in seasons
+            ) or any((media_record(k) or {}).get('series_key') == series_key for k in explicit_episodes)
+            can_escalate_to_series = (not given_below_series) and set(flagged_non_special) >= set(non_special) and non_special
 
             if can_escalate_to_series:
                 # All seasons covered → label series directory
@@ -28931,7 +28927,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     if has_explicit_episode_in_season:
                         # Per-file labeling — user asked for specific episodes only
                         for fp in fps:
-                            if _do_rename_tracked(fp):
+                            if _do_rename_tracked(fp, is_file=True):
                                 renamed += 1
                     elif has_explicit_this_season or (flagged_in_season >= all_in_season and all_in_season):
                         # Whole season (or user explicitly passed Season) → label season directory
@@ -28940,7 +28936,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     else:
                         # Individual episodes → label files
                         for fp in fps:
-                            if _do_rename_tracked(fp):
+                            if _do_rename_tracked(fp, is_file=True):
                                 renamed += 1
 
         print(f"\n  {'[DRY-RUN] ' if dry_run else ''}Total: {renamed} path(s) labeled with [{labeltext}]")
@@ -33704,18 +33700,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         _label_pattern = re.escape(start) + r'(?:(?!' + re.escape(start) + r'|' + re.escape(end) + r').)+' + re.escape(end)
 
-        def _strip_label(name: str) -> str:
-            """Remove the specific labeltext marker from name."""
-            return re.sub(re.escape(label_marker), '', name).strip()
-
-        def _add_label_to_name(name: str) -> str:
-            """Add [labeltext] to name if not already present."""
-            base = name
-            if remove_existing:
-                base = re.sub(_label_pattern, '', base).strip()
-            if label_marker in base:
-                return base
-            return base.rstrip() + f" {label_marker}"
+        def _add_label_to_name(name: str, is_file: bool = False) -> str:
+            """NAME with the label, its other labels taken out first when remove_existing."""
+            return _with_label(re.sub(_label_pattern, '', name).strip() if remove_existing else name, is_file)
 
         def _do_rename(path: str, new_name: str, remote_host: str | None) -> tuple[bool, str]:
             """Execute or simulate a rename. Returns (success, new_path)."""
@@ -33846,7 +33833,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     for candidate in ([os.path.dirname(fp), fp] if fp else []):
                         cname = os.path.basename(candidate)
                         if label_marker in cname:
-                            new_name = _strip_label(cname)
+                            new_name = _without_label(cname)
                             ok, _ = _do_rename(candidate, new_name, remote_host)
                             if ok:
                                 remove_count += 1
@@ -33918,7 +33905,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                             if not fp:
                                 skip_count += 1
                                 continue
-                            new_name = _add_label_to_name(os.path.basename(fp))
+                            new_name = _add_label_to_name(os.path.basename(fp), is_file=True)
                             ok, new_fp = _do_rename(fp, new_name, remote_host)
                             if ok and new_fp != fp:
                                 renamed_count += 1
@@ -40015,6 +40002,15 @@ def _reencode_host() -> str | None:
 def _label_marker() -> str:
     labeltext = PROBLEMS2DISK.get('reencode', {}).get('LABELTEXT_ON_DISK', 'reencode')
     return f"{ONDISK_LABEL_START_MARKER}{labeltext}{ONDISK_LABEL_END_MARKER}"
+
+
+def _with_label(name: str, is_file: bool) -> str:
+    """NAME, a file's or a folder's, with the [reencode] label at its end --
+    a file's before its extension, by which Plex knows a media file."""
+    if _label_marker() in name:
+        return name
+    stem, ext = os.path.splitext(name) if is_file else (name, '')
+    return f"{stem.rstrip()} {_label_marker()}{ext}"
 
 
 def _without_label(name: str) -> str:

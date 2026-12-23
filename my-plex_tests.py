@@ -3088,25 +3088,6 @@ class TestReencode(unittest.TestCase):
         self.assertIn("explicit_seasons",  body)
         self.assertIn("explicit_episodes", body)
 
-    def test_reencode_explicit_season_prevents_series_escalation(self):
-        """When user explicitly passes Season:XXX, series-level labeling must be blocked
-        — even if that season happens to be the only non-special season of the series."""
-        body = self._read_reencode_item_body()
-        self.assertIn("has_explicit_season_input", body)
-        self.assertIn("can_escalate_to_series", body)
-        # The escalation guard must use has_explicit_season_input
-        import re
-        m = re.search(r"can_escalate_to_series\s*=\s*\(not has_explicit_season_input\)", body)
-        self.assertIsNotNone(m, "can_escalate_to_series must depend on has_explicit_season_input")
-
-    def test_reencode_explicit_episode_prevents_season_escalation(self):
-        """When user explicitly passes Episode:XXX, season-level labeling must be blocked
-        — the label must land on the episode file itself."""
-        body = self._read_reencode_item_body()
-        self.assertIn("has_explicit_episode_in_season", body)
-        # Per-file branch must be reachable from the explicit-episode guard
-        self.assertIn("Per-file labeling", body)
-
     def test_reencode_cache_sync_uses_target_labeled_dirs(self):
         """Cache sync must be driven by target_labeled_dirs (so already-labeled-on-disk
         paths still get synced when the cache is stale) — not just by renamed_dirs."""
@@ -3175,6 +3156,76 @@ class TestOndiskLabels(unittest.TestCase):
             media._mark_reencode_candidates_on_disk(['Movie:1'], None, 'reencode', False)
         self.assertTrue(hosts)
         self.assertEqual(set(hosts), {'plexhost'})
+
+    def _on_library(self, objs: 'dict[str, MediaRecord]', seasons: dict[str, Any] | None = None,
+                    listing: list[str] | None = None, cache: dict[str, Any] | None = None) -> list[tuple[str, str]]:
+        """Make OBJS the whole cache until this test ends; returns the list
+        that collects every rename as (path, new name). SEASONS: their
+        OBJ_BY_SERIES_EPISODES; LISTING: what every LIST_DIR finds."""
+        from unittest import mock
+        mp = _main_module()
+        renames: list[tuple[str, str]] = []
+
+        def _op(op: str, path: str, _host: object = None, **k: Any) -> tuple[bool, object]:
+            if op == 'LIST_DIR':
+                return True, listing or []
+            self.assertEqual(op, 'RENAME')
+            renames.append((path, k['new_filename']))
+            return True, os.path.join(os.path.dirname(path), k['new_filename'])
+
+        for obj in objs.values():
+            obj['ondisk_labels'] = collect_ondisk_labels_for_obj(obj)
+        def _put(owner: object, name: str, value: object) -> None:
+            patch: Any = mock.patch.object(owner, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        _put(PLEX_Media, 'OBJ_BY_ID', objs)
+        _put(PLEX_Media, 'OBJ_BY_SERIES_EPISODES', seasons or {})
+        _put(PLEX_Media, 'OBJ_BY_SERIES', {})
+        _put(PLEX_Media, 'OBJ_BY_ONDISK_LABEL', build_ondisk_labels_index())
+        _put(mp, 'CACHE', cache or {})
+        _put(mp, 'update_and_save_cache', mock.Mock())
+        _put(mp, 'my_plex_file_operation', _op)
+        return renames
+
+    def test_reencode_mark_keeps_the_extension_of_a_file(self):
+        """The label of a single file goes before its extension, and its .srt
+        follows.  It used to be appended, 'x.mkv [reencode]': no media file to
+        Plex, nor to --reencode --resolve."""
+        folder = '/lib/library1/tagesschau/Season 1'
+        eps = {f'Episode:{n}': _make_episode(n, f'e{n}', f'{folder}/x S01E0{n}.mkv', 'Series:9', 'tagesschau', 1, n,
+                                             filesize=size) for n, size in ((1, 1_000_000_000), (2, 1_000_000))}
+        seasons = {'Series:9': {'S01': {f'E0{n}': {'v': [f'Episode:{n}']} for n in (1, 2)}}}
+        renames = self._on_library(eps, seasons, listing=[f'{folder}/x S01E01.mkv', f'{folder}/x S01E01.srt'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            PLEX_Media._mark_reencode_candidates_on_disk(list(eps), None, 'reencode', False)
+        self.assertEqual(renames, [(f'{folder}/x S01E01.mkv', 'x S01E01 [reencode].mkv'),
+                                   (f'{folder}/x S01E01.srt', 'x S01E01 [reencode].srt')])
+
+    def test_reencode_mark_never_labels_above_the_item_given(self):
+        """<item> --reencode --mark labels at most the item given: a Season its
+        folder and an Episode its file, even in a series with one season.  An
+        Episode of such a series used to label the whole series folder."""
+        folder = '/lib/library1/tagesschau/Season 1'
+        eps = {f'Episode:{n}': _make_episode(n, f'e{n}', f'{folder}/x S01E0{n}.mkv', 'Series:9', 'tagesschau', 1, n)
+               for n in (1, 2)}
+        season: Any = {'type': 'Season', 'title': 'Season 1', 'series_key': 'Series:9', 'S_str': 'S01', 'files': {}}
+        series: Any = {'type': 'Series', 'title': 'tagesschau', 'files': {}}
+        renames = self._on_library({**eps, 'Season:8': season, 'Series:9': series},
+                                   {'Series:9': {'S01': {f'E0{n}': {'v': [f'Episode:{n}']} for n in (1, 2)}}})
+        for given, renamed in (('Episode:2', (f'{folder}/x S01E02.mkv', 'x S01E02 [reencode].mkv')),
+                               ('Season:8', (folder, 'Season 1 [reencode]')),
+                               ('Series:9', (os.path.dirname(folder), 'tagesschau [reencode]'))):
+            with self.subTest(given=given), contextlib.redirect_stdout(io.StringIO()):
+                renames.clear()
+                saved = {k: (o.get('file'), {v: f.get('filepath') for v, f in o['files'].items()}) for k, o in eps.items()}
+                PLEX_Media.reencode_item(given, force_mark=True)
+                self.assertEqual(renames, [renamed])
+                for k, (file, paths) in saved.items():      # the cache follows a rename: put back for the next
+                    eps[k]['file'] = file or ''
+                    for v, path in paths.items():
+                        eps[k]['files'][v]['filepath'] = path or ''
 
     # --- parse_ondisk_labels ---
 
