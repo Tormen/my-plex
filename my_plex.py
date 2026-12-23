@@ -38172,6 +38172,36 @@ def _migrate_legacy_vu_sidecar(name: str, is_dir: bool = False,
 DpmScope = Literal['file', 'movie_dir', 'series_dir', 'season_dir']
 
 
+def _strip_aspect_markers(name: str, aspect: str, scope: DpmScope) -> str:
+    """NAME without any marker DISK_PLEX_MAP's 'disk2plex' patterns read as
+    ASPECT at SCOPE, whoever wrote it.  NAME itself when it holds none."""
+    var_spec: dict[str, Any] = DISK_PLEX_MAP.get(aspect) or {}
+    if scope not in (_normalise_disk_plex_scope(var_spec.get('scope', 'file')) or ()):
+        return name
+    _aspect_patterns: list[re.Pattern[str]] = []
+    values: dict[str, Any] = var_spec.get('values') or {}
+    for entry_or_list_v in values.values():
+        entry_or_list: PlainData = entry_or_list_v
+        entries: list[Any] = entry_or_list if isinstance(entry_or_list, list) else [entry_or_list]
+        for entry_v in entries:
+            entry: PlainData = entry_v
+            if not isinstance(entry, dict):
+                continue
+            for _rg in _dpm_resolve_disk2plex(entry, scope):
+                try:
+                    _aspect_patterns.append(re.compile(_rg, re.IGNORECASE))
+                except re.error:
+                    pass
+    for pattern in _aspect_patterns:
+        _new_clean = pattern.sub('', name)
+        if _new_clean != name:
+            # collapse any stray whitespace, tidy " ." before extension
+            _new_clean = re.sub(r'\s{2,}', ' ', _new_clean)
+            _new_clean = re.sub(r'\s+(\.[^.]+)$', r'\1', _new_clean)   # " .mp4" → ".mp4"
+            name = _new_clean.strip()
+    return name
+
+
 def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[str, str, FileScopeRecord]],
                                   sidecar: dict[str, dict[str, Any]], dry_run: bool,
                                   is_dir: bool = False,
@@ -38272,34 +38302,11 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
         for _aspect, _new_val in new_markers.items():
             if not _new_val:
                 continue
-            _var_spec: dict[str, Any] = DISK_PLEX_MAP.get(_aspect) or {}
-            _scope_set = _normalise_disk_plex_scope(_var_spec.get('scope', 'file')) or ()
-            if scope not in _scope_set:
-                continue
-            _aspect_patterns: list[re.Pattern[str]] = []
-            _values: dict[str, Any] = _var_spec.get('values') or {}
-            for _entry_or_list_v in _values.values():
-                _entry_or_list: PlainData = _entry_or_list_v
-                _entries: list[Any] = _entry_or_list if isinstance(_entry_or_list, list) else [_entry_or_list]
-                for _entry_v in _entries:
-                    _entry: PlainData = _entry_v
-                    if not isinstance(_entry, dict):
-                        continue
-                    for _rg in _dpm_resolve_disk2plex(_entry, scope):
-                        try:
-                            _aspect_patterns.append(re.compile(_rg, re.IGNORECASE))
-                        except re.error:
-                            pass
-            for _pat in _aspect_patterns:
-                _new_clean = _pat.sub('', clean)
-                if _new_clean != clean:
-                    # collapse any stray whitespace, tidy " ." before extension
-                    _new_clean = re.sub(r'\s{2,}', ' ', _new_clean)
-                    _new_clean = re.sub(r'\s+(\.[^.]+)$', r'\1', _new_clean)   # " .mp4" → ".mp4"
-                    _new_clean = _new_clean.strip()
-                    if VRB or dry_run:
-                        print(f"{prefix}Replacing pre-existing [{_aspect}] marker (Plex now: {_new_val})")
-                    clean = _new_clean
+            _unmarked = _strip_aspect_markers(clean, _aspect, scope)
+            if _unmarked != clean:
+                if VRB or dry_run:
+                    print(f"{prefix}Replacing pre-existing [{_aspect}] marker (Plex now: {_new_val})")
+                clean = _unmarked
         # Markers come back as {plex_var: marker_string}.  We feed plex_var
         # as the "aspect" name so the sidecar can track per-plex_var.
 
