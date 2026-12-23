@@ -29,7 +29,7 @@ import datetime as _dt
 import time
 import importlib.machinery
 import importlib.util
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from typing import Any, Final, NoReturn, TYPE_CHECKING, cast
 
 # The tool's names the tests call directly.  Only the tool loads this suite
@@ -14432,9 +14432,14 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self._add('Movie:1', movie, src)
         self._add('Movie:9', _make_movie(9, 'A', src, library='library9'), src)
         ffmpeg = types.SimpleNamespace(returncode=0, stderr='')
+
+        def all_but_the_new_name(_operation: str, path: str, *_args: object, **_options: object) -> tuple[bool, None]:
+            return path != new, None
+
         with mock.patch.object(mp, 'determine_remote_host', return_value=('plexhost', True, src)), \
              mock.patch.object(mp, 'run_tool_on_PLEX_server', return_value=ffmpeg), \
-             mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, None)), \
+             mock.patch.object(mp, 'my_plex_file_operation',
+                               side_effect=all_but_the_new_name), \
              mock.patch.object(mp, 'rename_file', return_value=(True, new)), \
              mock.patch.object(mp, 'REMUX_TARGET_CONTAINER', 'mkv'), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -14446,6 +14451,27 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         # the remuxed track leads, 'unknown' leaves, the record takes the union
         self.assertEqual(movie['files'][version]['audio_languages'], ['de', 'en'])
         self.assertEqual(movie['audio_languages'], ['de', 'en'])
+
+    def test_remuxing_onto_another_file_s_name_starts_no_ffmpeg(self):
+        """a.mp4 beside another a.mkv: the remux took a.mkv's name, and that
+        file was gone."""
+        from unittest import mock
+        mp = self.mp
+        src = '/m/library1/A/a.mp4'
+        movie = _make_movie(1, 'A', src)
+        version = next(iter(movie['files']))
+        err = io.StringIO()
+        with mock.patch.object(mp, 'determine_remote_host', return_value=('plexhost', True, src)), \
+             mock.patch.object(mp, 'run_tool_on_PLEX_server') as tool, \
+             mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, None)), \
+             mock.patch.object(mp, 'REMUX_TARGET_CONTAINER', 'mkv'), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            ok = mp._remux_one_file('Movie:1', movie, version, {'filepath': src, 'lang': 'de'},   # pyright: ignore[reportArgumentType]  -- the two keys the remux reads
+                                    movie['files'][version])
+        self.assertIs(ok, False)
+        tool.assert_not_called()
+        self.assertIn('there is a a.mkv already', err.getvalue())
+        self.assertEqual(movie['files'][version]['filepath'], src)
 
     def test_naming_resolve_single_file_rename_keeps_the_other_key(self):
         from unittest import mock
@@ -18047,6 +18073,133 @@ class TestRemoteQuoting(unittest.TestCase):
         rc, lines = run("echo 'it's'")
         self.assertEqual(rc, 2, lines)
         self.assertEqual(lines[0]['error'], 'an unterminated single quote')
+
+
+class TestRenameKeepsWhatIsThere(unittest.TestCase):
+    """RENAME onto a name another file or folder has changes nothing and says
+    so, on the server and locally.
+
+    The reason it exists: mv and shutil.move replace a file that has the new
+    name -- 'X.srt' renamed to 'X [a].srt' left one subtitle of two, for good
+    -- and move a folder INTO the one that has it ('F [a]/F').
+
+    The remote half runs the command that was sent in a real shell: the ssh
+    here is a stub that hands its last argument to sh."""
+
+    HOSTS: Final = ('fixture-server', None)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='my-plex-rename-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.files = os.path.join(self.dir, "it's a folder")
+        self.bin = os.path.join(self.dir, 'bin')
+        os.mkdir(self.bin)
+        stub = os.path.join(self.bin, 'ssh')
+        with open(stub, 'w') as f:
+            f.write('#!/bin/dash\nfor last; do :; done\nexec /bin/sh -c "$last"\n')
+        os.chmod(stub, 0o755)
+
+    @contextlib.contextmanager
+    def _on(self, host: str | None) -> Generator[None, None, None]:
+        """One side's part of a test, in an empty folder of its own."""
+        shutil.rmtree(self.files, ignore_errors=True)
+        os.mkdir(self.files)
+        with self.subTest(host=host):
+            yield
+
+    def _write(self, name: str, text: str) -> None:
+        path = os.path.join(self.files, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(text)
+
+    def _tree(self) -> dict[str, str]:
+        """What is on the disk: each file's path and text, each link's target."""
+        found: dict[str, str] = {}
+        for folder, _dirs, names in os.walk(self.files):
+            for name in names:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    text = '-> ' + os.readlink(path)
+                else:
+                    with open(path) as f:
+                        text = f.read()
+                found[os.path.relpath(path, self.files)] = text
+        return found
+
+    def _rename(self, old: str, new: str, host: str | None) -> tuple[tuple[bool, str | None], str]:
+        """RENAME OLD to NEW: its result, and what it printed."""
+        from unittest import mock
+        mp = _main_module()
+        said = io.StringIO()
+        with mock.patch.object(mp, '_ssh_args', return_value=[os.path.join(self.bin, 'ssh'), 'fixture-server']), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            result = mp.my_plex_file_operation('RENAME', os.path.join(self.files, old), host,
+                                               new_filename=new, skip_alternatives=True)
+        return result, said.getvalue()
+
+    def _refused(self, old: str, new: str, host: str | None) -> None:
+        before = self._tree()
+        result, said = self._rename(old, new, host)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(result, (False, None))
+        self.assertIn(f"there is a {new} already", said)
+
+    def test_a_file_keeps_the_name_it_has(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('X.srt', 'one')
+                self._write('X [a].srt', 'two')
+                self._refused('X.srt', 'X [a].srt', host)
+
+    def test_a_folder_is_not_moved_into_the_one_that_has_the_name(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('F/f.mkv', 'one')
+                self._write('F [a]/f.mkv', 'two')
+                self._refused('F', 'F [a]', host)
+
+    def test_a_link_does_not_replace_the_file_it_points_to(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('X [a].mkv', 'two')
+                os.symlink('X [a].mkv', os.path.join(self.files, 'X.mkv'))
+                self._refused('X.mkv', 'X [a].mkv', host)
+
+    def test_a_dangling_link_has_its_name_too(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('X.mkv', 'one')
+                os.symlink('gone.mkv', os.path.join(self.files, 'X [a].mkv'))
+                self._refused('X.mkv', 'X [a].mkv', host)
+
+    def test_a_free_name_is_taken(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('X.srt', 'one')
+                result, said = self._rename('X.srt', "X's [a].srt", host)
+                self.assertEqual(result, (True, os.path.join(self.files, "X's [a].srt")), said)
+                self.assertEqual(self._tree(), {"X's [a].srt": 'one'})
+
+    def test_a_change_of_case_only(self):
+        """On a Mac's disk the new name is there already: it is the file itself."""
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('film.mkv', 'one')
+                self._write('folder/f.mkv', 'two')
+                for old, new in (('film.mkv', 'Film.mkv'), ('folder', 'Folder')):
+                    result, said = self._rename(old, new, host)
+                    self.assertEqual(result, (True, os.path.join(self.files, new)), said)
+                self.assertEqual(self._tree(), {'Film.mkv': 'one', 'Folder/f.mkv': 'two'})
+
+    def test_a_missing_source_is_no_taken_name(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('X [a].srt', 'two')
+                result, said = self._rename('X.srt', 'X [a].srt', host)
+                self.assertEqual(result, (False, None))
+                self.assertNotIn('already', said)
+                self.assertEqual(self._tree(), {'X [a].srt': 'two'})
 
 
 def _install_lines(d: str, remote: str = 'me@192.0.2.10') -> str:
@@ -24055,6 +24208,7 @@ _UNITTEST_SCOPES = {
     'typecheck':          [TestTypeCheck],
     'run-tests':          [TestRunTestsTAP, TestSuiteRunList, TestDeployedCopyWithItsSuite],
     'launcher':           [TestLauncherAndModules],
+    'rename-taken':       [TestRenameKeepsWhatIsThere],
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
     'typing-bugs':        [TestStrictTypingBugs],

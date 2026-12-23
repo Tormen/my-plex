@@ -11251,6 +11251,19 @@ def flush_to_disk(path: str) -> None:
         os.fsync(f.fileno())
 
 
+def differ_only_in_case(name: str, other: str) -> bool:
+    """Whether two file names are one name on a Mac's disk, which ignores
+    upper and lower case and how an accent is encoded."""
+    import unicodedata
+    return unicodedata.normalize('NFC', name).casefold() == unicodedata.normalize('NFC', other).casefold()
+
+
+def _report_name_taken(src_path: str, dst_path: str) -> None:
+    """Say why a RENAME was refused: the new name is another file's."""
+    print(f"ERROR: Not renamed: {src_path} -- there is a {os.path.basename(dst_path)} already, both stay as they are",
+          file=sys.stderr)
+
+
 def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'],
                            filepath: str, remote_host: str | None = None,
                            **kwargs: Any) -> tuple[bool, Any]:
@@ -11283,7 +11296,8 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
         **kwargs: Additional arguments depending on operation:
             - trash_dir: For TRASH operation
             - replacement: For REMOVE_REPLACED operation, the file that takes its place
-            - new_filename: For RENAME operation
+            - new_filename: For RENAME operation; a name another file or folder
+              has is refused, a change of case only is not
             - dest_path: For MOVE operation
             - skip_alternatives: Set to True to skip alternative path resolution (default: False)
             - maxdepth: For LIST_DIR operation (default: 10)
@@ -11381,27 +11395,36 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'RENAME':
-            # Rename file/dir in ONE shot: check exists && move && echo success
+            # Rename file/dir in ONE shot: check exists && name free && move && echo success.
+            # mv replaces a file that has the new name, and moves INTO a folder
+            # that has it.  -L: a dangling link has the name too.
             new_filename = kwargs.get('new_filename')
             if not new_filename: err("00072", "RENAME operation requires kwargs['new_filename']")
             src_dir = os.path.dirname(filepath)
             dst_path = os.path.join(src_dir, new_filename)
             escaped_dst = shlex.quote(dst_path)
 
+            taken = f"[ -e {escaped_src} ] && {{ [ -e {escaped_dst} ] || [ -L {escaped_dst} ]; }}"
+            # -ef alone would let a link replace the file it points to
+            if differ_only_in_case(os.path.basename(filepath), new_filename):
+                taken += f" && ! [ {escaped_src} -ef {escaped_dst} ]"
             cmd = [*_ssh_args(remote_host),
+                   f"if {taken}; then echo TAKEN; exit 0; fi\n"
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo RENAMED || echo FAILED"]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'RENAMED':
                 if VRB: print(f"{VRBPFX}Renamed on {remote_host}: {os.path.basename(filepath)} -> {new_filename}")
                 return (True, dst_path)
+            elif result.returncode == 0 and result.stdout.strip() == 'TAKEN':
+                _report_name_taken(filepath, dst_path)
+                return (False, None)
             else:
                 print_ssh_error(remote_host, "rename file", cmd=cmd, stderr=result.stderr,
                                extra_context={'source': filepath, 'new_name': new_filename})
                 print("Possible reasons:")
                 print(f"  - Source file doesn't exist: {filepath}")
-                print("  - Permission denied for renaming the file")
-                print(f"  - Target file already exists: {dst_path}\n")
+                print("  - Permission denied for renaming the file\n")
                 return (False, None)
 
         elif operation == 'MOVE':
@@ -11504,6 +11527,11 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             dst_path = os.path.join(src_dir, new_filename)
 
             try:
+                if (os.path.lexists(filepath) and os.path.lexists(dst_path)
+                        and not (differ_only_in_case(os.path.basename(filepath), new_filename)
+                                 and os.path.samestat(os.lstat(filepath), os.lstat(dst_path)))):
+                    _report_name_taken(filepath, dst_path)
+                    return (False, None)
                 shutil.move(filepath, dst_path)
                 if VRB: print(f"{VRBPFX}Renamed: {os.path.basename(filepath)} -> {new_filename}")
                 return (True, dst_path)
@@ -39237,6 +39265,10 @@ def _remux_one_file(cache_key: str, obj: MediaRecord, version: str, classificati
     new_name = f"{src_base}.{REMUX_TARGET_CONTAINER}"
     new_path = os.path.join(parent, new_name)
     staging_path = os.path.join(parent, f".{src_base}.remux-staging.{REMUX_TARGET_CONTAINER}")
+
+    if my_plex_file_operation('CHECK', new_path, remote_host)[0]:
+        print(f"    ERROR: not remuxed: {server_src} -- there is a {new_name} already", file=sys.stderr)
+        return False
 
     # ffmpeg invocation (always on the Plex server)
     ffmpeg_args = [
