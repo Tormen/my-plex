@@ -3435,6 +3435,61 @@ class TestOndiskLabels(unittest.TestCase):
                     PLEX_Media.reencode_item(given, force_mark=True)    # labelled: nothing left to rename
                 self.assertEqual(renames, renamed)
 
+    def test_reencode_mark_removes_existing_labels_for_an_item_too(self):
+        """REMOVE_EXISTING_LABELS True: <item> --reencode --mark takes the other
+        labels off as --reencode --mark does.  It ignored the setting, and
+        'Film (2023) [other]' became 'Film (2023) [other] [reencode]'.  Labels
+        stay where the name left is another file's or folder's: the rename
+        would replace that one."""
+        from unittest import mock
+        lib = '/lib/library1'
+        folder = f'{lib}/Film (2023)'
+        cases: list[tuple[bool, list[str], list[tuple[str, str]]]] = [
+            # the setting, the paths of Movie:1, Movie:2, ..., the renames when Movie:1 is labelled
+            (True, [f'{folder} [other]/Film.mkv'], [(f'{folder} [other]', 'Film (2023) [reencode]')]),
+            (True, [f'{folder} [a][b]/Film.mkv'], [(f'{folder} [a][b]', 'Film (2023) [reencode]')]),
+            (False, [f'{folder} [other]/Film.mkv'], [(f'{folder} [other]', 'Film (2023) [other] [reencode]')]),
+            (True, [f'{lib}/Film [other].mkv'], [(f'{lib}/Film [other].mkv', 'Film [reencode].mkv')]),
+            (True, [f'{lib}/[other].mkv'], [(f'{lib}/[other].mkv', '[other] [reencode].mkv')]),
+            (True, [f'{folder} [other] [reencode]/Film.mkv'], []),
+            (True, [f'{lib}/Film [other].mkv', f'{lib}/film.avi'],
+             [(f'{lib}/Film [other].mkv', 'Film [other] [reencode].mkv')]),
+            (True, [f'{lib}/Film [other].mkv', f'{lib}/Film [reencode].mkv'],
+             [(f'{lib}/Film [other].mkv', 'Film [other] [reencode].mkv')]),
+            (True, [f'{folder} [other]/Film.mkv', f'{folder}/Film.mkv'],
+             [(f'{folder} [other]', 'Film (2023) [other] [reencode]')])]
+        for remove, paths, renamed in cases:
+            for by_item in (True, False):
+                with self.subTest(remove=remove, paths=paths, by_item=by_item), \
+                        mock.patch.object(_main_module(), 'PROBLEMS2DISK', {'reencode': {'REMOVE_EXISTING_LABELS': remove}}):
+                    renames = self._on_library({f'Movie:{n}': _make_movie(n, f'Film {n}', path, filesize=5_000_000_000)
+                                                for n, path in enumerate(paths, 1)}, cache=self.LIBRARY1)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        for dry_run in (True, False, False):    # shown; done; nothing left to do
+                            if by_item:
+                                PLEX_Media.reencode_item('Movie:1', dry_run=dry_run, force_mark=True)
+                            else:
+                                PLEX_Media._mark_reencode_candidates_on_disk(['Movie:1'], None, 'reencode', remove, dry_run)
+                            if dry_run:
+                                self.assertEqual(renames, [])
+                    self.assertEqual(renames, renamed)
+
+    def test_reencode_mark_keeps_the_labels_two_versions_differ_by(self):
+        """REMOVE_EXISTING_LABELS True: 'e1 [1080p].mkv' and 'e1 [720p].mkv'
+        would both become 'e1 [reencode].mkv', the second replacing the first."""
+        from unittest import mock
+        folder = '/lib/library1/tagesschau/Season 1'
+        big, small = f'{folder}/e1 [1080p].mkv', f'{folder}/e1 [720p].mkv'
+        with mock.patch.object(_main_module(), 'PROBLEMS2DISK', {'reencode': {'REMOVE_EXISTING_LABELS': True}}):
+            episode = _make_episode(1, 'e1', big, 'Series:9', 'tagesschau', 1, 1, version='big')
+            episode['files']['small'] = {**episode['files']['big'], 'filepath': small}
+            renames = self._on_library({'Episode:1': episode}, {'Series:9': {'S01': {'E01': {'big': ['Episode:1']}}}},
+                                       cache=self.LIBRARY1, listing=[big, small])
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                PLEX_Media.reencode_item('Episode:1', force_mark=True)
+        self.assertEqual(sorted(renames), [(big, 'e1 [1080p] [reencode].mkv'), (small, 'e1 [720p] [reencode].mkv')])
+        self.assertIn('Other labels kept: e1 [720p].mkv', shown.getvalue())
+
     # --- parse_ondisk_labels ---
 
     def test_parse_ondisk_labels_basic(self):

@@ -2053,7 +2053,8 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     #   AUTO_MARK_ON_DISK      (bool)  True  → --reencode writes labels automatically
     #                                  False → only --reencode --mark writes labels
     #   LABELTEXT_ON_DISK      (str)   Label string written into filename, e.g. "reencode"
-    #   REMOVE_EXISTING_LABELS (bool)  True → strip all existing [label] markers before writing
+    #   REMOVE_EXISTING_LABELS (bool)  True → strip all existing [label] markers before writing,
+    #                                         unless the name left is another file's or folder's
     #                                  False → keep existing markers (default — respect manual tagging)
     'PROBLEMS2DISK': {
         'reencode': {
@@ -2957,7 +2958,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #     'reencode': {{
 #         'AUTO_MARK_ON_DISK':      True,    # True = auto-mark on --reencode; False = need --reencode --mark
 #         'LABELTEXT_ON_DISK':      'reencode',  # Text placed between markers, e.g. [reencode]
-#         'REMOVE_EXISTING_LABELS': False,   # True = strip ALL [label] markers before writing new one
+#         'REMOVE_EXISTING_LABELS': False,   # True = strip the other [label] markers before writing
+#                                            # (kept where the name left is another file's or folder's)
 #     }},
 # }}
 
@@ -6267,7 +6269,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print( "      'reencode': {")
             print( "          'AUTO_MARK_ON_DISK':      True,   # --problems also marks automatically")
             print( "          'LABELTEXT_ON_DISK':      'reencode',")
-            print( "          'REMOVE_EXISTING_LABELS': False,  # strip other labels before adding")
+            print( "          'REMOVE_EXISTING_LABELS': False,  # True: strip other labels before adding,")
+            print( "                                            # unless the name left is another's")
             print( "      },")
             print( "  }")
             print()
@@ -10770,6 +10773,15 @@ def brute_force_search(media_identifier: str, library_name: str | None = None) -
 # On-disk label helpers
 ###############################################################################
 
+def _ondisk_label_pattern() -> str:
+    """The regex of one on-disk label, its text as the group."""
+    # Inner pattern: any chars that don't contain the start or end marker.
+    # re.escape handles multi-char markers; negative lookahead avoids greedy overreach.
+    _s = re.escape(ONDISK_LABEL_START_MARKER)
+    _e = re.escape(ONDISK_LABEL_END_MARKER)
+    return _s + r'((?:(?!' + _s + r'|' + _e + r').)+)' + _e
+
+
 def parse_ondisk_labels(name: str | None) -> list[str]:
     """Extract all on-disk labels from a filename or directory name component.
 
@@ -10780,12 +10792,7 @@ def parse_ondisk_labels(name: str | None) -> list[str]:
     if not name:
         return []
     basename = os.path.basename(name)
-    # Inner pattern: any chars that don't contain the start or end marker.
-    # re.escape handles multi-char markers; negative lookahead avoids greedy overreach.
-    _s = re.escape(ONDISK_LABEL_START_MARKER)
-    _e = re.escape(ONDISK_LABEL_END_MARKER)
-    pattern = _s + r'((?:(?!' + _s + r'|' + _e + r').)+)' + _e
-    return re.findall(pattern, basename)
+    return re.findall(_ondisk_label_pattern(), basename)
 
 
 def collect_ondisk_labels_for_obj(obj: Mapping[str, Any]) -> list[str]:
@@ -28787,7 +28794,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         reencode_cfg    = PROBLEMS2DISK.get('reencode', {})
         labeltext       = reencode_cfg.get('LABELTEXT_ON_DISK', 'reencode')
-        _remove_existing = reencode_cfg.get('REMOVE_EXISTING_LABELS', False)
+        remove_existing = reencode_cfg.get('REMOVE_EXISTING_LABELS', False)
 
         # Always show the candidates
         print(f"\n--- Reencode Candidates for '{media_identifier}' (threshold: {REENCODE_THRESHOLD_MBPS} Mbps) ---")
@@ -28812,9 +28819,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         file_paths = {f.path for f in files}
         new_names: dict[str, str] = {}      # path to label → its name with the label
         already_labeled = 0
-        for place in _reencode_label_places(files, above):
+        for place, new_name in _labelled_names(_reencode_label_places(files, above), file_paths, remove_existing).items():
             old_name = os.path.basename(place)
-            new_name = _with_label(old_name, is_file=place in file_paths)
             if new_name == old_name:
                 print(f"  Already labeled: {old_name}")
                 already_labeled += 1
@@ -33380,12 +33386,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         Prints a WARNING for each labelled file that needs none.
         Always prints a SUMMARY at the end.
         """
-        start = ONDISK_LABEL_START_MARKER
-        end   = ONDISK_LABEL_END_MARKER
         marker = _label_marker()
         pfx = "[DRY-RUN] " if dry_run else ""
-
-        _label_pattern = re.escape(start) + r'(?:(?!' + re.escape(start) + r'|' + re.escape(end) + r').)+' + re.escape(end)
 
         files  = _reencode_files_in(obj_keys, library_name)
         needed = [f for f in files if f.reasons]
@@ -33414,11 +33416,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         new_names = {path: _without_label(os.path.basename(path)) for path in strip}
         file_paths = {f.path for f in files}
-        for place, covered in _reencode_label_places(needed).items():
-            if not all(_stays_labeled(f) for f in covered):
-                name = os.path.basename(place)
-                new_names[place] = _with_label(re.sub(_label_pattern, '', name).strip() if remove_existing else name,
-                                               is_file=place in file_paths)
+        new_names.update(_labelled_names([place for place, covered in _reencode_label_places(needed).items()
+                                          if not all(_stays_labeled(f) for f in covered)], file_paths, remove_existing))
 
         renamed = _rename_for_label(new_names, file_paths, dry_run)
         remove_count  = len(renamed & strip)
@@ -39623,6 +39622,50 @@ def _with_label(name: str, is_file: bool) -> str:
 def _without_label(name: str) -> str:
     """NAME with the [reencode] label taken out, and the space before it."""
     return re.sub(r'\s*' + re.escape(_label_marker()), '', name).strip()
+
+
+def _labelled_names(places: Iterable[str], file_paths: set[str], remove_existing: bool) -> dict[str, str]:
+    """{each of PLACES, a folder or one of FILE_PATHS: its name with the
+    [reencode] label}; one that carries it already keeps its name.
+    REMOVE_EXISTING takes every other label off first -- but none where the
+    name left is another file's or folder's, whatever the extension:
+    'Film [720p].mkv' and 'Film [1080p].mkv' would both become 'Film', and
+    the rename of the second replace the first."""
+    names = {p: _with_label(os.path.basename(p), is_file=p in file_paths) for p in places}
+    if not remove_existing:
+        return names
+
+    def _key(path: str, stem: str) -> str:
+        return os.path.join(os.path.dirname(path), stem).casefold()     # a Mac's disk ignores case
+
+    bare: dict[str, tuple[str, str]] = {}       # place → (its name without any label, its extension)
+    for place, name in names.items():
+        old_name = os.path.basename(place)
+        stem, ext = os.path.splitext(old_name) if place in file_paths else (old_name, '')
+        plain = re.sub(r'\s*' + _ondisk_label_pattern(), '', stem).strip()
+        if name != old_name and plain and plain != stem:
+            bare[place] = (plain, ext)
+    if not bare:
+        return names
+
+    taken: set[str] = set()                     # what the cache knows, without the [reencode] label
+    for path in _cached_media_paths():
+        taken.add(_key(path, _without_label(os.path.splitext(os.path.basename(path))[0])))
+        folder: str = os.path.dirname(path)
+        while folder not in ('', '/'):
+            folder_key: str = _key(folder, _without_label(os.path.basename(folder)))
+            if folder_key in taken:
+                break                           # and so are the folders above it
+            taken.add(folder_key)
+            folder = os.path.dirname(folder)
+    wanted = [_key(place, plain) for place, (plain, _ext) in bare.items()]
+    for place, (plain, ext) in bare.items():
+        key = _key(place, plain)
+        if key in taken or wanted.count(key) > 1:
+            print(f"  Other labels kept: {os.path.basename(place)}  (without them another one is named '{plain}' too)")
+        else:
+            names[place] = _with_label(plain + ext, is_file=place in file_paths)
+    return names
 
 
 def reencode_final_name(basename: str) -> str:
