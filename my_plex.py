@@ -1941,7 +1941,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # When True, --remux trashes the original file via rename_file
     # after a successful migration.  False keeps the original alongside.
     'REMUX_TRASH_ORIGINAL': True,
-    'REENCODE_EXCLUDE_FILEPATH_CONTAINS': ['_TVOON_DE.'],  # Skip reencode detection for files whose path contains any of these strings
+    'REENCODE_EXCLUDE_FILEPATH_CONTAINS': ['_TVOON_DE.'],  # Skip reencode detection for files whose path contains any of these strings, case ignored
     # --reencode --resolve: when a run started by the schedule may START new
     # files -- cron's five fields, and how long from each start.  A file
     # started inside the window runs on to its end.  Site config only: the
@@ -2723,7 +2723,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # Alternative (same threshold expressed in MB/hour — pick whichever you prefer):
 # REENCODE_THRESHOLD = {{'mb_per_hour': {int(CONFIG_DEFAULTS['REENCODE_THRESHOLD']['mbps'] * 450)}}}
 
-# Skip reencode detection for files whose path contains any of these strings.
+# Skip reencode detection for files whose path contains any of these strings,
+# in upper or lower case alike: '_TVOON_DE.' also matches '_TVOON_de.'.
 # OTR (Online TV Recorder) files are typically low-bitrate recordings — excluding
 # them avoids false positives from files that are large for other reasons.
 #
@@ -6243,7 +6244,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print(f"  REENCODE_THRESHOLD = {{'mb_per_hour': {int(REENCODE_THRESHOLD_MBPS * _MB_PER_HOUR_PER_MBPS)}}}   # MB/hr (current equivalent)")
             print( "  # Conversion: 1 Mbps = 450 MB/hr")
             print()
-            print( "  # Skip reencode detection for files whose path contains any of these strings.")
+            print( "  # Skip reencode detection for files whose path contains any of these strings,")
+            print( "  # in upper or lower case alike.")
             print(f"  REENCODE_EXCLUDE_FILEPATH_CONTAINS = {REENCODE_EXCLUDE_FILEPATH_CONTAINS!r}  # (current)")
             print( "  REENCODE_EXCLUDE_FILEPATH_CONTAINS = []  # to disable")
             print()
@@ -37298,7 +37300,8 @@ def _reencode_files(key: str, obj: Mapping[str, Any]) -> list[ReencodeFile]:
     A clip under a minute, a file without a known size and an excluded path
     need no re-encode, whatever the classifier says; the exclusion reads the
     path without the [reencode] label, which would hide a pattern ending at
-    the extension."""
+    the extension, and ignores case: recorders write both _TVOON_DE and
+    _TVOON_de."""
     found: list[ReencodeFile] = []
     duration_ms: int = obj.get('duration') or 0
     files: dict[str, FileEntry] = obj.get('files') or {}
@@ -37307,8 +37310,8 @@ def _reencode_files(key: str, obj: Mapping[str, Any]) -> list[ReencodeFile]:
         if not path:
             continue
         filesize = entry.get('filesize') or 0
-        plain = _without_label(path)
-        excluded = any(s in plain for s in REENCODE_EXCLUDE_FILEPATH_CONTAINS or ())
+        plain = _without_label(path).casefold()
+        excluded = any(s.casefold() in plain for s in REENCODE_EXCLUDE_FILEPATH_CONTAINS or ())
         verdict = _classify_migration_action(obj, version=version)
         needed = verdict['action'] == 'reencode' and duration_ms >= 60_000 and filesize > 0 and not excluded
         found.append(ReencodeFile(key, obj, path, filesize, duration_ms, verdict['bitrate_mbps'] or 0.0,

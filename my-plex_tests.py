@@ -3185,6 +3185,23 @@ class TestOndiskLabels(unittest.TestCase):
         self._marked(keys)
         self.assertEqual(renames, [('/lib/library1/tagesschau/Season 1/y.avi', 'y [reencode].avi')])
 
+    def test_reencode_exclusion_ignores_case(self):
+        """The default '_TVOON_DE.' keeps out a recording named _TVOON_de too,
+        and a pattern in lower case one named _TVOON_DE: --reencode listed the
+        first and --mark labelled it for the nightly job to encode."""
+        recording = 'Season 1/Tagesschau_19.01.04_18-00_ard_90_TVOON_{}.mpg.HQ [vu@2025-11-17].mp4'
+        for suffix, pattern in (('de', '_TVOON_DE.'), ('DE', '_tvoon_de.')):
+            with self.subTest(suffix=suffix, pattern=pattern):
+                keys, renames = self._reencode_library({recording.format(suffix): (1, 3), 'Season 1/y.mkv': (1, 3)},
+                                                       exclude=(pattern,))
+                count, listed = self._listed(keys)
+                self.assertEqual(count, 1)
+                self.assertNotIn('TVOON', listed)
+                tried = self._marked(keys, dry_run=True)
+                self.assertIn('Would rename: y.mkv', tried)
+                self.assertNotIn('TVOON', tried)
+                self.assertEqual(renames, [])
+
     def test_reencode_mark_labels_a_folder_only_when_all_below_it_needs_it(self):
         """A folder's label has every file below it encoded, so a season or
         series folder is labelled only when each cached file below it needs it
