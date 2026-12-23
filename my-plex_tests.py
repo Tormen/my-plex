@@ -3254,6 +3254,20 @@ class TestOndiskLabels(unittest.TestCase):
         self._marked(['Movie:1'])
         self.assertEqual(renames, [(folder, 'Film (2023) [reencode]')])
 
+    def test_reencode_mark_leaves_the_other_version_its_name(self):
+        """The label goes on the version --reencode lists alone: 'Film [720p].mkv'
+        beside 'Film [1080p].mkv' was taken for its sibling -- the same name but
+        for the trailing [..] -- and got its name and label, for the nightly job
+        to encode."""
+        folder = '/lib/library1/Film (2023)'
+        big, small = f'{folder}/Film [1080p].mkv', f'{folder}/Film [720p].mkv'
+        movie = _make_movie(1, 'Film', small, version='small', filesize=500_000_000)
+        movie['files']['big'] = {**movie['files']['small'], 'filepath': big, 'filesize': 5_000_000_000}
+        renames = self._on_library({'Movie:1': movie}, cache=self.LIBRARY1, listing=[big, small])
+        self._marked(['Movie:1'])
+        self.assertEqual(renames, [(big, 'Film [1080p] [reencode].mkv')])
+        self.assertEqual(sorted(PLEX_Media.OBJ_BY_FILEPATH), [f'{folder}/Film [1080p] [reencode].mkv', small])
+
     def test_reencode_mark_brings_the_cache_along(self):
         """After --mark the cache holds the new paths and their labels: the
         nightly --reencode --resolve reads what is labelled from the cache,
@@ -10524,6 +10538,35 @@ class TestDiskMap(unittest.TestCase):
             r, _e = rename_file_siblings(old_path, new_path)
         self.assertEqual(r, 1)  # only Foo.nfo
         self.assertEqual([os.path.basename(s) for s, _ in renamed], ['Foo.nfo'])
+
+    def test_rename_file_siblings_leaves_another_video_and_its_files_alone(self):
+        """Another video file is no sibling, whichever way its name matches, nor
+        is a file named after it; the renamed file's own companions follow."""
+        from unittest.mock import patch
+        cases: list[tuple[str, str, list[str], list[str]]] = [
+            ('Film [1080p].mkv', 'Film [1080p] [x].mkv',
+             ['Film [720p].mkv', 'Film [720p].srt', 'Film [1080p].srt', 'Film.nfo'], ['Film [1080p].srt', 'Film.nfo']),
+            ('x.avi', 'x [x].avi', ['x.mkv', 'x.MP4', 'x.srt'], ['x.srt']),
+            ('Film.mkv', 'Film [x].mkv', ['Film.cut.mkv', 'Film.cut.srt', 'Film.de.srt'], ['Film.de.srt']),
+        ]
+        main_mod = _main_module()
+        for old, new, others, followed in cases:
+            with self.subTest(old=old):
+                listing = [f'/fake/{n}' for n in (new, *others)]    # OLD is renamed already
+                renamed: list[str] = []
+                def _fake_op(op: str, path: str, host: str | None = None, *, _found: list[str] = listing,
+                             **kw: object) -> tuple[bool, list[str]]:
+                    return (True, _found)
+                def _fake_rename(src: str, new_filename: str, remote_host: str | None = None, *,
+                                 _seen: list[str] = renamed) -> tuple[bool, str]:
+                    _seen.append(os.path.basename(src))
+                    return (True, src)
+                with patch.object(main_mod, 'my_plex_file_operation', _fake_op), \
+                     patch.object(main_mod, 'rename_file', _fake_rename), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    result = rename_file_siblings(f'/fake/{old}', f'/fake/{new}')
+                self.assertEqual(renamed, followed)
+                self.assertEqual(result, (len(followed), 0))
 
     # --- v1.4: _classify_migration_action / cmd_remux / --problems wiring ---
 

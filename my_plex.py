@@ -12562,6 +12562,10 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     marker (e.g. .srt added later).  Without it, plex2disk's [vu@DATE]
     rename of the .mkv left the .srt orphaned with a mismatched base.
 
+    Never a sibling: another video file (VIDEO_EXTENSIONS) -- a second
+    version of the film, a media file of its own -- nor a file named after
+    that one ('Film [720p].srt' beside 'Film [720p].mkv').
+
     Args:
         old_path:    Full path to the original file (already renamed on disk)
         new_path:    Full path to the renamed file
@@ -12593,10 +12597,16 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     ok, listing = my_plex_file_operation('LIST_DIR', current_dir, remote_host, maxdepth=1)
     if not ok or not listing:
         return (0, 0)
+    videos = {f for f in listing if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS} - {old_path, new_path}
+    video_prefixes = {os.path.splitext(f)[0] + '.' for f in videos}
     renamed = 0
     errors = 0
     for sib in listing:
-        if sib == old_path or sib == new_path:
+        if sib == old_path or sib == new_path or sib in videos:
+            continue
+        # A file belongs to the video with the LONGEST name it starts with.
+        own_len = len(base_no_ext) + 1 if sib.startswith(base_no_ext + '.') else 0
+        if any(len(prefix) > own_len and sib.startswith(prefix) for prefix in video_prefixes):
             continue
         # Compute the sibling's marker-stripped basename for matching.
         sib_stripped = _strip_markers(os.path.splitext(sib)[0])
