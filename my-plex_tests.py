@@ -10879,6 +10879,13 @@ class TestMove(unittest.TestCase):
         src = self._read_script()
         self.assertIn("safe_getattr(args, 'mv', None) is not None", src)
 
+    def test_mv_help_says_a_replaced_duplicate_goes_to_the_trash(self):
+        page = subprocess.run([sys.executable, MAIN_SCRIPT, '--help', 'mv-to'],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        self.assertIn("[r]  replace this one (it goes to the trash, then the move)", page)
+        self.assertIn("nothing is trashed, the item is not moved, and an error says why", page)
+        self.assertNotIn('rm dst', page)
+
     def test_mv_in_option_to_help_topic(self):
         """v1.20+: --mv-to and --move-to in _OPTION_TO_HELP_TOPIC for --mv-to --help synonym."""
         src = self._read_script()
@@ -10896,15 +10903,15 @@ class TestMove(unittest.TestCase):
         self.assertIn("cmd_move(mv_args", src)
 
     def test_mv_help_page_exists(self):
-        """--help mv must have a dedicated help page (case 'mv' | 'move':)."""
+        """--help mv must have a dedicated help page (case 'mv' | 'move' | 'mv-to' | 'move-to':)."""
         src = self._read_script()
-        self.assertIn("case 'mv' | 'move':", src)
+        self.assertIn("case 'mv' | 'move' | 'mv-to' | 'move-to':", src)
 
     def test_mv_help_page_covers_features(self):
         """--help mv page must document key features: DUPLICATE, --force, SIBLINGS, scope examples."""
         src = self._read_script()
         import re
-        m = re.search(r"case 'mv' \| 'move':(.*?)sys\.exit\(0\)", src, re.DOTALL)
+        m = re.search(r"case 'mv' \| 'move' \| 'mv-to' \| 'move-to':(.*?)sys\.exit\(0\)", src, re.DOTALL)
         assert m is not None, "the pattern above did not match"
         self.assertIsNotNone(m, "Must find --help mv page")
         body = m.group(1)
@@ -11194,7 +11201,7 @@ class TestUniversalScope(unittest.TestCase):
         """--help mv must document the COMPOUND SCOPE section with country: / original_lang: examples."""
         src = self._read_script()
         import re
-        m = re.search(r"case 'mv' \| 'move':(.*?)sys\.exit\(0\)", src, re.DOTALL)
+        m = re.search(r"case 'mv' \| 'move' \| 'mv-to' \| 'move-to':(.*?)sys\.exit\(0\)", src, re.DOTALL)
         assert m is not None, "the pattern above did not match"
         self.assertIsNotNone(m)
         body = m.group(1)
@@ -14568,45 +14575,197 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         Episode:1 --yes`; its stdout.  With FORCE library2 holds it already.
         YEARS are the year of the one moved and of the one there ('missing': no
         such key), OTHER what else differs in the one there."""
-        from unittest import mock
-        import types
-        mp = self.mp
-        libraries = {name: os.path.join(root, name) for name in ('library1', 'library2')}
-        fp = os.path.join(libraries['library1'], 'Show', 'X [a].mkv')
+        fp = os.path.join(root, 'library1', 'Show', 'X [a].mkv')
         episode = _make_episode(1, 'Pilot', fp, 'Series:5', 'Show', 1, 1, library='library1')
         self._add('Episode:1', self._with_year(episode, years[0]), fp)
-        there: list[str] = []
         if force:
-            copy = os.path.join(libraries['library2'], 'Show', 'X [a].mkv')
+            copy = os.path.join(root, 'library2', 'Show', 'X [a].mkv')
             duplicate = _make_episode(2, 'Pilot', copy, 'Series:6', 'Show', 1, 1, library='library2')
             duplicate = self._with_year(duplicate, years[1])
             duplicate.update(other or {})  # pyright: ignore[reportCallIssue, reportArgumentType]  -- any field of the record
             self._add('Episode:2', duplicate, copy)
-            there.append('Episode:2')
-        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Episode': ['Episode:1']}, 'library2': {'Episode': there}}
+        result, out, _err = self._mv_to_library2(root, 'Episode:1', force=force)
+        self.assertEqual(result, (1, 0, 0), out)
+        return out
+
+    def _mv_to_library2(self, root: str, key: str, force: bool = False,
+                        answer: str = '') -> tuple[tuple[int, int, int], str, str]:
+        """`--mv-to library2 KEY --yes` on the real files below ROOT, whose
+        trash is ROOT/trash, with ANSWER to the duplicate's prompt; what
+        cmd_move() returned, its stdout and its stderr."""
+        from unittest import mock
+        import types
+        mp = self.mp
+        libraries = {name: os.path.join(root, name) for name in ('library1', 'library2')}
+        by_library: dict[str, dict[str, list[str]]] = {name: {} for name in libraries}
+        for k, obj in mp.PLEX_Media.OBJ_BY_ID.items():
+            by_library[obj['library']].setdefault(obj['type'], []).append(k)
+        for name in libraries:
+            os.makedirs(libraries[name], exist_ok=True)
+        mp.PLEX_Media.OBJ_BY_LIBRARY = by_library
         def _sections() -> list[object]:
             return []
         fake_plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
+        lib_type = 'Movie' if key.startswith('Movie:') else 'Series'
         trash = os.path.join(root, 'trash')
         os.makedirs(trash, exist_ok=True)
-        buf = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         try:
             with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
                  mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, fake_plex)), \
-                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', dict.fromkeys(libraries, 'Series')), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', dict.fromkeys(libraries, lib_type)), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {n: [p] for n, p in libraries.items()}}}), \
                  mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
                  mock.patch.object(mp, 'get_trash_dir', return_value=trash), \
                  mock.patch.object(mp, 'ensure_plex_api', return_value=fake_plex), \
-                 contextlib.redirect_stdout(buf):
-                result = mp.cmd_move(['library2', 'Episode:1'], yes=True, force=force)
+                 mock.patch.object(mp, 'ask_key', side_effect=[answer]), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result = mp.cmd_move(['library2', key], yes=True, force=force)
         finally:
-            m = re.search(r'log\s*:\s*(/tmp/my-plex\.move-log\.\S+\.json)', buf.getvalue())
+            m = re.search(r'log\s*:\s*(/tmp/my-plex\.move-log\.\S+\.json)', out.getvalue())
             if m and os.path.exists(m.group(1)):
                 os.remove(m.group(1))
-        self.assertEqual(result, (1, 0, 0), buf.getvalue())
-        return buf.getvalue()
+        return result, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _tree(folder: str) -> list[str]:
+        """Every file below FOLDER, and every empty folder with a '/' behind it."""
+        found: list[str] = []
+        for at, folders, files in os.walk(folder):
+            found += [os.path.relpath(os.path.join(at, name), folder) for name in files]
+            if not folders and not files and at != folder:
+                found.append(os.path.relpath(at, folder) + '/')
+        return sorted(found)
+
+    def _episode(self, root: str, eid: int, library: str, place: str, number: int = 1, title: str = 'Pilot') -> str:
+        """Episode:EID of 'Show', S01E0NUMBER, whose file is ROOT/LIBRARY/PLACE; its path."""
+        fp = os.path.join(root, library, place)
+        self._write(os.path.dirname(fp), (os.path.basename(fp),))
+        self._add(f'Episode:{eid}', _make_episode(
+            eid, title, fp, f'Series:{library}', 'Show', 1, number, library=library), fp)
+        return fp
+
+    def _movie(self, root: str, mid: int, title: str, library: str, place: str, *beside: str) -> str:
+        """Movie:MID, whose file is ROOT/LIBRARY/PLACE, with BESIDE in its folder; its path."""
+        fp = os.path.join(root, library, place)
+        self._write(os.path.dirname(fp), (os.path.basename(fp), *beside))
+        self._add(f'Movie:{mid}', _make_movie(mid, title, fp, library=library), fp)
+        return fp
+
+    def test_replacing_an_episode_trashes_it_wherever_it_lies(self):
+        """The copy there has another name in another folder: it left both."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        for force, answer in ((True, ''), (False, 'r'), (False, 'R')):
+            with self.subTest(force=force, answer=answer), tempfile.TemporaryDirectory() as root:
+                media.OBJ_BY_ID.clear()
+                media.OBJ_BY_FILEPATH.clear()
+                self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+                old = self._episode(root, 2, 'library2', 'Show/Season 1/S01E01.mkv')
+                self._write(os.path.dirname(old), ('S01E01.de.srt',))
+                slots = {'S01': {'E01': {'v1': ['Episode:2']}}}
+                with mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', {'Series:library2': slots}):
+                    result, out, err = self._mv_to_library2(root, 'Episode:1', force, answer)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Show/X [a].mkv'])
+                trashed = self._tree(os.path.join(root, 'trash'))
+                self.assertEqual(sorted(name.rpartition('.')[2] for name in trashed), ['mkv', 'srt'])
+                self.assertIn('REPLACING', out)
+                self.assertIn(f'  TRASHED    {old}\n', out)
+                self.assertIn(f'  REMOVED    {os.path.dirname(old)}  (empty)\n', out)
+                self.assertIn('  replaced: 1 item(s), 2 path(s) trashed\n', out)
+                self.assertNotIn('Episode:2', media.OBJ_BY_ID)
+                self.assertNotIn(old, self._index())
+                self.assertEqual(media.OBJ_BY_LIBRARY['library2']['Episode'], [])
+                self.assertNotIn('Episode:2', str(slots))
+
+    def test_replacing_an_episode_leaves_the_others_of_its_season(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+            self._episode(root, 2, 'library2', 'Show/Season 1/S01E01.mkv')
+            other = self._episode(root, 3, 'library2', 'Show/Season 1/S01E02.mkv', number=2, title='Second')
+            self._write(os.path.dirname(other), ('S01E02.srt', 'poster.jpg'))
+            result, out, _err = self._mv_to_library2(root, 'Episode:1', force=True)
+            self.assertEqual(result, (1, 0, 0), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), [
+                'Show/Season 1/S01E02.mkv', 'Show/Season 1/S01E02.srt', 'Show/Season 1/poster.jpg', 'Show/X [a].mkv'])
+            self.assertIn('Episode:3', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_replacing_two_copies_of_one_file_name_keeps_both_in_the_trash(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+            for eid, folder in ((2, 'A'), (3, 'B')):
+                self._episode(root, eid, 'library2', f'Show/{folder}/S01E01.mkv')
+            result, out, _err = self._mv_to_library2(root, 'Episode:1', force=True)
+            self.assertEqual(result, (1, 0, 0), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Show/X [a].mkv'])
+            self.assertEqual(len(self._tree(os.path.join(root, 'trash'))), 2)
+
+    def test_replacing_a_movie_trashes_its_own_folder_whole(self):
+        """Whatever its folder is called; a video in it Plex does not list is named."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'A', 'library1', 'A/a.mkv')
+            self._movie(root, 2, 'A', 'library2', 'A (2023)/A.mkv', 'poster.jpg', 'trailer.mkv')
+            self._movie(root, 3, 'B', 'library2', 'B/b.mkv')
+            result, out, _err = self._mv_to_library2(root, 'Movie:1', force=True)
+            self.assertEqual(result, (1, 0, 0), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['A/a.mkv', 'B/b.mkv'])
+            trashed = self._tree(os.path.join(root, 'trash'))
+            self.assertEqual(sorted(os.path.basename(name) for name in trashed), ['A.mkv', 'poster.jpg', 'trailer.mkv'])
+            self.assertIn(f"with it: {os.path.join(root, 'library2', 'A (2023)', 'trailer.mkv')}", out)
+
+    def test_replacing_a_movie_leaves_another_one_in_its_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'A', 'library1', 'A/a.mkv')
+            self._movie(root, 2, 'A', 'library2', 'Box/a.mkv', 'a.srt')
+            self._movie(root, 3, 'B', 'library2', 'Box/b.mkv', 'b.srt')
+            result, out, _err = self._mv_to_library2(root, 'Movie:1', force=True)
+            self.assertEqual(result, (1, 0, 0), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['A/a.mkv', 'Box/b.mkv', 'Box/b.srt'])
+            self.assertIn('Movie:3', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
+        """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
+        before = [self._tree(os.path.join(root, name)) for name in ('library1', 'library2')]
+        keys = list(self.mp.PLEX_Media.OBJ_BY_ID)
+        result, out, err = self._mv_to_library2(root, key, force=True)
+        self.assertEqual(result, (0, 0, 1), out)
+        self.assertEqual([self._tree(os.path.join(root, name)) for name in ('library1', 'library2')], before)
+        self.assertEqual(self._tree(os.path.join(root, 'trash')), [])
+        self.assertEqual(list(self.mp.PLEX_Media.OBJ_BY_ID), keys)
+        self.assertNotIn('REPLACING', out)
+        self.assertIn(why, err)
+
+    def test_replacing_never_trashes_another_movie_that_is_in_the_way(self):
+        """library2/A holds the duplicate, and a movie B beside it."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'A', 'library1', 'A/a.mkv')
+            self._movie(root, 2, 'A', 'library2', 'A/a.mkv')
+            self._movie(root, 3, 'B', 'library2', 'A/b.mkv')
+            self._assert_not_replaced(root, 'Movie:1', "not all of it is the duplicate's")
+
+    def test_replacing_never_trashes_the_file_being_moved(self):
+        """One file listed by both libraries."""
+        with tempfile.TemporaryDirectory() as root:
+            fp = self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+            self._add('Episode:2', _make_episode(2, 'Pilot', fp, 'Series:6', 'Show', 1, 1, library='library2'), fp)
+            self._assert_not_replaced(root, 'Episode:1', f'Episode:2 is that same file, {fp}')
+
+    def test_replacing_never_trashes_another_episode_in_the_same_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+            fp = self._episode(root, 2, 'library2', 'Show/S01E01-E02.mkv')
+            self._add('Episode:3', _make_episode(3, 'Second', fp, 'Series:6', 'Show', 1, 2, library='library2'), fp)
+            self._assert_not_replaced(root, 'Episode:1', f'{fp} is also the file of Episode:3')
+
+    def test_a_duplicate_on_a_disk_not_mounted_is_not_replaced(self):
+        """Its file is not seen, which is not the same as gone."""
+        with tempfile.TemporaryDirectory() as root:
+            self._episode(root, 1, 'library1', 'Show/X [a].mkv')
+            fp = os.path.join(root, 'elsewhere', 'Show', 'S01E01.mkv')
+            self._add('Episode:2', _make_episode(2, 'Pilot', fp, 'Series:6', 'Show', 1, 1, library='library2'), fp)
+            self._assert_not_replaced(root, 'Episode:1', f'the library folder of {fp} is not there')
 
     @staticmethod
     def _with_year(record: MediaRecord, year: object) -> MediaRecord:
@@ -18043,13 +18202,13 @@ class TestRemoteQuoting(unittest.TestCase):
         mvs = [c for c in self._op('TRASH', trash_dir=trash) if c[0] == 'mv']
         self.assertEqual(len(mvs), 1, mvs)
         self.assertEqual(mvs[0][1], self.PATH)
-        self.assertRegex(mvs[0][2], r'^' + re.escape(trash + '/') + r'\d{8}_\d{6}_file 1\.mkv$')
+        self.assertRegex(mvs[0][2], r'^' + re.escape(trash + '/') + r'\d{8}_\d{6}_\d{6}_file 1\.mkv$')
 
     def test_trash_in_home_expands_home(self):
         """`~/` becomes "$HOME"/, which the remote shell must still expand."""
         mvs = [c for c in self._op('TRASH', expands=True, trash_dir='~/.Trash') if c[0] == 'mv']
         self.assertEqual(len(mvs), 1, mvs)
-        self.assertRegex(mvs[0][2], r'^<EXPANDED:\$HOME/\.Trash/\d{8}_\d{6}_file 1\.mkv>$')
+        self.assertRegex(mvs[0][2], r'^<EXPANDED:\$HOME/\.Trash/\d{8}_\d{6}_\d{6}_file 1\.mkv>$')
 
     def test_rename(self):
         new = "it's $new `n`.mkv"
@@ -22842,7 +23001,7 @@ class TestReencodeResolve(unittest.TestCase):
         return code, out.getvalue(), errs.getvalue()
 
     def trashed(self) -> list[str]:
-        return sorted(n.split('_', 2)[-1] for n in os.listdir(self.trash))
+        return sorted(n.split('_', 3)[-1] for n in os.listdir(self.trash))
 
     # -- the swap ---------------------------------------------------------
     def test_the_encode_takes_the_name_without_the_label_and_its_siblings_follow(self):

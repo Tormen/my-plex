@@ -7159,7 +7159,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("=" * 76)
             sys.exit(0)
 
-        case 'mv' | 'move':
+        case 'mv' | 'move' | 'mv-to' | 'move-to':
             print()
             print("=" * 76)
             print("MOVE HELP  (--mv / --move / --mv-to / --move-to)   NEW in v1.6")
@@ -7230,19 +7230,23 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  as the same), an episode also by its series and number.  When a match")
             print("  exists:")
             print("  one key, no Enter:")
-            print("    [r]  replace this one (rm dst, then mv)")
+            print("    [r]  replace this one (it goes to the trash, then the move)")
             print("    [s]  skip this one")
             print("    [R]  replace ALL remaining duplicates")
             print("    [S]  skip ALL remaining duplicates")
             print("    [q]  quit: the moves done stay, no further moves (Ctrl-C too)")
             print("  --force        : auto-replace all duplicates (no prompts)")
+            print("  Replacing takes the duplicate away wherever it lies in the destination")
+            print("  library: a movie's own folder goes to the trash whole, any other video")
+            print("  with the files named after it.  What is not the duplicate's stays: when")
+            print("  that is in the way, or shares the duplicate's file (a double episode),")
+            print("  nothing is trashed, the item is not moved, and an error says why.")
             print()
             print("SIBLINGS:")
             print("  A movie in a folder of its own moves as that whole folder.  Any other")
             print("  video takes the files named after it along: foo.nfo and foo.en.srt next")
             print("  to foo.mkv, or next to 'foo [marker].mkv'.  They keep their names.  One")
-            print("  whose name is taken in the destination stays behind, and is named; when")
-            print("  the duplicate is replaced, the file there goes to the trash instead.")
+            print("  whose name is taken in the destination stays behind, and is named.")
             print()
             print("PLEX SYNC:")
             print("  After all moves, triggers lib.update() on BOTH the source and the")
@@ -11404,7 +11408,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 trash_dir = get_trash_dir(remote_host, file_path=filepath)
 
             filename = os.path.basename(filepath)
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')  # one second trashes many files of one name
             trash_filename = f"{timestamp}_{filename}"
             trash_path = f"{trash_dir}/{trash_filename}"
 
@@ -11554,7 +11558,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 trash_dir = get_trash_dir(None, file_path=filepath)
 
             filename = os.path.basename(filepath)
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')  # one second trashes many files of one name
             trash_filename = f"{timestamp}_{filename}"
             trash_path = os.path.join(trash_dir, trash_filename)
 
@@ -41091,6 +41095,150 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
     return n_restored, n_failed
 
 
+@dataclass(frozen=True)
+class Replacement:
+    """What replacing items of a library takes away before another one moves in."""
+    trash: tuple[str, ...] = ()     # files, or a movie's own folder
+    unlisted: tuple[str, ...] = ()  # videos in such a folder that Plex does not list
+    gone: tuple[str, ...] = ()      # files of the items that are not on the disk any more
+    blocked: str = ''               # why nothing of it can be done; '' = it can
+
+
+def _is_video(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS
+
+
+def _is_below(path: str, roots: set[str]) -> bool:
+    return any(path.startswith(root + '/') for root in roots)
+
+
+def _movie_wrapper(filepaths: list[str], src_root: str) -> str:
+    """The folder right below SRC_ROOT that holds all files of a movie; ''
+    when there is none: it lies at the root itself, or in several folders."""
+    if not filepaths or not filepaths[0].startswith(src_root + '/'):
+        return ''
+    name, slash, _ = filepaths[0][len(src_root) + 1:].partition('/')
+    wrapper = f"{src_root}/{name}"
+    return wrapper if slash and all(fp.startswith(wrapper + '/') for fp in filepaths) else ''
+
+
+def _place_in(dest_root: str, src_root: str, filepath: str) -> str:
+    """Where a file below SRC_ROOT comes to lie below DEST_ROOT."""
+    if filepath.startswith(src_root + '/'):
+        return os.path.join(dest_root, filepath[len(src_root) + 1:])
+    return os.path.join(dest_root, os.path.basename(filepath))
+
+
+def _own_folder(filepaths: list[str], keys: set[str], roots: set[str], remote_host: str | None) -> str:
+    """The folder that belongs to these files of the movie(s) KEYS alone, as
+    it is on the disk; '' when they have none below ROOTS.
+
+    It is the folder they share, if the cache knows no other item's file in
+    it, then every folder above that holds no video beside it."""
+    shared = os.path.commonpath([os.path.dirname(fp) for fp in filepaths])
+    if not _is_below(shared, roots):
+        return ''
+    if any(fp.startswith(shared + '/') and not keys.issuperset(held)
+           for fp, held in PLEX_Media.OBJ_BY_FILEPATH.items()):
+        return ''
+    folder, there = resolve_path(shared, remote_host, check='any')
+    if not there:
+        return ''
+    while _is_below(above := os.path.dirname(folder), roots):
+        listed, files = my_plex_file_operation('LIST_DIR', above, remote_host)
+        if not listed or any(_is_video(f) and not f.startswith(folder + '/') for f in files):
+            break
+        folder = above
+    return folder
+
+
+def _plan_replacement(dup_keys: list[str], moving: list[str], targets: list[str], roots: set[str],
+                      remote_host: str | None) -> Replacement:
+    """What to trash so that the files MOVING, which come to lie at TARGETS,
+    take the place of the items DUP_KEYS: all that is theirs, wherever it lies
+    below ROOTS (their library's folders), and nothing else.  Changes nothing."""
+    keys = set(dup_keys)
+    trash: list[str] = []
+    gone: list[str] = []
+    there: set[str] = set()
+    folders: set[str] = set()
+    for key in dup_keys:
+        obj = PLEX_Media.OBJ_BY_ID[key]
+        files = _get_all_filepaths(obj)
+        for fp in files:
+            if fp in moving:
+                return Replacement(blocked=f"{key} is that same file, {fp}")
+            others = [k for k in PLEX_Media.OBJ_BY_FILEPATH.get(fp, []) if k not in keys]
+            if others:
+                return Replacement(blocked=f"{fp} is also the file of {', '.join(others)}")
+        is_movie = (obj.get('type_str') or obj.get('type') or '').rstrip('*') == 'Movie'
+        whole = _own_folder(files, keys, roots, remote_host) if is_movie and files else ''
+        for fp in files:
+            video, exists = resolve_path(fp, remote_host)
+            if exists:
+                there.add(video)
+            else:
+                gone.append(fp)
+            own = whole or (_own_folder([fp], keys, roots, remote_host) if is_movie else '')
+            if own:
+                folders.add(own)
+                trash.append(own)
+                continue
+            if exists:
+                trash.append(video)
+            folder, folder_exists = resolve_path(os.path.dirname(fp), remote_host, check='any')
+            if not folder_exists:
+                # a disk that is not mounted hides the file, it does not remove it
+                if not any(fp.startswith(root + '/') and resolve_path(root, remote_host, check='any')[1]
+                           for root in roots):
+                    return Replacement(blocked=f"the library folder of {fp} is not there (disk not mounted?)")
+                continue
+            listed, listing = my_plex_file_operation('LIST_DIR', folder, remote_host, maxdepth=1)
+            if not listed:
+                return Replacement(blocked=f"cannot list {folder}")
+            name = os.path.basename(fp)
+            # the same name in another folder: every sidecar follows it there
+            trash.extend(sidecar for sidecar, _ in siblings_that_follow(
+                os.path.join(folder, name), '/' + name, [f for f in listing if os.path.dirname(f) == folder]))
+
+    unlisted: list[str] = []
+    for folder in sorted(folders):
+        listed, listing = my_plex_file_operation('LIST_DIR', folder, remote_host)
+        if not listed:
+            return Replacement(blocked=f"cannot list {folder}")
+        unlisted.extend(f for f in listing if _is_video(f) and f not in there)
+    trash = [p for p in dict.fromkeys(trash) if not _is_below(p, folders)]
+
+    for target in targets:
+        taken, exists = resolve_path(target, remote_host, check='any')
+        if not exists:
+            continue
+        part_of = [taken]
+        while (above := os.path.dirname(part_of[-1])) != part_of[-1]:
+            part_of.append(above)
+        if not any(differ_only_in_case(p, t) for p in part_of for t in trash):
+            return Replacement(blocked=f"there is a {taken} already, and not all of it is the duplicate's")
+    return Replacement(tuple(trash), tuple(unlisted), tuple(gone))
+
+
+def _remove_emptied_folders(folders: list[str], roots: set[str], remote_host: str | None) -> None:
+    """Remove each folder that holds no file any more, and those above it, up
+    to ROOTS, which stay.  One left with files but no video is named."""
+    for folder in dict.fromkeys(folders):
+        while _is_below(folder, roots) and resolve_path(folder, remote_host, check='any')[1]:
+            listed, files = my_plex_file_operation('LIST_DIR', folder, remote_host)
+            if not listed:
+                break
+            if files:
+                if not any(_is_video(f) for f in files):
+                    print(f"  NOT EMPTY  {folder}  ({len(files)} file(s), no video)")
+                break
+            if not my_plex_file_operation('RMDIR', folder, remote_host)[0]:
+                break
+            print(f"  REMOVED    {folder}  (empty)")
+            folder = os.path.dirname(folder)
+
+
 def _move_identity(obj: ScopeRecord) -> tuple[str, ...]:
     """What --mv-to compares to find an item in the destination library.
 
@@ -41130,7 +41278,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
          their child Episodes are what actually get moved).
       4. For each item, check for duplicates in DEST_LIB (see _move_identity).
          If duplicate found and not --force: prompt user ([r]eplace this, [s]kip,
-         [R]eplace all, [S]kip all, [q]uit).
+         [R]eplace all, [S]kip all, [q]uit).  Replacing trashes what is the
+         duplicate's, and only that, before the move (see _plan_replacement).
       5. Move each file with SSH `mv` to DEST_LIB rootpath, preserving the relative
          directory structure under the source library root.  Sibling files (.nfo, .srt
          etc., see siblings_that_follow) move alongside.
@@ -41279,7 +41428,11 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     locations_by_lib = CACHE.get('library_stats', {}).get('locations', {})
     interactive_choice = None   # 'skip-all' or 'replace-all'
     n_moved = n_skipped = n_errors = 0
+    n_replaced = 0      # items of dest_lib whose files went to the trash
+    n_trashed = 0       # the paths that did: dest_lib changed, even when a move then fails
     affected_libs = {dest_lib}
+    dest_roots: set[str] = {str(p).rstrip('/') for loc in dest_locations
+                            for p in get_alternative_paths(loc, including_path=True)}
 
     # v2.69: build {ratingKey: [playlist_title]} ONCE so per-item snapshot is O(1).
     # Cross-library moves issue NEW ratingKeys; without this map the Plex
@@ -41317,7 +41470,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             'dest_lib': dest_lib,
             'src':      src,
             'dest':     dest,
-            'status':   status,    # 'moved' / 'skipped' / 'error'
+            'status':   status,    # 'moved' / 'trashed' / 'skipped' / 'error'
             'error':    error,
         })
 
@@ -41385,21 +41538,22 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     dup_keys.append(k)
 
             action = 'move'
+            replacing = 'REPLACING'
             if dup_keys:
                 if force:
                     action = 'overwrite'
-                    print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — --force: REPLACING ({len(dup_keys)} match)")
+                    replacing = f"--force: REPLACING ({len(dup_keys)} match)"
                 elif interactive_choice == 'skip-all':
                     action = 'skip'
                 elif interactive_choice == 'replace-all':
                     action = 'overwrite'
-                    print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — replace all: REPLACING")
+                    replacing = "replace all: REPLACING"
                 else:
                     print()
                     print(f"  ⚠  DUPLICATE in '{dest_lib}': {title_disp} matches:")
                     for k in dup_keys[:5]:
-                        o = PLEX_Media.OBJ_BY_ID.get(k)
-                        print(f"      {k}   file: {o.get('file','?') if o is not None else '?'}")
+                        for dup_file in _get_all_filepaths(PLEX_Media.OBJ_BY_ID[k]) or ['?']:
+                            print(f"      {k}   file: {dup_file}")
                     if len(dup_keys) > 5:
                         print(f"      … and {len(dup_keys)-5} more")
                     try:
@@ -41421,9 +41575,10 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     elif ch == 'R':
                         interactive_choice = 'replace-all'
                         action = 'overwrite'
+                        replacing = "replace all: REPLACING"
                     else:   # q: every move so far is done already -- quit keeps them
                         print(f"\nQuit at user request. Moved so far: {n_moved}, skipped: {n_skipped}, errors: {n_errors}")
-                        if n_moved > 0 and not READ_ONLY_MODE:
+                        if (n_moved or n_trashed) and not READ_ONLY_MODE:
                             update_and_save_cache(CACHE)
                         return (n_moved, n_skipped, n_errors)
 
@@ -41450,6 +41605,23 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                 print(f"  ✗ ERROR {cache_key}: cannot resolve source rootpath for library '{src_lib}'", file=sys.stderr)
                 n_errors += 1
                 continue
+
+            src_wrapper = _movie_wrapper(filepaths, src_root) if type_str == 'Movie' else ''
+            dst_wrapper = _place_in(dest_root, src_root, src_wrapper) if src_wrapper else ''
+            replacement = Replacement()
+            if action == 'overwrite':
+                replacement = _plan_replacement(
+                    dup_keys, filepaths,
+                    [dst_wrapper] if dst_wrapper else [_place_in(dest_root, src_root, fp) for fp in filepaths],
+                    dest_roots, PLEX_DB_REMOTE_HOST)
+                if replacement.blocked:
+                    print(f"  ✗ ERROR {cache_key}: {title_disp} is not moved and its duplicate in {dest_lib} stays"
+                          f" -- {replacement.blocked}", file=sys.stderr)
+                    n_errors += 1
+                    _log_op('error', cache_key, obj, src=(filepaths[0] if filepaths else ''),
+                            error=f"not-replaced: {replacement.blocked}")
+                    continue
+                print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — {replacing}")
 
             # v2.6: Movie moves now relocate the WHOLE WRAPPER FOLDER (the first
             # directory under the library rootpath that contains the video).
@@ -41508,84 +41680,59 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     except OSError as _e:
                         print(f"  ⚠ state-snapshot {cache_key}: {_e}")
 
-            if type_str == 'Movie' and filepaths:
-                # Compute wrapper = first path component under src_root.
-                first_fp = filepaths[0]
-                try:
-                    rel = os.path.relpath(first_fp, src_root)
-                except (ValueError, TypeError):
-                    rel = os.path.basename(first_fp)
-                if rel.startswith('..') or '/' not in rel:
-                    # Video sits at the library root (no wrapper dir) — fall
-                    # through to the per-file move path below.
-                    pass
-                else:
-                    wrapper_name = rel.split('/', 1)[0]
-                    src_wrapper = os.path.join(src_root, wrapper_name)
-                    dst_wrapper = os.path.join(dest_root, wrapper_name)
-                    # All filepaths for this movie SHOULD live under the same
-                    # wrapper.  If a multi-version movie has parts in DIFFERENT
-                    # wrappers, fall back to per-file move.
-                    same_wrapper = all(fp.startswith(src_wrapper + '/') for fp in filepaths)
-                    if same_wrapper:
-                        if action == 'overwrite':
-                            exists, _ = my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)
-                            if exists:
-                                # TRASH, not a recursive remove: this wrapper holds
-                                # the media, subtitles and sidecars of whatever was
-                                # there before, and an overwrite is not a reason to
-                                # make that unrecoverable.
-                                trashed, _ = my_plex_file_operation('TRASH', dst_wrapper, PLEX_DB_REMOTE_HOST)
-                                if not trashed:
-                                    print(f"  ✗ ERROR overwrite: failed to trash existing wrapper {dst_wrapper}", file=sys.stderr)
-                                    item_failed = True
-                        if not item_failed:
-                            # mkdir -p the dest_root on the Plex host (the wrapper itself
-                            # will be created by mv since the source IS the wrapper).
-                            if PLEX_DB_REMOTE_HOST:
-                                esc_dst_root = shlex.quote(dest_root)
-                                mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
-                                r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
-                                if r.returncode != 0:
-                                    print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
-                                    item_failed = True
-                            if not item_failed:
-                                ok, actual = my_plex_file_operation('MOVE', src_wrapper, PLEX_DB_REMOTE_HOST, dest_path=dst_wrapper)
-                                if ok:
-                                    print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})  [WHOLE WRAPPER]")
-                                    print(f"          {src_wrapper}/")
-                                    print(f"       →  {actual or dst_wrapper}/")
-                                    # Track moved paths for cache invalidation: each
-                                    # original filepath has a new path inside the moved wrapper.
-                                    for fp in filepaths:
-                                        new_fp = (actual or dst_wrapper) + fp[len(src_wrapper):]
-                                        moved_filepaths.append((fp, new_fp))
-                                    moved_as_wrapper = True
-                                else:
-                                    print(f"  ✗ ERROR wrapper move: {src_wrapper} → {dst_wrapper}", file=sys.stderr)
-                                    item_failed = True
+            item_trashed: list[str] = []
+            for path in replacement.trash:
+                trashed, trash_path = my_plex_file_operation('TRASH', path, PLEX_DB_REMOTE_HOST)
+                if not trashed:
+                    print(f"  ✗ ERROR replace: failed to trash {path}", file=sys.stderr)
+                    item_failed = True
+                    break
+                n_trashed += 1
+                item_trashed.append(path)
+                print(f"  TRASHED    {path}")
+                print(f"       →  {trash_path}")
+                _log_op('trashed', ','.join(dup_keys), PLEX_Media.OBJ_BY_ID[dup_keys[0]], path, str(trash_path))
+            if action == 'overwrite' and not item_failed:
+                for path in replacement.unlisted:
+                    print(f"          with it: {path}  (a video Plex does not list)")
+                for path in replacement.gone:
+                    print(f"  GONE       {path}  (was not on the disk any more)")
+                for key in dup_keys:
+                    PLEX_Media._drop_from_cache(key)
+                n_replaced += len(dup_keys)
+
+            if src_wrapper and not item_failed:
+                # mkdir -p the dest_root on the Plex host (the wrapper itself
+                # will be created by mv since the source IS the wrapper).
+                if PLEX_DB_REMOTE_HOST:
+                    esc_dst_root = shlex.quote(dest_root)
+                    mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
+                    r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
+                    if r.returncode != 0:
+                        print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
+                        item_failed = True
+                if not item_failed:
+                    ok, actual = my_plex_file_operation('MOVE', src_wrapper, PLEX_DB_REMOTE_HOST, dest_path=dst_wrapper)
+                    if ok:
+                        print(f"  ✓ MOVE  {cache_key}  ({type_str}, {src_lib} → {dest_lib})  [WHOLE WRAPPER]")
+                        print(f"          {src_wrapper}/")
+                        print(f"       →  {actual or dst_wrapper}/")
+                        # Track moved paths for cache invalidation: each
+                        # original filepath has a new path inside the moved wrapper.
+                        for fp in filepaths:
+                            new_fp = (actual or dst_wrapper) + fp[len(src_wrapper):]
+                            moved_filepaths.append((fp, new_fp))
+                        moved_as_wrapper = True
+                    else:
+                        print(f"  ✗ ERROR wrapper move: {src_wrapper} → {dst_wrapper}", file=sys.stderr)
+                        item_failed = True
 
             # Per-file path (Episodes, and Movies that didn't qualify for wrapper-move:
             # bare files at library root OR multi-wrapper multi-version).
             if not moved_as_wrapper and not item_failed:
                 for fp in filepaths:
-                    try:
-                        rel_path = os.path.relpath(fp, src_root)
-                    except (ValueError, TypeError):
-                        rel_path = os.path.basename(fp)
-                    if rel_path.startswith('..'):
-                        rel_path = os.path.basename(fp)
-                    new_path = os.path.join(dest_root, rel_path)
+                    new_path = _place_in(dest_root, src_root, fp)
                     new_dir = os.path.dirname(new_path)
-
-                    if action == 'overwrite':
-                        exists, _ = my_plex_file_operation('CHECK', new_path, PLEX_DB_REMOTE_HOST)
-                        if exists:
-                            trashed, _ = my_plex_file_operation('TRASH', new_path, PLEX_DB_REMOTE_HOST)
-                            if not trashed:
-                                print(f"  ✗ ERROR overwrite: failed to trash existing {new_path}", file=sys.stderr)
-                                item_failed = True
-                                break
 
                     # mkdir -p the destination directory on the Plex host
                     if PLEX_DB_REMOTE_HOST:
@@ -41621,11 +41768,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     for sib, sib_name in siblings_that_follow(fp, actual_new, listing if okls and listing else []):
                         sib_new = os.path.join(os.path.dirname(actual_new), sib_name)
                         exists, _ = my_plex_file_operation('CHECK', sib_new, PLEX_DB_REMOTE_HOST)
-                        if exists and action != 'overwrite':
+                        if exists:
                             print(f"          ! sibling stays: {sib} -- {sib_new} is there already")
-                            continue
-                        if exists and not my_plex_file_operation('TRASH', sib_new, PLEX_DB_REMOTE_HOST)[0]:
-                            print(f"          ! sibling stays: {sib} -- failed to trash existing {sib_new}")
                             continue
                         ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
                         if ok_sib:
@@ -41638,7 +41782,10 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             if item_failed:
                 n_errors += 1
                 _log_op('error', cache_key, obj, src=(filepaths[0] if filepaths else ''), error='move-failed')
+                if item_trashed:
+                    print(f"    what was TRASHED above stays in the trash: {title_disp} is not in its place", file=sys.stderr)
                 continue
+            _remove_emptied_folders([os.path.dirname(p) for p in item_trashed], dest_roots, PLEX_DB_REMOTE_HOST)
 
             # ----- Cache update (cross-library: Plex will assign new ID after scan) -----
             # Mirrors the existing precedent at line ~6017 for cross-library moves.
@@ -41675,7 +41822,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     print(f"  ⚠ state-file update failed: {_e}")
 
         # ----- Trigger Plex library scans -----
-        if n_moved > 0:
+        if n_moved or n_trashed:
             print()
             print(f"Triggering Plex library scans on: {', '.join(sorted(affected_libs))}")
             try:
@@ -41699,6 +41846,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
         print("=" * 76)
         print(f"SUMMARY  --mv  →  {dest_lib}")
         print(f"  moved   : {n_moved} item(s)")
+        if n_replaced:
+            print(f"  replaced: {n_replaced} item(s), {n_trashed} path(s) trashed")
         print(f"  skipped : {n_skipped}")
         print(f"  errors  : {n_errors}")
         # v2.69: per CACHE INTEGRITY rule — refresh my-plex cache in-process
@@ -41707,7 +41856,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
         # changes), so an incremental --update-cache picks up the new entries
         # AND adopts the new keys.  update_cache_for_library delegates to
         # subprocess `my-plex --update-cache` + pickle reload (per 3a446fb).
-        if n_moved > 0 and not dry_run and not READ_ONLY_MODE:
+        if (n_moved or n_trashed) and not dry_run and not READ_ONLY_MODE:
             print()
             print(f"  refreshing cache (delegates to --update-cache; new Plex IDs adopted)…")
             update_cache_for_library(None)
