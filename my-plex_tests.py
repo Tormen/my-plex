@@ -22024,6 +22024,220 @@ class TestBadStructureResolve(unittest.TestCase):
         self.assertIn('Movie:2  b.movie', out.getvalue(), out.getvalue())
 
 
+class TestSidecarsGoWithTheirVideo(unittest.TestCase):
+    """What --sort-new and the wrap of --bad-structure --resolve take along
+    with a video, on real files: the subtitle or .nfo named after it, and
+    never another video.
+
+    The reason it exists: both matched '<stem>.*'.  'X.srt' stayed behind when
+    'X [a].mkv' got its folder, and 'Film.mkv' took the other film
+    'Film.cut.mkv' into its own.
+
+    Every command meant for the server runs in a real shell: the ssh here is a
+    stub that joins its arguments and hands them to sh, as sshd does."""
+
+    def setUp(self):
+        from unittest import mock
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix='my-plex-sidecars-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.lib = os.path.join(self.dir, "it's a library")
+        os.mkdir(self.lib)
+        stub = os.path.join(self.dir, 'ssh')
+        with open(stub, 'w') as f:
+            f.write('#!/bin/dash\nshift\nexec /bin/sh -c "$*"\n')
+        os.chmod(stub, 0o755)
+        library = mock.MagicMock(locations=[self.lib])
+
+        def ssh_args(*_a: object, **_k: object) -> list[str]:
+            return [stub, 'fixture-server']
+
+        def nothing(*_a: object, **_k: object) -> None:
+            return None
+
+        stand_ins: list[tuple[object, str, object]] = [
+            (self.mp, '_ssh_args', ssh_args),
+            (self.mp, 'PLEX_DB_REMOTE_HOST', ''),
+            (self.mp, '_write_resolve_log', nothing),
+            (self.mp, 'update_and_save_cache', nothing),
+            (self.mp, '_trigger_plex_scan_and_refresh_cache', nothing),
+            (self.mp, '_sort_new_movies', nothing),
+            (self.mp, 'SORT_NEW_SCAN_LOCATIONS', ['.']),
+            (self.mp, '_SORT_NEW_LOCATIONS_COMPILED', None),
+            (self.mp, 'CACHE', {'library_stats': {'locations': {'library1': [self.lib]}}}),
+            (self.mp.PLEX_Library, 'OBJ_DICT', {'library1': library}),
+            (self.mp.PLEX_Library, 'OBJ_DICT_SUPPORTED', {'library1': library}),
+            (self.mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Movie'}),
+            (self.mp.PLEX_Media, 'OBJ_BY_ID', {}),
+            (self.mp.PLEX_Media, 'OBJ_BY_FILEPATH', {}),
+            (self.mp.PLEX_Media, 'OBJ_BY_LIBRARY', {}),
+            (self.mp.PLEX_Media, 'OBJ_BY_SERIES_EPISODES', {})]
+        for owner, name, value in stand_ins:
+            patcher = mock.patch.object(owner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _write(self, *names: str) -> None:
+        """Files in the library, each holding its own name: a file that took
+        another's place shows."""
+        for name in names:
+            path = os.path.join(self.lib, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.write(name)
+
+    def _tree(self) -> dict[str, str]:
+        """Each file of the library: its path and what it holds."""
+        found: dict[str, str] = {}
+        for folder, _dirs, names in os.walk(self.lib):
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path) as f:
+                    found[os.path.relpath(path, self.lib)] = f.read()
+        return found
+
+    def _sort_new(self, target: str = 'library1', *, dry_run: bool = False) -> str:
+        from unittest import mock
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            cmd_sort_new(mock.MagicMock(redo=False, yes=True, force=False), dry_run=dry_run, target=target)
+        return said.getvalue()
+
+    def _wrap(self, films: dict[str, list[str]], *, dry_run: bool = False) -> str:
+        """--bad-structure --resolve of FILMS, key -> the names of its versions."""
+        from unittest import mock
+        self.mp.PLEX_Media.OBJ_BY_ID = {
+            key: {'type': 'Movie', 'title': key, 'library': 'library1',
+                  'files': {f'v{n}': {'filepath': os.path.join(self.lib, name)} for n, name in enumerate(names)}}
+            for key, names in films.items()}
+        plex, _scans = _watching_plex(watches_the_disk=True)
+        said = io.StringIO()
+        with mock.patch.object(self.mp, 'ensure_plex_api', plex), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            self.mp.cmd_bad_structure_resolve(scope=None, auto=True, dry_run=dry_run, yes=True)
+        return said.getvalue()
+
+    # -- --sort-new, a movie without a folder
+
+    def test_sort_new_takes_the_subtitle_named_without_the_marker(self):
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                self.mp.PLEX_DB_REMOTE_HOST = host
+                self._write('X [a].mkv', 'X.srt', 'X [a].nfo')
+                said = self._sort_new()
+                self.assertEqual(self._tree(), {'x.[a]/X [a].mkv': 'X [a].mkv', 'x.[a]/X.srt': 'X.srt',
+                                                'x.[a]/X [a].nfo': 'X [a].nfo'}, said)
+                self.assertIn('      + sidecar: X.srt\n', said)
+                shutil.rmtree(os.path.join(self.lib, 'x.[a]'))
+
+    def test_sort_new_gives_another_video_a_folder_of_its_own(self):
+        self._write('Film.mkv', 'Film.de.srt', 'Film.cut.mkv', 'Film.cut.srt')
+        said = self._sort_new()
+        self.assertEqual(self._tree(), {
+            'film/Film.mkv': 'Film.mkv', 'film/Film.de.srt': 'Film.de.srt',
+            'film.cut/Film.cut.mkv': 'Film.cut.mkv', 'film.cut/Film.cut.srt': 'Film.cut.srt'}, said)
+        self.assertIn('2 movies sorted, 0 failed', said)
+
+    def test_sort_new_gives_a_subtitle_of_two_versions_to_one_and_says_which(self):
+        self._write('X [a].mkv', 'X [b].mkv', 'X.srt')
+        planned = self._sort_new(dry_run=True)
+        self.assertEqual(planned.count('mv X.srt'), 1, planned)
+        self.assertIn('mv X.srt → x.[a]/X.srt', planned)
+        said = self._sort_new()
+        self.assertEqual(self._tree(), {'x.[a]/X [a].mkv': 'X [a].mkv', 'x.[a]/X.srt': 'X.srt',
+                                        'x.[b]/X [b].mkv': 'X [b].mkv'}, said)
+        self.assertIn('    X [a].mkv → x.[a]/ (2 file(s))\n      + sidecar: X.srt\n', said)
+        self.assertIn('    X [b].mkv → x.[b]/ (1 file(s))\n', said)
+
+    def test_sort_new_leaves_a_subtitle_whose_name_is_taken(self):
+        """The folder is there from an earlier run and has an X.srt: that one
+        is kept, and the new one goes with no other version instead."""
+        self._write('X [a].mkv', 'X [b].mkv', 'X.srt')
+        os.mkdir(os.path.join(self.lib, 'x.[a]'))
+        with open(os.path.join(self.lib, 'x.[a]', 'X.srt'), 'w') as f:
+            f.write('the first one')
+        said = self._sort_new()
+        self.assertEqual(self._tree(), {'x.[a]/X [a].mkv': 'X [a].mkv', 'x.[a]/X.srt': 'the first one',
+                                        'x.[b]/X [b].mkv': 'X [b].mkv', 'X.srt': 'X.srt'}, said)
+        self.assertIn(f'sidecar stays: {self.lib}/X.srt -- {self.lib}/x.[a]/X.srt is there already', said)
+
+    # -- --sort-new, an episode
+
+    def _series(self, *names: str) -> None:
+        self._write(*(f'tagesschau/{name}' for name in names))
+        self.mp.PLEX_Library.OBJ_DICT_TYPE = {'library1': 'Series'}
+        self.mp.PLEX_Media.OBJ_BY_ID = {
+            'Series:1': {'type': 'Series', 'type_str': 'Series', 'id': 1, 'title': 'Tagesschau',
+                         'library': 'library1', 'file': os.path.join(self.lib, 'tagesschau')}}
+        self.mp.PLEX_Media.OBJ_BY_LIBRARY = {'library1': {'Series': ['Series:1']}}
+        self.mp.PLEX_Media.OBJ_BY_SERIES_EPISODES = {'Series:1': {}}
+        self.mp.OFFLINE, offline = True, self.mp.OFFLINE
+        self.addCleanup(setattr, self.mp, 'OFFLINE', offline)
+
+    def test_sort_new_of_an_episode_takes_its_subtitle_and_no_other_video(self):
+        self._series('X S01E02 [a].mkv', 'X S01E02.srt', 'X S01E03.mkv', 'X S01E03.cut.mkv')
+        said = self._sort_new('Series:1')
+        holds = {text.removeprefix('tagesschau/'): path for path, text in self._tree().items()}
+        self.assertEqual(os.path.dirname(holds['X S01E02.srt']), os.path.dirname(holds['X S01E02 [a].mkv']), said)
+        self.assertNotEqual(os.path.dirname(holds['X S01E02.srt']), 'tagesschau', said)
+        self.assertNotIn('+ sidecar: X S01E03.cut.mkv', said)
+        self.assertEqual(len(holds), 4, said)
+
+    def test_sort_new_of_an_episode_keeps_both_of_its_subtitles(self):
+        """'X S01E02.srt' and 'X S01E02 [a].srt' beside 'X S01E02 [a].mkv'
+        would get one name: the second stays, and is named."""
+        self._series('X S01E02 [a].mkv', 'X S01E02 [a].srt', 'X S01E02.srt')
+        said = self._sort_new('Series:1')
+        self.assertEqual(sorted(self._tree().values()), [
+            'tagesschau/X S01E02 [a].mkv', 'tagesschau/X S01E02 [a].srt', 'tagesschau/X S01E02.srt'], said)
+        self.assertIn(f'sidecar stays: {self.lib}/tagesschau/X S01E02.srt -- ', said)
+
+    # -- the wrap of --bad-structure --resolve
+
+    def test_the_wrap_takes_the_subtitle_named_without_the_marker(self):
+        self._write('X [a].mkv', 'X.srt')
+        said = self._wrap({'Movie:1': ['X [a].mkv']})
+        self.assertEqual(self._tree(), {'X [a]/X [a].mkv': 'X [a].mkv', 'X [a]/X.srt': 'X.srt'}, said)
+        self.assertIn('      + sibling: X.srt\n', said)
+
+    def test_the_wrap_leaves_another_video_where_it_is(self):
+        self._write('Film.mkv', 'Film.de.srt', 'Film.cut.mkv', 'Film.cut.srt')
+        said = self._wrap({'Movie:1': ['Film.mkv']})
+        self.assertEqual(self._tree(), {'Film/Film.mkv': 'Film.mkv', 'Film/Film.de.srt': 'Film.de.srt',
+                                        'Film.cut.mkv': 'Film.cut.mkv', 'Film.cut.srt': 'Film.cut.srt'}, said)
+
+    def test_the_wrap_gives_a_subtitle_of_two_versions_to_one_and_says_which(self):
+        self._write('X [a].mkv', 'X [b].mkv', 'X.srt')
+        films = {'Movie:1': ['X [a].mkv'], 'Movie:2': ['X [b].mkv']}
+        planned = self._wrap(films, dry_run=True)
+        self.assertEqual(planned.count('+ sibling: X.srt'), 1, planned)
+        said = self._wrap(films)
+        self.assertEqual(self._tree(), {'X [a]/X [a].mkv': 'X [a].mkv', 'X [a]/X.srt': 'X.srt',
+                                        'X [b]/X [b].mkv': 'X [b].mkv'}, said)
+        self.assertIn(f'  ✓ Movie:1: wrapped → {self.lib}/X [a]/X [a].mkv\n      + sibling: X.srt\n', said)
+
+    def test_the_wrap_puts_both_files_of_one_movie_into_one_folder(self):
+        self._write('Film.avi', 'Film.mkv', 'Film.srt')
+        said = self._wrap({'Movie:1': ['Film.avi', 'Film.mkv']})
+        self.assertEqual(self._tree(), {'Film/Film.avi': 'Film.avi', 'Film/Film.mkv': 'Film.mkv',
+                                        'Film/Film.srt': 'Film.srt'}, said)
+        self.assertEqual(said.count('✓ Movie:1: wrapped'), 2, said)
+
+    def test_the_wrap_never_puts_two_movies_into_one_folder(self):
+        self._write('Film.avi', 'Film.mkv')
+        said = self._wrap({'Movie:1': ['Film.avi'], 'Movie:2': ['Film.mkv']})
+        self.assertEqual(self._tree(), {'Film/Film.avi': 'Film.avi', 'Film.mkv': 'Film.mkv'}, said)
+        self.assertIn('✗ Movie:2: wrap failed — wrapper already exists:', said)
+
+    def test_a_folder_that_cannot_be_listed_wraps_nothing(self):
+        self._write('X.mkv')
+        self.assertNotIn('NOT CHECKED', self._wrap({'Movie:1': ['X.mkv']}, dry_run=True))
+        shutil.rmtree(self.lib)
+        said = self._wrap({'Movie:1': ['X.mkv']})
+        self.assertIn(f'1 bare Movie(s) NOT CHECKED: find in {self.lib} failed', said)
+        self.assertNotIn('Auto-wrap queue', said)
+
+
 class TestLegacyInlineBlock(unittest.TestCase):
     """What survived the inline `[TEST N]` block, removed 2026-11-08.
 
@@ -24209,6 +24423,7 @@ _UNITTEST_SCOPES = {
     'run-tests':          [TestRunTestsTAP, TestSuiteRunList, TestDeployedCopyWithItsSuite],
     'launcher':           [TestLauncherAndModules],
     'rename-taken':       [TestRenameKeepsWhatIsThere],
+    'sidecars':           [TestSidecarsGoWithTheirVideo],
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
     'typing-bugs':        [TestStrictTypingBugs],

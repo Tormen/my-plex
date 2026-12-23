@@ -5919,7 +5919,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("      - on-disk video file already exists at the target level")
             print("      - filename collision when promoting siblings")
             print("    Bare Movies at the library root: wrapped into <library_root>/<stem>/")
-            print("    (bails when that dir exists).")
+            print("    with their siblings, 'X.srt' beside 'X [marker].mkv' included")
+            print("    (bails when that dir exists).  Another video ('Film.cut.mkv' beside")
+            print("    'Film.mkv') is no sibling; a sibling of two versions goes with one.")
             print("    Episodes, by the dir the file sits in:")
             print("      - a season dir (S1, S01, Season 1; [tags] ignored) too deep:")
             print("        that whole dir moves up to <series>/S<NN> (Specials for season 0),")
@@ -6597,6 +6599,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    → Wrap it in a per-movie subdir <stem-lowercased-dots>/ in the SAME")
             print("      location.  Sidecars follow.  After that, SORT_NEW_MOVIE_ROUTES may")
             print("      route the wrapped movie to a destination library by language / filter.")
+            print()
+            print("  A sidecar is a file named after the video: 'X.srt' beside 'X [marker].mkv'")
+            print("  included, another video ('Film.cut.mkv' beside 'Film.mkv') never.  One that")
+            print("  fits two versions of a video goes with one of them, and the output says which.")
+            print("  One whose name is taken at the destination stays where it is, and is named.")
             print()
             print("  Special episodes (XXL, Promi, Spezial, Special, Behind the Scenes,")
             print("  BBC Visits, Featurette, Bonus, Extras, Deleted Scene, Making Of,")
@@ -15262,6 +15269,24 @@ def _bad_structure_probe(label: str, what: str, script: str, remote_host: str | 
     return proc.stdout or ''
 
 
+@dataclass(frozen=True)
+class _BareMovieWrap:
+    """One bare Movie file at a library root, to go into the folder WRAPPER."""
+    key: str
+    obj: MediaRecord
+    filepath: str
+    wrapper: str
+    siblings: tuple[str, ...]   # full paths, those siblings_that_follow() names
+
+
+@dataclass(frozen=True)
+class _WrapResult:
+    """What became of one _BareMovieWrap: OK says the video itself moved."""
+    ok: bool
+    reason: str = ''
+    moved_siblings: tuple[str, ...] = ()
+
+
 def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool = False,
                               dry_run: bool = False, yes: bool = False) -> None:
     """v2.38: --bad-structure --resolve — flatten nested wrappers.
@@ -15272,7 +15297,8 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
       - Movie one level too deep, wrapper with NO other indexed movie and
         NO other on-disk video: move the deeper dir's entries up to the
         wrapper, remove the emptied dir.
-      - bare Movie: wrap it into <library_root>/<stem>/.
+      - bare Movie: wrap it into <library_root>/<stem>/, with the siblings
+        that siblings_that_follow() names.
       - Episode whose own dir is a season dir: move that dir up to
         <series>/SNN (Specials for season 0) when that is absent.
       - Episode one level below <series>/<season>/: flatten into it.
@@ -15527,7 +15553,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
 
     # v2.46: too-shallow Movies — wrap candidates.  Conflict if target wrapper
     # already exists; otherwise queued for auto-wrap.
-    plan_wrap: list[tuple[str, MediaRecord, str, str]] = []  # (key, obj, filepath, target_wrapper)
+    plan_wrap: list[_BareMovieWrap] = []
     if candidates_shallow:
         # Detect dest-exists conflicts (multi-key SSH stat in one call).
         targets = sorted({tw for (_k, _o, _fp, _lr, tw) in candidates_shallow})
@@ -15545,21 +15571,41 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
         for line in (found or '').splitlines():
             if line.startswith('EXISTS|'):
                 existing.add(line[len('EXISTS|'):])
+        to_wrap: list[tuple[str, MediaRecord, str, str]] = []   # (key, obj, filepath, target_wrapper)
         for key, obj, filepath, _lr, target_wrapper in candidates_shallow:
             if target_wrapper in existing:
                 plan_conflict.append((key, obj, filepath, target_wrapper, '',
                                       [f"target wrapper {target_wrapper} already exists — manual review"],
                                       'wrap-target-exists'))
             else:
-                plan_wrap.append((key, obj, filepath, target_wrapper))
+                to_wrap.append((key, obj, filepath, target_wrapper))
+        listing: list[str] = []
+        if to_wrap:
+            parents = sorted({_os.path.dirname(fp) for (_k, _o, fp, _tw) in to_wrap})
+            found = _bad_structure_probe(f'{len(to_wrap)} bare Movie(s)', f'find in {", ".join(parents)}',
+                                         "\n".join(f"find -H {_shlex.quote(p)} -maxdepth 1 ! -type d || exit 1"
+                                                   for p in parents),
+                                         PLEX_DB_REMOTE_HOST, timeout=120)
+            if found is None:
+                not_checked.extend(k for (k, _o, _fp, _tw) in to_wrap)
+                to_wrap = []
+            listing = (found or '').splitlines()
+        for key, obj, filepath, target_wrapper in to_wrap:
+            siblings = tuple(sib for sib, _name in siblings_that_follow(
+                filepath, _os.path.join(target_wrapper, _os.path.basename(filepath)), listing))
+            # 'X.srt' beside 'X [a].mkv' and 'X [b].mkv' goes with the first only.
+            listing = [f for f in listing if f not in siblings]
+            plan_wrap.append(_BareMovieWrap(key, obj, filepath, target_wrapper, siblings))
 
     if plan_wrap:
         print(f"--- Auto-wrap queue (bare Movies — mkdir wrapper + mv file into it) "
               f"({len(plan_wrap)} item(s)) ---")
-        for key, obj, filepath, target_wrapper in plan_wrap:
-            print(f"  {key}  {(obj.get('title') or '?')[:50]}")
-            print(f"      file:   {filepath}")
-            print(f"      wrap →  {target_wrapper}/")
+        for wrap in plan_wrap:
+            print(f"  {wrap.key}  {(wrap.obj.get('title') or '?')[:50]}")
+            print(f"      file:   {wrap.filepath}")
+            print(f"      wrap →  {wrap.wrapper}/")
+            for sib in wrap.siblings:
+                print(f"      + sibling: {_os.path.basename(sib)}")
         print()
 
     if not_checked:
@@ -15596,19 +15642,21 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
 
     # v2.46: wrap bare Movies — one batched SSH call.
     if plan_wrap:
-        wrap_moves = [(fp, tw) for (_k, _o, fp, tw) in plan_wrap]
-        print(f">>> Batched wrap: {len(wrap_moves)} bare Movie(s) in one SSH session…")
-        wrap_results = _bad_structure_wrap_batch(wrap_moves)
-        for i, (key, obj, filepath, target_wrapper) in enumerate(plan_wrap):
-            ok, reason = wrap_results.get(i, (False, 'no result'))
-            if ok:
+        print(f">>> Batched wrap: {len(plan_wrap)} bare Movie(s) in one SSH session…")
+        for wrap, result in zip(plan_wrap, _bad_structure_wrap_batch(plan_wrap)):
+            if result.ok:
                 flattened += 1
-                new_fp = f'{target_wrapper}/{_os.path.basename(filepath)}'
-                _bad_structure_update_cache(key, filepath, new_fp, folders)
-                print(f"  ✓ {key}: wrapped → {new_fp}")
+                new_fp = f'{wrap.wrapper}/{_os.path.basename(wrap.filepath)}'
+                _bad_structure_update_cache(wrap.key, wrap.filepath, new_fp, folders)
+                print(f"  ✓ {wrap.key}: wrapped → {new_fp}")
+                for sib in wrap.siblings:
+                    if sib in result.moved_siblings:
+                        print(f"      + sibling: {_os.path.basename(sib)}")
+                    else:
+                        print(f"      ! sibling stays: {sib} -- its mv failed")
             else:
                 failed += 1
-                print(f"  ✗ {key}: wrap failed — {reason}")
+                print(f"  ✗ {wrap.key}: wrap failed — {result.reason}")
 
     # v2.42: batch Movie + Episode flattens — one SSH session for all moves.
     # v2.48: dedupe by src_dir.  Multiple Episodes can share the same
@@ -15915,75 +15963,57 @@ def _bad_structure_flatten_block(i: int, src_q: str, dst_q: str) -> str:
     )
 
 
-def _bad_structure_wrap_batch(moves: list[tuple[str, str]]) -> dict[int, tuple[bool, str]]:
-    """v2.46: batched wrap — for each (bare_filepath, wrapper_dir) pair,
-    `mkdir wrapper_dir && mv bare_filepath wrapper_dir/`, plus any sibling
-    files (same basename-stem, e.g. .nfo / .srt / .jpg / artwork) get
-    pulled into the same wrapper.
+def _bad_structure_wrap_batch(wraps: list[_BareMovieWrap]) -> list[_WrapResult]:
+    """Make each wrap's folder and move its video into it, then its siblings,
+    in one ssh session; the result of each wrap, in the order given.
 
-    Bails when:
-      - wrapper_dir already exists (manual review — could be a different
-        movie with the same name).
-      - the move itself fails.
+    A folder that is there already is refused: it could be another movie of
+    that name.  Only a second version of one Movie ('Film.avi' beside
+    'Film.mkv') joins the folder this very run made for the first.
 
-    Always SSHes to PLEX_DB_REMOTE_HOST.  Returns {idx: (ok, reason)}.
-    """
-    import shlex as _shlex, subprocess as _sp, os as _os
-    results: dict[int, tuple[bool, str]] = {}
-    if not moves:
-        return results
+    Always SSHes to PLEX_DB_REMOTE_HOST."""
+    import shlex as _shlex, subprocess as _sp
+    if not wraps:
+        return []
     blocks: list[str] = []
-    for i, (bare_fp, wrapper_dir) in enumerate(moves):
-        if not bare_fp or not wrapper_dir:
-            results[i] = (False, "invalid filepath / wrapper")
-            continue
-        _bare_q = _shlex.quote(bare_fp)
-        wrap_q = _shlex.quote(wrapper_dir)
-        parent_q = _shlex.quote(_os.path.dirname(bare_fp))
-        bare_base = _os.path.basename(bare_fp)
-        stem = _os.path.splitext(bare_base)[0]
-        bare_base_q = _shlex.quote(bare_base)
-        stem_q = _shlex.quote(stem)
-        # In bash: cd parent; mkdir wrapper; mv bare + every sibling whose
-        # name starts with "<stem>." into the wrapper.
+    made_by: dict[tuple[str, str], int] = {}   # (key, wrapper) -> the wrap that makes the folder
+    for i, wrap in enumerate(wraps):
+        wrap_q = _shlex.quote(wrap.wrapper)
+        maker = made_by.setdefault((wrap.key, wrap.wrapper), i)
+        if maker == i:
+            blocks.append(
+                f"made_{i}=no\n"
+                f"if [ -e {wrap_q} ] || [ -L {wrap_q} ]; then echo 'FAIL|{i}|wrapper already exists:' {wrap_q}\n"
+                f"elif mkdir -- {wrap_q}; then made_{i}=yes\n"
+                f"else echo 'FAIL|{i}|mkdir wrapper failed'; fi")
         blocks.append(
-            f"(\n"
-            f"_IDX={i}\n"
-            f"if [ -e {wrap_q} ] || [ -L {wrap_q} ]; then echo \"FAIL|{i}|wrapper already exists:\" {wrap_q}; exit 0; fi\n"
-            f"cd {parent_q} 2>/dev/null || {{ echo \"FAIL|{i}|cd parent failed\"; exit 0; }}\n"
-            f"mkdir -- {wrap_q} || {{ echo \"FAIL|{i}|mkdir wrapper failed\"; exit 0; }}\n"
-            f"mv -- {bare_base_q} {wrap_q}/ || {{ echo \"FAIL|{i}|mv main file failed\"; exit 0; }}\n"
-            # Sibling sweep: files whose name is `<stem>.<anything>` (excluding
-            # the bare file itself, already moved).  Glob expanded by bash;
-            # nullglob ensures no error if no siblings.
-            f"shopt -s nullglob 2>/dev/null || true\n"
-            f"for _s in {stem_q}.*; do\n"
-            f"  [ -e \"$_s\" ] || [ -L \"$_s\" ] || continue\n"
-            f"  [ -d \"$_s\" ] && continue\n"  # don't pull in entire same-stem-prefixed dirs
-            f"  mv -- \"$_s\" {wrap_q}/ || echo \"WARN|{i}|sibling mv failed: $_s\" >&2\n"
-            f"done\n"
-            f"echo \"OK|{i}\"\n"
-            f")"
-        )
-    script = "\n".join(blocks)
+            f"if [ \"$made_{maker}\" = yes ]; then\n"
+            f"  if mv -- {_shlex.quote(wrap.filepath)} {wrap_q}/; then\n"
+            f"    echo 'OK|{i}'\n"
+            + ''.join(f"    if mv -- {_shlex.quote(sib)} {wrap_q}/; then echo 'SIBLING|{i}|{n}'; fi\n"
+                      for n, sib in enumerate(wrap.siblings))
+            + f"  else echo 'FAIL|{i}|mv main file failed'; fi\n"
+            + (f"else echo 'FAIL|{i}|the wrapper of its other version was not made'\n" if maker != i else '')
+            + "fi")
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
+    proc = _sp.run(argv, input="\n".join(blocks) + "\n", capture_output=True, text=True, start_new_session=True)
+    moved: set[int] = set()
+    moved_siblings: dict[int, list[str]] = {}
+    failed: dict[int, str] = {}
     for line in (proc.stdout or '').splitlines():
-        line = line.strip()
-        if not line: continue
-        parts = line.split('|', 2)
-        if parts[0] == 'OK':
-            try: results[int(parts[1])] = (True, '')
-            except (ValueError, IndexError): pass
-        elif parts[0] == 'FAIL':
-            try:
-                idx = int(parts[1])
-                results[idx] = (False, parts[2] if len(parts) > 2 else '(no reason)')
-            except (ValueError, IndexError): pass
-    for i, _ in enumerate(moves):
-        if i not in results:
-            results[i] = (False, f"no response (rc={proc.returncode}, stderr: {(proc.stderr or '').strip()[:120]})")
-    return results
+        match line.split('|', 2):
+            case ['OK', i]:
+                moved.add(int(i))
+            case ['SIBLING', i, n]:
+                moved_siblings.setdefault(int(i), []).append(wraps[int(i)].siblings[int(n)])
+            case ['FAIL', i, reason]:
+                failed[int(i)] = reason
+            case _:
+                pass   # a login banner, not this script's
+    no_answer = f"no response (rc={proc.returncode}, stderr: {(proc.stderr or '').strip()[:120]})"
+    return [_WrapResult(True, moved_siblings=tuple(moved_siblings.get(i, ()))) if i in moved
+            else _WrapResult(False, failed.get(i, no_answer))
+            for i in range(len(wraps))]
 
 
 def _bad_structure_flatten_batch(moves: list[tuple[str, str]]) -> dict[int, tuple[bool, str]]:
@@ -42646,15 +42676,13 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
 
         # Touch mode is set by the enclosing for-loop, read here.  None / 'main' / 'all'.
         _current_touch_mode: str | None = None
+        sidecars_settled: set[str] = set()   # those of a video moved in this run: no other video's
 
         def _sort_move(src_server: str, target_dir_server: str, new_name: str) -> bool:
-            """mkdir + move via SSH (plus same-stem sidecar files like .nfo /
-            .srt / artwork).  Returns True on success of the main file's mv.
-
-            v2.53: also pulls SIDECARS — files in the source dir whose name
-            starts with `<src_stem>.` (e.g. .nfo, .eng.srt, .jpg, .ttml).
-            Sidecars get renamed with the same `<new_stem>.<rest>` so they
-            stay grouped with the renamed video for Plex's sidecar pickup.
+            """mkdir + move via SSH, then the video's sidecars (.nfo, .eng.srt,
+            artwork): those siblings_that_follow() names, renamed with it so
+            that Plex picks them up.  A sidecar whose new name is taken stays.
+            Returns True on success of the main file's mv.
 
             v2.58: when SORT_NEW_SCAN_LOCATIONS marks the source location
             with 'touch' / 'touch-all', leave a zero-byte placeholder at
@@ -42674,35 +42702,28 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             if not success:
                 _nonfatal_err("00201", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
-            # Sidecar sweep — same parent dir, name starts with `<src_stem>.`.
             src_dir = os.path.dirname(src_server)
-            src_base = os.path.basename(src_server)
-            src_stem = os.path.splitext(src_base)[0]
-            new_stem = os.path.splitext(new_name)[0]
             files_in_src_dir: list[str]   # LIST_DIR answers with the paths in the directory
             try:
                 ok_ls, files_in_src_dir = my_plex_file_operation('LIST_DIR', src_dir, remote_host, maxdepth=1)
             except (OSError, subprocess.SubprocessError):
                 ok_ls, files_in_src_dir = False, []
             moved_sidecar_src_paths: list[str] = []
-            if ok_ls and files_in_src_dir:
-                for sib_path in files_in_src_dir:
-                    sib_base = os.path.basename(sib_path)
-                    if sib_base == src_base:
-                        continue
-                    if not sib_base.startswith(src_stem + '.'):
-                        continue
-                    # `.<rest>` after the stem.
-                    rest = sib_base[len(src_stem):]
-                    new_sib_name = new_stem + rest
-                    new_sib_path = os.path.join(target_dir_server, new_sib_name)
-                    sib_src = os.path.join(src_dir, sib_base)
-                    ok_sib, _ = my_plex_file_operation('MOVE', sib_src, remote_host, dest_path=new_sib_path)
-                    if ok_sib:
-                        print(f"      + sidecar: {sib_base} → {new_sib_name}")
-                        moved_sidecar_src_paths.append(sib_src)
-                    else:
-                        print(f"      ⚠ sidecar mv failed: {sib_base}")
+            # One that went with an earlier video may have a placeholder here.
+            candidates = [f for f in files_in_src_dir or []
+                          if os.path.dirname(f) == src_dir and f not in sidecars_settled]
+            for sib_src, new_sib_name in siblings_that_follow(src_server, dst_server, candidates if ok_ls else []):
+                sidecars_settled.add(sib_src)
+                new_sib_path = os.path.join(target_dir_server, new_sib_name)
+                if my_plex_file_operation('CHECK', new_sib_path, remote_host)[0]:
+                    print(f"      ⚠ sidecar stays: {sib_src} -- {new_sib_path} is there already")
+                    continue
+                ok_sib, _ = my_plex_file_operation('MOVE', sib_src, remote_host, dest_path=new_sib_path)
+                if ok_sib:
+                    print(f"      + sidecar: {os.path.basename(sib_src)} → {new_sib_name}")
+                    moved_sidecar_src_paths.append(sib_src)
+                else:
+                    print(f"      ⚠ sidecar mv failed: {os.path.basename(sib_src)}")
             # Touch placeholders so external tools see the filename as "already taken".
             if _current_touch_mode in ('main', 'all'):
                 touch_paths = [src_server]
@@ -43165,18 +43186,20 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
 
             for scan_dir_server, bare_files, all_root_files, touch_mode in location_scans:
                 bare_files = sorted(bare_files)
+                listing = [os.path.join(scan_dir_server, f) for f in all_root_files]
                 for fn in bare_files:
                     stem = os.path.splitext(fn)[0]
                     # Directory name: lowercase, spaces/underscores → dots
                     dir_name = stem.lower()
                     dir_name = _re.sub(r'[\s_]+', '.', dir_name)
 
-                    # Collect sibling files (same stem, different extensions including .de.srt etc.)
-                    stem_dot = stem + '.'
-                    siblings = [s for s in all_root_files if s != fn and s.startswith(stem_dot)]
-                    all_files = [fn] + sorted(siblings)
+                    target_dir_server = os.path.join(scan_dir_server, dir_name)
+                    siblings = [name for _src, name in siblings_that_follow(
+                        os.path.join(scan_dir_server, fn), os.path.join(target_dir_server, fn), listing)]
+                    all_files = [fn] + siblings
 
                     if dry_run:
+                        listing = [f for f in listing if os.path.basename(f) not in siblings]
                         print(f"    [dry-run] mkdir {dir_name}/")
                         for f in all_files:
                             print(f"    [dry-run]   mv {f} → {dir_name}/{f}")
@@ -43184,7 +43207,6 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         lib_sorted_count += 1
                     else:
                         # WRITE: always use SSH on server path
-                        target_dir_server = os.path.join(scan_dir_server, dir_name)
                         escaped_dir = shlex.quote(target_dir_server)
                         mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
                         result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
@@ -43195,18 +43217,29 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                             continue
 
                         moved_paths: list[tuple[str, bool]] = []
-                        move_ok = True
+                        not_moved: list[str] = []
+                        stays: list[str] = []   # sidecars whose name is taken in the folder
                         for f in all_files:
                             src_server = os.path.join(scan_dir_server, f)
                             dst_server = os.path.join(target_dir_server, f)
+                            if f != fn and my_plex_file_operation('CHECK', dst_server, remote_host)[0]:
+                                stays.append(f"{src_server} -- {dst_server} is there already")
+                                continue
                             success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
                             if success:
                                 moved_paths.append((src_server, f == fn))  # (src, is_main_video)
                             else:
-                                move_ok = False
+                                not_moved.append(f)
+                                if f == fn:   # its siblings stay with it
+                                    break
+                        moved_sidecars = [src for src, is_main in moved_paths if not is_main]
+                        if fn not in not_moved:   # its sidecars are no other version's
+                            listing = [f for f in listing if os.path.basename(f) not in siblings]
 
-                        if move_ok:
-                            print(f"    {fn} → {dir_name}/ ({len(all_files)} file(s))")
+                        if not not_moved:
+                            print(f"    {fn} → {dir_name}/ ({len(moved_paths)} file(s))")
+                            for f in moved_sidecars:
+                                print(f"      + sidecar: {os.path.basename(f)}")
                             movie_sorted += 1
                             lib_sorted_count += 1
                             # Touch placeholders if location requested it.
@@ -43222,9 +43255,11 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                     else:
                                         print(f"      ⚠ touch placeholder failed: {os.path.basename(src_path)} ({tr.stderr.strip()})")
                         else:
-                            _nonfatal_err("00204", f"[{lib_name}] {fn}: failed to move into {dir_name}/")
+                            _nonfatal_err("00204", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
                             movie_failed += 1
                             lib_failed_count += 1
+                        for line in stays:
+                            print(f"      ⚠ sidecar stays: {line}")
 
         if lib_bare_count > 0:
             movie_summaries.append((lib_name, lib_bare_count, lib_sorted_count, lib_failed_count))
