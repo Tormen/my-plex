@@ -6157,9 +6157,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                                              which every file qualifies, else on")
             print("                                              the file; never a library's folder")
             print()
-            print("  The cache is always synced after labeling: Season.file / Show.file and")
-            print("  every affected episode filepath are rewritten to match the on-disk state,")
-            print("  even when the target directory was already labeled from an earlier run.")
+            print("  A labeled file's siblings (.srt, .nfo) are renamed with it.  The cache")
+            print("  follows every rename: the paths of the series, season, movie and episodes.")
             print()
             print("MODES:")
             print()
@@ -28826,8 +28825,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         pfx = "[DRY-RUN] " if dry_run else ""
         print(f"\n--- {pfx}Force-labeling with [{labeltext}] ---")
 
-        label_marker  = f"{ONDISK_LABEL_START_MARKER}{labeltext}{ONDISK_LABEL_END_MARKER}"
-
         # Group episode keys by show → figure out highest level to label
         series_groups: dict[str, dict[str, list[str]]] = {}  # series_key → {s_str → [fp, ...]}
         movie_fps: list[str] = []
@@ -28850,43 +28847,25 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 if series_key:
                     series_groups.setdefault(series_key, {}).setdefault(s_str, []).extend(fps)
 
-        renamed = 0
-        renamed_dirs: dict[str, str] = {}       # old_dir → new_dir (for updating cache filepaths on actual rename)
-        target_labeled_dirs: set[str] = set()  # set of final labeled on-disk dir paths (includes already-labeled)
+        new_names: dict[str, str] = {}      # path to label → its name with the label
+        file_paths: set[str] = set()        # those of them that are files
+        already_labeled: set[str] = set()
 
-        def _do_rename_tracked(path: str, is_file: bool = False) -> bool:
-            """Rename and track old→new mapping for cache filepath updates.
-            Records the target labeled dir in `target_labeled_dirs` regardless of whether
-            an actual rename happened (so the post-step cache sync can heal stale entries)."""
-            parent = os.path.dirname(path)
+        def _label(path: str, is_file: bool = False) -> None:
             old_name = os.path.basename(path)
             new_name = _with_label(old_name, is_file)
-            new_path = os.path.join(parent, new_name)
             if new_name == old_name:
-                print(f"  Already labeled: {old_name}")
-                target_labeled_dirs.add(new_path)   # already on disk — still sync cache
-                return True
-            if dry_run:
-                print(f"  {pfx}Would rename: {old_name}")
-                print(f"              → {new_name}")
-                renamed_dirs[path] = new_path
-                target_labeled_dirs.add(new_path)
-                return True
-            # Use PLEX_DB_REMOTE_HOST for SSH writes (never assume local mount)
-            ok, _ = my_plex_file_operation('RENAME', path, PLEX_DB_REMOTE_HOST, new_filename=new_name)
-            if ok:
-                print(f"  Renamed: {old_name}\n        → {new_name}")
-                renamed_dirs[path] = new_path
-                target_labeled_dirs.add(new_path)
-            else:
-                print(f"  WARNING: rename failed: {old_name}", file=sys.stderr)
-            return ok
+                if path not in already_labeled:
+                    print(f"  Already labeled: {old_name}")
+                already_labeled.add(path)
+                return
+            new_names[path] = new_name
+            if is_file:
+                file_paths.add(path)
 
         # Movies: label movie directory
         for fp in movie_fps:
-            movie_dir = os.path.dirname(fp)
-            if _do_rename_tracked(movie_dir):
-                renamed += 1
+            _label(os.path.dirname(fp))
 
         # Series: try to label at series dir level first; fall back to season/file
         for series_key, seasons in series_groups.items():
@@ -28915,8 +28894,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
             if can_escalate_to_series:
                 # All seasons covered → label series directory
-                if _do_rename_tracked(series_dir):
-                    renamed += 1
+                _label(series_dir)
             else:
                 # Only some seasons → label each season directory (respecting explicit input)
                 for s_str, fps in seasons.items():
@@ -28942,99 +28920,17 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     if has_explicit_episode_in_season:
                         # Per-file labeling — user asked for specific episodes only
                         for fp in fps:
-                            if _do_rename_tracked(fp, is_file=True):
-                                renamed += 1
+                            _label(fp, is_file=True)
                     elif has_explicit_this_season or (flagged_in_season >= all_in_season and all_in_season):
                         # Whole season (or user explicitly passed Season) → label season directory
-                        if _do_rename_tracked(s_dir):
-                            renamed += 1
+                        _label(s_dir)
                     else:
                         # Individual episodes → label files
                         for fp in fps:
-                            if _do_rename_tracked(fp, is_file=True):
-                                renamed += 1
+                            _label(fp, is_file=True)
 
-        print(f"\n  {'[DRY-RUN] ' if dry_run else ''}Total: {renamed} path(s) labeled with [{labeltext}]")
-
-        # Cache sync after labeling.
-        # Runs whenever we have at least one target labeled dir — this covers:
-        #   (a) actual renames (renamed_dirs non-empty)
-        #   (b) "Already labeled" on disk, where the cache may still hold stale
-        #       (unlabeled) variants of the path from earlier runs / earlier bugs.
-        #
-        # For each target labeled dir we generate every "stale variant" by stripping
-        # the label_marker from each labeled component (power-set of labeled components),
-        # then sweep ALL cache objects and rewrite any obj['file'] / files[].filepath
-        # whose prefix matches a variant to the fully-labeled form.
-        if target_labeled_dirs and not dry_run:
-            from itertools import combinations as _combinations
-
-            def _compute_path_variants(labeled_path: str) -> set[str]:
-                """Return every 'stale' variant of this labeled path (power-set of
-                components that contain label_marker, with the marker stripped).
-                The fully-labeled path itself is included."""
-                components = labeled_path.split(os.sep)
-                idx_with_label = [i for i, c in enumerate(components) if label_marker in c]
-                variants: set[str] = set()
-                for r in range(len(idx_with_label) + 1):
-                    for subset in _combinations(idx_with_label, r):
-                        v = list(components)
-                        for i in subset:
-                            v[i] = v[i].replace(f' {label_marker}', '').replace(label_marker, '').rstrip()
-                        variants.add(os.sep.join(v))
-                return variants
-
-            # Build variant → labeled mapping. Longer (more specific) variants win when
-            # the same prefix could match multiple labeled dirs.
-            variant_to_labeled: dict[str, str] = {}
-            for labeled_dir in target_labeled_dirs:
-                for variant in _compute_path_variants(labeled_dir):
-                    # If two targets produce the same variant, prefer the longer labeled (deeper) target
-                    existing = variant_to_labeled.get(variant)
-                    if existing is None or len(labeled_dir) > len(existing):
-                        variant_to_labeled[variant] = labeled_dir
-            sorted_variants = sorted(variant_to_labeled.keys(), key=len, reverse=True)
-
-            def _apply_variant(path: str) -> str:
-                """If `path` starts with any known variant, return the rewritten
-                (labeled) form; otherwise return `path` unchanged."""
-                for variant in sorted_variants:
-                    labeled = variant_to_labeled[variant]
-                    if path == variant:
-                        return labeled
-                    if path.startswith(variant + os.sep):
-                        return labeled + path[len(variant):]
-                return path
-
-            updated_file_count = 0
-            updated_fp_count   = 0
-            for _k, obj in PLEX_Media.OBJ_BY_ID.items():
-                if obj['type'] == 'Collection':
-                    continue
-                # obj['file'] shortcut
-                obj_file = obj.get('file', '')
-                if obj_file:
-                    new_file = _apply_variant(obj_file)
-                    if new_file != obj_file:
-                        obj['file'] = new_file
-                        updated_file_count += 1
-                # files[...]['filepath'] entries
-                files_dict = obj.get('files', {})
-                for fi in files_dict.values():
-                    fp = fi.get('filepath', '')
-                    if not fp:
-                        continue
-                    new_fp = _apply_variant(fp)
-                    if new_fp != fp:
-                        fi['filepath'] = new_fp
-                        updated_fp_count += 1
-
-            print(f"  Updated cache: {updated_file_count} obj.file field(s), {updated_fp_count} filepath(s).")
-            # Refresh ondisk_labels from updated filepaths and save
-            refresh_ondisk_labels_from_cache()
-            update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
-                                   'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
-            print(f"  Cache saved. Run --scan to update Plex library paths.")
+        labeled = len(_rename_for_label(new_names, file_paths, dry_run)) + len(already_labeled)
+        print(f"\n  {pfx}Total: {labeled} path(s) labeled with [{labeltext}]")
 
     ############################################################
     ###### RENUMBER:
@@ -33596,7 +33492,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         end   = ONDISK_LABEL_END_MARKER
         marker = _label_marker()
         pfx = "[DRY-RUN] " if dry_run else ""
-        remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
 
         _label_pattern = re.escape(start) + r'(?:(?!' + re.escape(start) + r'|' + re.escape(end) + r').)+' + re.escape(end)
 
@@ -33633,29 +33528,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 new_names[place] = _with_label(re.sub(_label_pattern, '', name).strip() if remove_existing else name,
                                                is_file=place in file_paths)
 
-        # --- Rename, deepest path first: the paths above it stay valid ---
-        labeled_count = 0
-        remove_count  = 0
-        fail_count    = 0
-        for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):
-            old_name, new_name = os.path.basename(path), new_names[path]
-            if dry_run:
-                print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
-            elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
-                print(f"  Renamed: {old_name}\n        → {new_name}")
-            else:
-                print(f"  WARNING: rename failed: {path}", file=sys.stderr)
-                fail_count += 1
-                continue
-            if path in strip:
-                remove_count += 1
-            else:
-                labeled_count += 1
-            new_path = os.path.join(os.path.dirname(path), new_name)
-            if path in file_paths:
-                rename_file_siblings(path, new_path, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
-            if not dry_run:
-                _update_cache_child_paths(path, new_path)
+        renamed = _rename_for_label(new_names, file_paths, dry_run)
+        remove_count  = len(renamed & strip)
+        labeled_count = len(renamed) - remove_count
+        fail_count    = len(new_names) - len(renamed)
 
         # --- SUMMARY ---
         print()
@@ -33675,14 +33551,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print()
             print(f"  (Dry run — no files were renamed. Remove --try to apply.)")
         print("=" * 76)
-
-        if not dry_run and labeled_count + remove_count > 0:
-            print(f"\n  Refreshing on-disk labels in cache...")
-            refresh_ondisk_labels_from_cache()
-            update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
-                                   'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
-                                   'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
-            print(f"  Cache updated. Run --scan to update Plex library paths.")
 
     @staticmethod
     def _find_duplicates(obj_keys: list[str], library_name: str | None, scope: set[str] | None = None
@@ -37460,6 +37328,38 @@ def _reencode_files_in(obj_keys: list[str], library_name: str | None) -> list[Re
             continue
         found.extend(_reencode_files(key, obj))
     return found
+
+
+def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: bool) -> set[str]:
+    """Give each path of NEW_NAMES its new name on the Plex server -- one of
+    FILE_PATHS, a media file, with its sibling files (.srt, .nfo) -- and save
+    the cache with the new paths and labels.  DRY_RUN only prints it.
+    Returns the paths renamed; a rename that failed is warned about."""
+    pfx = "[DRY-RUN] " if dry_run else ""
+    remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
+    renamed: set[str] = set()
+    for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):    # deepest first: the paths above stay valid
+        old_name, new_name = os.path.basename(path), new_names[path]
+        if dry_run:
+            print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
+        elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
+            print(f"  Renamed: {old_name}\n        → {new_name}")
+        else:
+            print(f"  WARNING: rename failed: {path}", file=sys.stderr)
+            continue
+        renamed.add(path)
+        new_path = os.path.join(os.path.dirname(path), new_name)
+        if path in file_paths:
+            rename_file_siblings(path, new_path, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
+        if not dry_run:
+            _update_cache_child_paths(path, new_path)
+    if renamed and not dry_run:
+        refresh_ondisk_labels_from_cache()
+        update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
+                               'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
+                               'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
+        print("  Cache updated. Run --scan to update Plex library paths.")
+    return renamed
 
 
 def _item_folders(file: ReencodeFile) -> list[str]:

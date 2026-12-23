@@ -174,7 +174,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 
 `--reencode` lists what needs re-encoding; `--reencode --mark` labels the same
 files `[reencode]` on disk: a movie, season or series folder when every cached
-file below it needs it, else the single file. A path matching
+file below it needs it, else the single file with its `.srt` / `.nfo`. A path matching
 `REENCODE_EXCLUDE_FILEPATH_CONTAINS` is neither listed nor labelled.
 `--reencode --resolve [SCOPE]` encodes everything labelled:
 

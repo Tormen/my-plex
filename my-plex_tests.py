@@ -3059,40 +3059,6 @@ class TestReencode(unittest.TestCase):
         self.assertIn("explicit_seasons",  body)
         self.assertIn("explicit_episodes", body)
 
-    def test_reencode_cache_sync_uses_target_labeled_dirs(self):
-        """Cache sync must be driven by target_labeled_dirs (so already-labeled-on-disk
-        paths still get synced when the cache is stale) — not just by renamed_dirs."""
-        body = self._read_reencode_item_body()
-        self.assertIn("target_labeled_dirs", body)
-        # The cache-sync block must be gated on target_labeled_dirs, not renamed_dirs
-        self.assertIn("if target_labeled_dirs and not dry_run", body)
-
-    def test_reencode_cache_sync_computes_path_variants(self):
-        """Cache sync must generate stale path variants (power-set of labeled components)
-        so that cache entries missing a parent label can still be healed."""
-        body = self._read_reencode_item_body()
-        self.assertIn("_compute_path_variants", body)
-        self.assertIn("label_marker", body)
-
-    def test_reencode_cache_sync_iterates_all_obj_by_id(self):
-        """Cache sync must iterate ALL OBJ_BY_ID (not just obj_keys) so Season/Show
-        cache objects get their `file` field updated, not just Episodes."""
-        body = self._read_reencode_item_body()
-        self.assertIn("PLEX_Media.OBJ_BY_ID.items()", body)
-        # The old bug iterated `for key in obj_keys`; make sure that's not the sweep driver.
-        # Must NOT be the ONLY loop — the all-items loop must be present for the cache sweep
-        self.assertIn("obj.get('file', '')", body)
-        self.assertIn("fi.get('filepath'", body)
-
-    def test_reencode_already_labeled_still_records_target(self):
-        """_do_rename_tracked must record the target dir even when the path is already
-        labeled on disk, so the cache sweep can heal stale entries."""
-        body = self._read_reencode_item_body()
-        import re
-        # Find the "Already labeled" branch and verify it adds to target_labeled_dirs
-        m = re.search(r'if new_name == old_name:.*?target_labeled_dirs\.add', body, re.DOTALL)
-        self.assertIsNotNone(m, "Already-labeled branch must add to target_labeled_dirs")
-
 
 class TestOndiskLabels(unittest.TestCase):
     """Tests for on-disk label parsing, collection, indexing, and related config."""
@@ -3369,6 +3335,48 @@ class TestOndiskLabels(unittest.TestCase):
                     eps[k]['file'] = file or ''
                     for v, path in paths.items():
                         eps[k]['files'][v]['filepath'] = path or ''
+
+    def test_reencode_mark_of_an_item_brings_siblings_and_cache_along(self):
+        """<item> --reencode --mark renames as --reencode --mark does: a
+        labelled file's .srt with it -- it stayed behind, and Plex lost the
+        subtitle -- and every path of the cache, OBJ_BY_FILEPATH and the
+        season's record too.  A second run renames nothing."""
+        folder = '/lib/library1/tagesschau/Season 1'
+        for given, renamed, now in (
+                ('Episode:1', [(f'{folder}/e1.mkv', 'e1 [reencode].mkv'), (f'{folder}/e1.de.srt', 'e1 [reencode].de.srt')],
+                 [f'{folder}/e1 [reencode].mkv', f'{folder}/e2.mkv']),
+                ('Season:8', [(folder, 'Season 1 [reencode]')], [f'{folder} [reencode]/e1.mkv', f'{folder} [reencode]/e2.mkv'])):
+            with self.subTest(given=given):
+                eps = {f'Episode:{n}': _make_episode(n, f'e{n}', f'{folder}/e{n}.mkv', 'Series:9', 'tagesschau', 1, n,
+                                                     version='orig') for n in (1, 2)}
+                season: Any = {'type': 'Season', 'title': 'Season 1', 'series_key': 'Series:9', 'S_str': 'S01',
+                               'file': folder, 'files': {}}
+                renames = self._on_library({**eps, 'Season:8': season},
+                                           {'Series:9': {'S01': {f'E0{n}': {'orig': [f'Episode:{n}']} for n in (1, 2)}}},
+                                           listing=[f'{folder}/e1.mkv', f'{folder}/e1.de.srt', f'{folder}/e2.mkv'])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    PLEX_Media.reencode_item(given, dry_run=True, force_mark=True)
+                    self.assertEqual(renames, [])
+                    PLEX_Media.reencode_item(given, force_mark=True)
+                    self.assertEqual(renames, renamed)
+                    PLEX_Media.reencode_item(given, force_mark=True)
+                self.assertEqual(renames, renamed)
+                self.assertEqual(sorted(PLEX_Media.OBJ_BY_FILEPATH), now)
+                self.assertEqual([ep['files']['orig']['filepath'] for ep in eps.values()], now)
+                self.assertEqual(season['file'], os.path.dirname(now[0]) if given == 'Season:8' else folder)
+                self.assertEqual(sorted(PLEX_Media.OBJ_BY_ONDISK_LABEL['reencode']),
+                                 ['Episode:1', 'Episode:2'] if given == 'Season:8' else ['Episode:1'])
+
+    def test_reencode_mark_of_a_movie_with_two_versions_renames_its_folder_once(self):
+        """Movie:<id> --reencode --mark renames the folder of its two versions
+        once; the second rename of it failed, its path being gone."""
+        folder = '/lib/library1/Film (2023)'
+        movie = _make_movie(1, 'Film', f'{folder}/Film small.mkv', version='small')
+        movie['files']['big'] = {**movie['files']['small'], 'filepath': f'{folder}/Film big.mkv'}
+        renames = self._on_library({'Movie:1': movie})
+        with contextlib.redirect_stdout(io.StringIO()):
+            PLEX_Media.reencode_item('Movie:1', force_mark=True)
+        self.assertEqual(renames, [(folder, 'Film (2023) [reencode]')])
 
     # --- parse_ondisk_labels ---
 
