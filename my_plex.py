@@ -6612,6 +6612,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  --dry-run / -n   Show what would be done without moving files.")
             print()
+            print("  --redo           Un-sort first: files with S##E## in their name lose it and go")
+            print("                   back to the series root, then everything is sorted afresh.")
+            print("                   Needs a SCOPE.  A file whose name another one has in the root")
+            print("                   stays where it is, and is named; an empty placeholder left by")
+            print("                   'touch' is replaced.")
+            print()
             print("  On non-dry runs where files were moved or sorted, --sort-new")
             print("  automatically triggers a Plex scan, waits for completion, and")
             print("  refreshes the cache for each affected library (unless --offline).")
@@ -11267,10 +11273,37 @@ def differ_only_in_case(name: str, other: str) -> bool:
     return unicodedata.normalize('NFC', name).casefold() == unicodedata.normalize('NFC', other).casefold()
 
 
-def _report_name_taken(src_path: str, dst_path: str) -> None:
-    """Say why a RENAME was refused: the new name is another file's."""
-    print(f"ERROR: Not renamed: {src_path} -- there is a {os.path.basename(dst_path)} already, both stay as they are",
-          file=sys.stderr)
+def _path_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
+    """Whether moving src_path to dst_path would meet another file or folder
+    there: mv and shutil.move replace a file, and move INTO a folder.
+
+    A dangling link is there too.  src_path itself is not another file: a
+    change of case only, on a disk that ignores case.  over_placeholder: an
+    empty file is not in the way."""
+    if not os.path.lexists(src_path) or not os.path.lexists(dst_path):
+        return False
+    if over_placeholder and os.path.isfile(dst_path) and not os.path.islink(dst_path) and not os.path.getsize(dst_path):
+        return False
+    # samefile() would let a link replace the file it points to
+    return not (differ_only_in_case(src_path, dst_path)
+                and os.path.samestat(os.lstat(src_path), os.lstat(dst_path)))
+
+
+def _path_taken_sh(src_path: str, dst_path: str, over_placeholder: bool) -> str:
+    """_path_taken() as a condition for the server's shell."""
+    src, dst = shlex.quote(src_path), shlex.quote(dst_path)
+    taken = f"[ -e {src} ] && {{ [ -e {dst} ] || [ -L {dst} ]; }}"
+    # -ef alone would let a link replace the file it points to
+    if differ_only_in_case(src_path, dst_path):
+        taken += f" && ! [ {src} -ef {dst} ]"
+    if over_placeholder:
+        taken += f" && {{ [ -L {dst} ] || ! [ -f {dst} ] || [ -s {dst} ]; }}"
+    return taken
+
+
+def _report_path_taken(refused: str, src_path: str, there: str) -> None:
+    """Say why a RENAME or MOVE was refused: THERE is another file's."""
+    print(f"ERROR: {refused}: {src_path} -- there is a {there} already, both stay as they are", file=sys.stderr)
 
 
 def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'],
@@ -11307,7 +11340,10 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             - replacement: For REMOVE_REPLACED operation, the file that takes its place
             - new_filename: For RENAME operation; a name another file or folder
               has is refused, a change of case only is not
-            - dest_path: For MOVE operation
+            - dest_path: For MOVE operation, the full new path; one that another
+              file or folder has is refused, a change of case only is not
+            - over_placeholder: For MOVE operation, True to replace an empty file
+              at dest_path (what --sort-new's 'touch' leaves behind)
             - skip_alternatives: Set to True to skip alternative path resolution (default: False)
             - maxdepth: For LIST_DIR operation (default: 10)
 
@@ -11404,21 +11440,15 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'RENAME':
-            # Rename file/dir in ONE shot: check exists && name free && move && echo success.
-            # mv replaces a file that has the new name, and moves INTO a folder
-            # that has it.  -L: a dangling link has the name too.
+            # Rename file/dir in ONE shot: check exists && name free && move && echo success
             new_filename = kwargs.get('new_filename')
             if not new_filename: err("00072", "RENAME operation requires kwargs['new_filename']")
             src_dir = os.path.dirname(filepath)
             dst_path = os.path.join(src_dir, new_filename)
             escaped_dst = shlex.quote(dst_path)
 
-            taken = f"[ -e {escaped_src} ] && {{ [ -e {escaped_dst} ] || [ -L {escaped_dst} ]; }}"
-            # -ef alone would let a link replace the file it points to
-            if differ_only_in_case(os.path.basename(filepath), new_filename):
-                taken += f" && ! [ {escaped_src} -ef {escaped_dst} ]"
             cmd = [*_ssh_args(remote_host),
-                   f"if {taken}; then echo TAKEN; exit 0; fi\n"
+                   f"if {_path_taken_sh(filepath, dst_path, False)}; then echo TAKEN; exit 0; fi\n"
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo RENAMED || echo FAILED"]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
@@ -11426,7 +11456,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 if VRB: print(f"{VRBPFX}Renamed on {remote_host}: {os.path.basename(filepath)} -> {new_filename}")
                 return (True, dst_path)
             elif result.returncode == 0 and result.stdout.strip() == 'TAKEN':
-                _report_name_taken(filepath, dst_path)
+                _report_path_taken("Not renamed", filepath, new_filename)
                 return (False, None)
             else:
                 print_ssh_error(remote_host, "rename file", cmd=cmd, stderr=result.stderr,
@@ -11437,11 +11467,13 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'MOVE':
-            # Move file/dir to destination in ONE shot
+            # Move file/dir in ONE shot: check exists && path free && move && echo success
             dest_path = kwargs['dest_path']
+            over_placeholder = kwargs.get('over_placeholder', False)
             escaped_dst = shlex.quote(dest_path)
 
             cmd = [*_ssh_args(remote_host),
+                   f"if {_path_taken_sh(filepath, dest_path, over_placeholder)}; then echo TAKEN; exit 0; fi\n"
                    f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo MOVED || echo FAILED"]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
@@ -11450,6 +11482,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 # quote literal); we already know dest_path from the caller.
                 if VRB: print(f"{VRBPFX}Moved on {remote_host}: {filepath} -> {dest_path}")
                 return (True, dest_path)
+            elif result.returncode == 0 and result.stdout.strip() == 'TAKEN':
+                _report_path_taken("Not moved", filepath, dest_path)
+                return (False, None)
             else:
                 print_ssh_error(remote_host, "move file", cmd=cmd, stderr=result.stderr,
                                extra_context={'source': filepath, 'destination': dest_path})
@@ -11536,10 +11571,8 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             dst_path = os.path.join(src_dir, new_filename)
 
             try:
-                if (os.path.lexists(filepath) and os.path.lexists(dst_path)
-                        and not (differ_only_in_case(os.path.basename(filepath), new_filename)
-                                 and os.path.samestat(os.lstat(filepath), os.lstat(dst_path)))):
-                    _report_name_taken(filepath, dst_path)
+                if _path_taken(filepath, dst_path, False):
+                    _report_path_taken("Not renamed", filepath, new_filename)
                     return (False, None)
                 shutil.move(filepath, dst_path)
                 if VRB: print(f"{VRBPFX}Renamed: {os.path.basename(filepath)} -> {new_filename}")
@@ -11552,6 +11585,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             dest_path = kwargs.get('dest_path')
             if not dest_path: err("00074", "MOVE operation requires kwargs['dest_path']")
             try:
+                if _path_taken(filepath, dest_path, kwargs.get('over_placeholder', False)):
+                    _report_path_taken("Not moved", filepath, dest_path)
+                    return (False, None)
                 shutil.move(filepath, dest_path)
                 if VRB: print(f"{VRBPFX}Moved: {filepath} -> {dest_path}")
                 return (True, dest_path)
@@ -14079,11 +14115,10 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
 
 
 def move_file(src_path: str, dst_dir: str, remote_host: str | None = None) -> bool:
-    """Move file from src to dst directory
+    """Move a file or folder into dst_dir, which is made if it is not there.
+    A name that is taken in dst_dir is refused.
 
-    NOTE: This function uses its own SSH implementation and does NOT automatically
-    resolve alternative paths. For operations that need alternative path support,
-    use my_plex_file_operation() directly.
+    src_path is taken as it is: alternative paths are not tried.
 
     Args:
         src_path: Full path to source file
@@ -14093,35 +14128,21 @@ def move_file(src_path: str, dst_dir: str, remote_host: str | None = None) -> bo
     Returns:
         True if successful, False otherwise
     """
-    try:
-        filename = os.path.basename(src_path)
-        dst_path = os.path.join(dst_dir, filename)
-
-        if remote_host:
-            escaped_dir = shlex.quote(dst_dir)
-            escaped_src = shlex.quote(src_path)
-            escaped_dst = shlex.quote(dst_path)
-            cmd = [*_ssh_args(remote_host), f'mkdir -p -- {escaped_dir} && mv -- {escaped_src} {escaped_dst}']
-            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
-            if result.returncode == 0:
-                if VRB: print(f"{VRBPFX}Moved on {remote_host}: {src_path} -> {dst_path}")
-                return True
-            else:
-                print_ssh_error(remote_host, "move file", cmd=cmd, stderr=result.stderr,
-                               extra_context={'source': src_path, 'destination': dst_path})
-                print("Possible reasons:")
-                print(f"  - Source file doesn't exist: {src_path}")
-                print("  - Permission denied for moving the file")
-                print(f"  - Cannot create destination directory: {dst_dir}\n")
-                return False
-        else:
+    if remote_host:
+        cmd = [*_ssh_args(remote_host), f'mkdir -p -- {shlex.quote(dst_dir)}']
+        result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
+        if result.returncode != 0:
+            print_ssh_error(remote_host, "create the destination directory", cmd=cmd, stderr=result.stderr,
+                           extra_context={'source': src_path, 'destination': dst_dir})
+            return False
+    else:
+        try:
             os.makedirs(dst_dir, exist_ok=True)
-            shutil.move(src_path, dst_path)
-            if VRB: print(f"{VRBPFX}Moved: {src_path} -> {dst_path}")
-            return True
-    except OSError as e:
-        print(f"ERROR: Failed to move file: {e}", file=sys.stderr)
-        return False
+        except OSError as e:
+            print(f"ERROR: Failed to create {dst_dir}: {e}", file=sys.stderr)
+            return False
+    return my_plex_file_operation('MOVE', src_path, remote_host, skip_alternatives=True,
+                                  dest_path=os.path.join(dst_dir, os.path.basename(src_path)))[0]
 
 
 # ---------------------------------------------------------------------------
@@ -20281,20 +20302,24 @@ def undo_resolution_action(undo_info: dict[str, Any], remote_host: str | None) -
 
         print(f"Renaming {len(renamed_files)} file(s) back to original names")
 
+        # Last one first: a later file may have taken the name an earlier one gave up.
         all_success = True
-        for new_path, old_path in zip(renamed_files, original_files):
+        still_renamed: set[str] = set()
+        for new_path, old_path in reversed(list(zip(renamed_files, original_files))):
             # Use the global file operation function for renaming
             success, _ = my_plex_file_operation('MOVE', new_path, remote_host, dest_path=old_path)
             if not success:
                 print(f"✗ Failed to rename back: {new_path}")
+                still_renamed.add(new_path)
                 all_success = False
             else:
                 print(f"✓ Renamed back: {os.path.basename(new_path)} -> {os.path.basename(old_path)}")
 
-        # Restore cache paths
+        # Restore the cache paths of the files that are back
         updated_keys = undo_info.get('updated_keys', [])
         for idx, key in enumerate(updated_keys):
-            if idx < len(original_files) and (obj := media_record(key)) is not None:
+            if (idx < len(original_files) and renamed_files[idx] not in still_renamed
+                    and (obj := media_record(key)) is not None):
                 old_file = renamed_files[idx]
                 new_file = original_files[idx]
 
@@ -20652,16 +20677,10 @@ def undo_operation(operation_log: dict[str, Any], remote_host: str | None = None
                 trash_path = instruction.get("trash_path")
                 original_path = instruction.get("original_path")
 
-                if remote_host:
-                    cmd = [*_ssh_args(remote_host),
-                           f'mv {shlex.quote(trash_path)} {shlex.quote(original_path)}']
-                    result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
-                    if result.returncode != 0:
-                        print(f"  ✗ Failed to restore from trash: {result.stderr}")
-                        return False
-                else:
-                    import shutil
-                    shutil.move(trash_path, original_path)
+                if not my_plex_file_operation('MOVE', trash_path, remote_host, skip_alternatives=True,
+                                              dest_path=original_path)[0]:
+                    print("  ✗ Failed to restore from trash")
+                    return False
 
                 print(f"  ✓ Restored from trash successfully")
 
@@ -42559,6 +42578,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             print(f"\n{series_key}: [{library_name}] [{series_title}] --redo: scanning subtree …")
             ok, file_list = my_plex_file_operation('LIST_DIR', series_dir_server, remote_host, maxdepth=10)
             unsort_planned: list[tuple[str, str, str]] = []
+            unsort_done: list[tuple[str, str]] = []
             if ok and file_list:
                 for fp in file_list:
                     base = fp.rsplit('/', 1)[-1]
@@ -42581,10 +42601,12 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                     print(f"  … +{len(unsort_planned) - 20} more")
             else:
                 for src, dst, parent in unsort_planned:
-                    success, _ = my_plex_file_operation('MOVE', src, remote_host, dest_path=dst)
+                    # Where the root is a 'touch' location, the file's own placeholder is at dst.
+                    success, _ = my_plex_file_operation('MOVE', src, remote_host, dest_path=dst, over_placeholder=True)
                     if not success:
                         print(f"  ✗ FAILED: {src}")
                         continue
+                    unsort_done.append((src, dst))
                     affected_libs.add(library_name)
                     print(f"  ✓ un-sorted: {os.path.basename(src)} → root")
                     # Empty source season dir → rmdir it (non-recursive).
@@ -42595,14 +42617,14 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                        capture_output=True, text=True, start_new_session=True)
             # Persist the redo action via _write_resolve_log so every
             # mutating --resolve-style operation leaves an audit trail.
-            if not dry_run and unsort_planned:
+            if unsort_done:
                 _write_resolve_log('sort_new_redo', {
                     'series_key':    series_key,
                     'series_title':  series_title,
-                    'total_unsorted': len(unsort_planned),
+                    'total_unsorted': len(unsort_done),
                     'entries':       [
                         {'from': src, 'to': dst, 'pattern': SORT_NEW_SXXEYY_REGEX}
-                        for src, dst, _ in unsort_planned
+                        for src, dst in unsort_done
                     ],
                 })
 

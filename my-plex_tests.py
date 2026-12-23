@@ -18109,13 +18109,8 @@ class TestRemoteQuoting(unittest.TestCase):
         self.assertEqual(lines[0]['error'], 'an unterminated single quote')
 
 
-class TestRenameKeepsWhatIsThere(unittest.TestCase):
-    """RENAME onto a name another file or folder has changes nothing and says
-    so, on the server and locally.
-
-    The reason it exists: mv and shutil.move replace a file that has the new
-    name -- 'X.srt' renamed to 'X [a].srt' left one subtitle of two, for good
-    -- and move a folder INTO the one that has it ('F [a]/F').
+class _RealFiles(unittest.TestCase):
+    """Real files for my_plex_file_operation(), on the server and locally.
 
     The remote half runs the command that was sent in a real shell: the ssh
     here is a stub that hands its last argument to sh."""
@@ -18123,7 +18118,7 @@ class TestRenameKeepsWhatIsThere(unittest.TestCase):
     HOSTS: Final = ('fixture-server', None)
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix='my-plex-rename-')
+        self.dir = tempfile.mkdtemp(prefix='my-plex-files-')
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.files = os.path.join(self.dir, "it's a folder")
         self.bin = os.path.join(self.dir, 'bin')
@@ -18161,16 +18156,29 @@ class TestRenameKeepsWhatIsThere(unittest.TestCase):
                 found[os.path.relpath(path, self.files)] = text
         return found
 
-    def _rename(self, old: str, new: str, host: str | None) -> tuple[tuple[bool, str | None], str]:
-        """RENAME OLD to NEW: its result, and what it printed."""
+    def _said(self, act: Callable[[Any], Any]) -> tuple[Any, str]:   # Any: the main module; whatever ACT returns
+        """What ACT returns for the main module, and what it printed."""
         from unittest import mock
         mp = _main_module()
         said = io.StringIO()
         with mock.patch.object(mp, '_ssh_args', return_value=[os.path.join(self.bin, 'ssh'), 'fixture-server']), \
                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            result = mp.my_plex_file_operation('RENAME', os.path.join(self.files, old), host,
-                                               new_filename=new, skip_alternatives=True)
+            result = act(mp)
         return result, said.getvalue()
+
+
+class TestRenameKeepsWhatIsThere(_RealFiles):
+    """RENAME onto a name another file or folder has changes nothing and says
+    so, on the server and locally.
+
+    The reason it exists: mv and shutil.move replace a file that has the new
+    name -- 'X.srt' renamed to 'X [a].srt' left one subtitle of two, for good
+    -- and move a folder INTO the one that has it ('F [a]/F')."""
+
+    def _rename(self, old: str, new: str, host: str | None) -> tuple[tuple[bool, str | None], str]:
+        """RENAME OLD to NEW: its result, and what it printed."""
+        return self._said(lambda mp: mp.my_plex_file_operation(
+            'RENAME', os.path.join(self.files, old), host, new_filename=new, skip_alternatives=True))
 
     def _refused(self, old: str, new: str, host: str | None) -> None:
         before = self._tree()
@@ -18234,6 +18242,164 @@ class TestRenameKeepsWhatIsThere(unittest.TestCase):
                 self.assertEqual(result, (False, None))
                 self.assertNotIn('already', said)
                 self.assertEqual(self._tree(), {'X [a].srt': 'two'})
+
+
+class TestMoveKeepsWhatIsThere(_RealFiles):
+    """MOVE onto a path another file or folder has changes nothing and says
+    so, on the server and locally; so do the undo and move_file(), which move
+    through it.
+
+    The reason it exists: 'A/X.srt' moved to 'B/X.srt' left one subtitle of
+    two, for good, and a folder F moved to where an F is landed in 'F/F'."""
+
+    def _move(self, old: str, new: str, host: str | None, **more: bool) -> tuple[tuple[bool, str | None], str]:
+        """MOVE OLD to NEW: its result, and what it printed."""
+        return self._said(lambda mp: mp.my_plex_file_operation(
+            'MOVE', os.path.join(self.files, old), host, dest_path=os.path.join(self.files, new),
+            skip_alternatives=True, **more))
+
+    def _refused(self, old: str, new: str, host: str | None, **more: bool) -> None:
+        before = self._tree()
+        result, said = self._move(old, new, host, **more)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(result, (False, None))
+        self.assertIn(f"ERROR: Not moved: {self.files}/{old} -- there is a {self.files}/{new} already", said)
+
+    def test_a_file_does_not_replace_the_one_that_is_there(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/X.srt', 'one')
+                self._write('B/X.srt', 'two')
+                self._refused('A/X.srt', 'B/X.srt', host)
+
+    def test_a_folder_does_not_land_in_the_one_that_is_there(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/F/f.mkv', 'one')
+                self._write('B/F/g.mkv', 'two')
+                self._refused('A/F', 'B/F', host)
+
+    def test_a_file_does_not_land_in_a_folder_of_its_name(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/F', 'one')
+                self._write('B/F/g.mkv', 'two')
+                self._refused('A/F', 'B/F', host)
+
+    def test_a_link_and_a_dangling_link_are_there_too(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/X.mkv', 'one')
+                self._write('B/Y.mkv', 'two')
+                os.symlink('Y.mkv', os.path.join(self.files, 'B/X.mkv'))
+                os.symlink('gone.mkv', os.path.join(self.files, 'B/Z.mkv'))
+                self._refused('A/X.mkv', 'B/X.mkv', host)
+                self._refused('A/X.mkv', 'B/Z.mkv', host)
+                self._refused('B/X.mkv', 'B/Y.mkv', host)
+
+    def test_a_free_path_is_taken(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/X.srt', 'one')
+                self._write('A/F/f.mkv', 'two')
+                self._write('B/Y.srt', 'three')
+                for old, new in (('A/X.srt', "B/X's.srt"), ('A/F', 'B/F')):
+                    result, said = self._move(old, new, host)
+                    self.assertEqual(result, (True, os.path.join(self.files, new)), said)
+                self.assertEqual(self._tree(), {"B/X's.srt": 'one', 'B/F/f.mkv': 'two', 'B/Y.srt': 'three'})
+
+    def test_a_change_of_case_only(self):
+        """The undo of such a rename: on a Mac's disk the path is there already."""
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('Film.mkv', 'one')
+                self._write('Folder/f.mkv', 'two')
+                for old, new in (('Film.mkv', 'film.mkv'), ('Folder', 'folder')):
+                    result, said = self._move(old, new, host)
+                    self.assertEqual(result, (True, os.path.join(self.files, new)), said)
+                self.assertEqual(self._tree(), {'film.mkv': 'one', 'folder/f.mkv': 'two'})
+
+    def test_a_missing_source_is_no_taken_path(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('B/X.srt', 'two')
+                result, said = self._move('A/X.srt', 'B/X.srt', host)
+                self.assertEqual(result, (False, None))
+                self.assertNotIn('already', said)
+                self.assertEqual(self._tree(), {'B/X.srt': 'two'})
+
+    def test_over_placeholder_replaces_an_empty_file_and_nothing_else(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/X.mkv', 'one')
+                self._write('B/X.mkv', '')
+                self._refused('A/X.mkv', 'B/X.mkv', host)
+                self._write('B/full.mkv', 'two')
+                self._write('B/F/f.mkv', '')
+                os.symlink('X.mkv', os.path.join(self.files, 'B/link.mkv'))
+                for taken in ('B/full.mkv', 'B/F', 'B/link.mkv'):
+                    self._refused('A/X.mkv', taken, host, over_placeholder=True)
+                result, said = self._move('A/X.mkv', 'B/X.mkv', host, over_placeholder=True)
+                self.assertEqual(result, (True, os.path.join(self.files, 'B/X.mkv')), said)
+                self.assertEqual(self._tree()['B/X.mkv'], 'one')
+
+    def test_the_undo_of_a_trashing_keeps_the_file_that_came_since(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('trash/X.mkv', 'one')
+                self._write('A/X.mkv', 'two')
+                before = self._tree()
+                log = {'undo_instructions': [{
+                    'step': 1, 'action': 'restore_from_trash', 'description': 'restore',
+                    'trash_path': os.path.join(self.files, 'trash/X.mkv'),
+                    'original_path': os.path.join(self.files, 'A/X.mkv')}]}
+                undone, said = self._said(lambda mp: mp.undo_operation(log, host))
+                self.assertFalse(undone, said)
+                self.assertEqual(self._tree(), before, said)
+
+    def test_move_file_makes_the_folder_and_keeps_what_is_there(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('A/F/f.mkv', 'one')
+                src, dst_dir = os.path.join(self.files, 'A/F'), os.path.join(self.files, 'new/lib')
+                moved, said = self._said(lambda mp: mp.move_file(src, dst_dir, host))
+                self.assertTrue(moved, said)
+                self.assertEqual(self._tree(), {'new/lib/F/f.mkv': 'one'})
+                self._write('A/F/g.mkv', 'two')
+                moved, said = self._said(lambda mp: mp.move_file(src, dst_dir, host))
+                self.assertFalse(moved, said)
+                self.assertEqual(self._tree(), {'new/lib/F/f.mkv': 'one', 'A/F/g.mkv': 'two'})
+
+    def test_the_undo_of_a_rename_frees_a_name_before_it_is_needed(self):
+        """'a/a.x' became 'a/a.a.x' and then 'a/x' became 'a/a.x': undone in
+        the same order, the first one meets the second."""
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('a/a.a.x', 'one')
+                self._write('a/a.x', 'two')
+                undo = {'action': 'rename',
+                        'renamed_files': [os.path.join(self.files, n) for n in ('a/a.a.x', 'a/a.x')],
+                        'original_files': [os.path.join(self.files, n) for n in ('a/a.x', 'a/x')]}
+                undone, said = self._said(lambda mp: mp.undo_resolution_action(undo, host))
+                self.assertTrue(undone, said)
+                self.assertEqual(self._tree(), {'a/a.x': 'one', 'a/x': 'two'})
+
+    def test_the_undo_of_a_rename_leaves_the_cache_on_a_file_that_stays(self):
+        from unittest import mock
+        media = _main_module().PLEX_Media
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('new.mkv', 'one')
+                self._write('old.mkv', 'two')
+                new, old = os.path.join(self.files, 'new.mkv'), os.path.join(self.files, 'old.mkv')
+                undo = {'action': 'rename', 'renamed_files': [new], 'original_files': [old],
+                        'updated_keys': ['Movie:1']}
+                with mock.patch.object(media, 'OBJ_BY_ID', {'Movie:1': _make_movie(1, 'A', new)}), \
+                        mock.patch.object(media, 'OBJ_BY_FILEPATH', {new: ['Movie:1']}):
+                    undone, said = self._said(lambda mp: mp.undo_resolution_action(undo, host))
+                    self.assertFalse(undone, said)
+                    self.assertEqual(media.OBJ_BY_FILEPATH, {new: ['Movie:1']})
+                self.assertEqual(self._tree(), {'new.mkv': 'one', 'old.mkv': 'two'})
 
 
 def _install_lines(d: str, remote: str = 'me@192.0.2.10') -> str:
@@ -22130,11 +22296,11 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
                     found[os.path.relpath(path, self.lib)] = f.read()
         return found
 
-    def _sort_new(self, target: str = 'library1', *, dry_run: bool = False) -> str:
+    def _sort_new(self, target: str = 'library1', *, dry_run: bool = False, redo: bool = False) -> str:
         from unittest import mock
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            cmd_sort_new(mock.MagicMock(redo=False, yes=True, force=False), dry_run=dry_run, target=target)
+            cmd_sort_new(mock.MagicMock(redo=redo, yes=True, force=False), dry_run=dry_run, target=target)
         return said.getvalue()
 
     def _wrap(self, films: dict[str, list[str]], *, dry_run: bool = False) -> str:
@@ -22225,6 +22391,35 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         self.assertEqual(sorted(self._tree().values()), [
             'tagesschau/X S01E02 [a].mkv', 'tagesschau/X S01E02 [a].srt', 'tagesschau/X S01E02.srt'], said)
         self.assertIn(f'sidecar stays: {self.lib}/tagesschau/X S01E02.srt -- ', said)
+
+    # -- --sort-new --redo
+
+    def test_redo_puts_a_file_back_over_its_own_placeholder(self):
+        """A 'touch' location holds an empty file under the name the video had."""
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                self.mp.PLEX_DB_REMOTE_HOST = host
+                self._series('s01/S01E02 - X.mkv')
+                with open(os.path.join(self.lib, 'tagesschau', 'X.mkv'), 'w'):
+                    pass
+                said = self._sort_new('Series:1', redo=True)
+                self.assertIn('✓ un-sorted: S01E02 - X.mkv → root', said)
+                self.assertEqual(list(self._tree().values()), ['tagesschau/s01/S01E02 - X.mkv'], said)
+                shutil.rmtree(os.path.join(self.lib, 'tagesschau'))
+
+    def test_redo_keeps_both_of_two_files_that_would_get_one_name(self):
+        from unittest import mock
+        self._series('s01/S01E02 - X.mkv', 's02/S02E03 - X.mkv')
+        logs: list[dict[str, Any]] = []   # Any: a log's fields, as JSON holds them
+
+        def keep(_command: str, log: dict[str, Any]) -> None:
+            logs.append(log)
+        with mock.patch.object(self.mp, '_write_resolve_log', keep):
+            said = self._sort_new('Series:1', redo=True)
+        self.assertEqual(sorted(self._tree().values()),
+                         ['tagesschau/s01/S01E02 - X.mkv', 'tagesschau/s02/S02E03 - X.mkv'], said)
+        self.assertEqual(said.count('✗ FAILED: '), 1, said)
+        self.assertEqual((logs[0]['total_unsorted'], len(logs[0]['entries'])), (1, 1), "the log names what moved")
 
     # -- the wrap of --bad-structure --resolve
 
@@ -24457,6 +24652,7 @@ _UNITTEST_SCOPES = {
     'run-tests':          [TestRunTestsTAP, TestSuiteRunList, TestDeployedCopyWithItsSuite],
     'launcher':           [TestLauncherAndModules],
     'rename-taken':       [TestRenameKeepsWhatIsThere],
+    'move-taken':         [TestMoveKeepsWhatIsThere],
     'sidecars':           [TestSidecarsGoWithTheirVideo],
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],
