@@ -38203,6 +38203,17 @@ def _migrate_legacy_vu_sidecar(name: str, is_dir: bool = False,
 DpmScope = Literal['file', 'movie_dir', 'series_dir', 'season_dir']
 
 
+def _without_matches(pattern: re.Pattern[str], name: str, scope: DpmScope) -> str:
+    """NAME without what PATTERN matches.  A file keeps its extension, dot
+    included, also when PATTERN ends in that dot (`_TVOON_DE\\.`)."""
+    marker_end = len(os.path.splitext(name)[0] if scope == 'file' else name)
+
+    def kept(match: re.Match[str]) -> str:
+        return match.group(0)[max(0, marker_end - match.start()):]
+
+    return pattern.sub(kept, name)
+
+
 def _strip_aspect_markers(name: str, aspect: str, scope: DpmScope) -> str:
     """NAME without any marker DISK_PLEX_MAP's 'disk2plex' patterns read as
     ASPECT at SCOPE, whoever wrote it.  NAME itself when it holds none."""
@@ -38224,7 +38235,7 @@ def _strip_aspect_markers(name: str, aspect: str, scope: DpmScope) -> str:
                 except re.error:
                     pass
     for pattern in _aspect_patterns:
-        _new_clean = pattern.sub('', name)
+        _new_clean = _without_matches(pattern, name, scope)
         if _new_clean != name:
             # collapse any stray whitespace, tidy " ." before extension
             _new_clean = re.sub(r'\s{2,}', ' ', _new_clean)
@@ -38337,7 +38348,7 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
         if replace and _replace_patterns:
             stripped = clean
             for pat in _replace_patterns:
-                stripped = pat.sub('', stripped)
+                stripped = _without_matches(pat, stripped, scope)
             # Tidy up double spaces / trailing spaces left behind.
             stripped = re.sub(r'\s{2,}', ' ', stripped).strip()
             if stripped and stripped != clean:

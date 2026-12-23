@@ -12247,6 +12247,18 @@ class TestSyncCommands(unittest.TestCase):
                 r = self._run_tool('--plex2disk', '--dry-run', renamed=renamed, sidecar=sidecar)
                 self.assertNotIn(rename, r.stdout, "control: without --force the marker stays")
 
+    def test_a_pattern_ending_in_the_extensions_dot_leaves_the_dot(self):
+        """The help's own example pattern is `_TVOON_DE\\.`: with one like it,
+        --replace renamed some.movie.2001_SEEN.mkv to some.movie.2001mkv."""
+        seen_dot = "DISK_PLEX_MAP['WATCHED']['values'][True]['disk2plex'].append(r'_SEEN\\.')"
+        for option, watched, new_name in (('--replace', (), self.MOVIE), ('--force', (), self.MOVIE),
+                                          ('--replace', ('Movie:1',), self.MARKED_MOVIE),
+                                          ('--force', ('Movie:1',), self.MARKED_MOVIE)):
+            with self.subTest(option=option, watched=watched):
+                r = self._run_tool('--plex2disk', '--dry-run', option, watched=watched, config=seen_dot,
+                                   renamed={'Movie:1': 'some.movie.2001_SEEN.mkv'})
+                self.assertIn(f'/some.movie.2001_SEEN.mkv → {new_name}\n', r.stdout, r.stderr)
+
     def test_plex2disk_force_keeps_a_marker_plex_agrees_with(self):
         """A value the library's name already says is not written, which is not
         the same as Plex having none."""
