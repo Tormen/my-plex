@@ -3797,35 +3797,6 @@ class TestRemoveCommand(unittest.TestCase):
         self.assertIn("_remove_from_cache_by_id(", body,
             "delete() must call _remove_from_cache_by_id after successful API delete")
 
-    def test_remove_from_cache_by_id_exists(self):
-        """_remove_from_cache_by_id must exist and update all cache structures + save."""
-        content = self._read_script()
-        import re
-        match = re.search(r'def _remove_from_cache_by_id\(numeric_id[^)]*\).*?\n(.*?)(?=\n    @staticmethod|\n    ####)', content, re.DOTALL)
-        assert match is not None, "the pattern above did not match"
-        self.assertIsNotNone(match, "_remove_from_cache_by_id method must exist")
-        body = match.group(1)
-        self.assertIn("OBJ_BY_ID", body, "Must update OBJ_BY_ID")
-        self.assertIn("OBJ_BY_FILEPATH", body, "Must update OBJ_BY_FILEPATH")
-        self.assertIn("OBJ_BY_LIBRARY", body, "Must update OBJ_BY_LIBRARY")
-        self.assertIn("OBJ_BY_SERIES_EPISODES", body, "Must update OBJ_BY_SERIES_EPISODES for episodes")
-        self.assertIn("OBJ_BY_MOVIE", body, "Must update OBJ_BY_MOVIE for movies")
-        self.assertIn("update_and_save_cache(", body, "Must save cache to disk")
-
-    def test_remove_from_cache_cleans_episode_from_series_episodes(self):
-        """_remove_from_cache_by_id must remove episode keys from OBJ_BY_SERIES_EPISODES."""
-        content = self._read_script()
-        import re
-        match = re.search(r'def _remove_from_cache_by_id\(numeric_id[^)]*\).*?\n(.*?)(?=\n    @staticmethod|\n    ####)', content, re.DOTALL)
-        assert match is not None, "the pattern above did not match"
-        self.assertIsNotNone(match)
-        body = match.group(1)
-        # Must handle Episode type specifically with series_key/S_str/E_str lookups
-        self.assertIn("obj_type == 'Episode'", body,
-            "Must have specific Episode handling for OBJ_BY_SERIES_EPISODES cleanup")
-        self.assertIn("S_str", body, "Must use S_str to find season in OBJ_BY_SERIES_EPISODES")
-        self.assertIn("E_str", body, "Must use E_str to find episode in OBJ_BY_SERIES_EPISODES")
-
     def test_rm_accepts_version_spec(self):
         """--rm must accept optional version indices/ranges argument."""
         content = self._read_script()
@@ -14362,6 +14333,27 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             mp.PLEX_Media._remove_from_cache_by_id(1)
         self.assertEqual(self._index().get(fp), ['Movie:9'])
+
+    def test_a_removed_episode_leaves_every_index(self):
+        """_remove_from_cache_by_id() on one of two copies of S01E01: the other
+        stays where it is, and the cache is saved once."""
+        from unittest import mock
+        mp = self.mp
+        gone, stays = '/m/library2/Show/a.mkv', '/m/library2/Show/b.mkv'
+        for eid, fp in ((1, gone), (2, stays)):
+            self._add(f'Episode:{eid}', _make_episode(eid, 'Pilot', fp, 'Series:5', 'Show', 1, 1, library='library2'), fp)
+        mp.PLEX_Media.OBJ_BY_LIBRARY = {'library2': {'Episode': ['Episode:1', 'Episode:2']}}
+        slots = {'S01': {'E01': {'v1': ['Episode:1'], 'v2': ['Episode:2']}}}
+        with mock.patch.object(mp.PLEX_Media, 'OBJ_BY_SERIES_EPISODES', {'Series:5': slots}), \
+             mock.patch.object(mp, 'update_and_save_cache') as save, \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp.PLEX_Media._remove_from_cache_by_id(1)
+        self.assertEqual(list(mp.PLEX_Media.OBJ_BY_ID), ['Episode:2'])
+        self.assertEqual(self._index(), {stays: ['Episode:2']})
+        self.assertEqual(mp.PLEX_Media.OBJ_BY_LIBRARY, {'library2': {'Episode': ['Episode:2']}})
+        self.assertEqual(slots, {'S01': {'E01': {'v2': ['Episode:2']}}})
+        save.assert_called_once()
 
     def test_rm_of_one_item_leaves_the_other_key_on_its_file(self):
         """--rm ID:1 on a file already gone from disk drops Movie:1 only."""

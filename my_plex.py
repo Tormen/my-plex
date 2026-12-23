@@ -34774,6 +34774,57 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             err("00140", f"Error deleting media: {e}")
 
     @staticmethod
+    def _drop_from_cache(key: str) -> None:
+        """Remove KEY from every index of the cache in memory; saving it is the
+        caller's, once it has dropped all it has to."""
+        obj = PLEX_Media.OBJ_BY_ID[key]
+        obj_type = obj.get('type', '').rstrip('*')
+        library = obj.get('library')
+
+        # Remove from OBJ_BY_ID
+        del PLEX_Media.OBJ_BY_ID[key]
+
+        # Remove from OBJ_BY_FILEPATH (all file paths for this entry)
+        for file_info in obj.get('files', {}).values():
+            fp = file_info.get('filepath', '')
+            if fp:
+                _unindex_filepath(fp, key)
+        # Also check legacy single 'file' key
+        single_file = obj.get('file')
+        if single_file:
+            _unindex_filepath(single_file, key)
+
+        # Remove from OBJ_BY_LIBRARY
+        if library and library in PLEX_Media.OBJ_BY_LIBRARY:
+            for type_key in list(PLEX_Media.OBJ_BY_LIBRARY[library].keys()):
+                if key in PLEX_Media.OBJ_BY_LIBRARY[library][type_key]:
+                    PLEX_Media.OBJ_BY_LIBRARY[library][type_key].remove(key)
+
+        # Remove from type-specific structures
+        if obj_type == 'Movie' and key in PLEX_Media.OBJ_BY_MOVIE:
+            del PLEX_Media.OBJ_BY_MOVIE[key]
+        elif obj_type == 'Series':
+            series_key = obj.get('series_key', key)
+            if series_key in PLEX_Media.OBJ_BY_SERIES:
+                del PLEX_Media.OBJ_BY_SERIES[series_key]
+            if series_key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
+                del PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key]
+        elif obj_type == 'Episode':
+            series_key = obj.get('series_key')
+            s_str = obj.get('S_str')
+            e_str = obj.get('E_str')
+            if series_key and s_str and e_str and series_key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
+                season = PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key].get(s_str, {})
+                if e_str in season:
+                    for ver, ep_keys in list(season[e_str].items()):
+                        if key in ep_keys:
+                            ep_keys.remove(key)
+                            if not ep_keys:
+                                del season[e_str][ver]
+                    if not season[e_str]:
+                        del season[e_str]
+
+    @staticmethod
     def _remove_from_cache_by_id(numeric_id: int) -> None:
         """Remove all cache entries for a given Plex item ID, then save cache to disk."""
         keys_to_remove = [
@@ -34784,52 +34835,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             return
 
         for key in keys_to_remove:
-            obj = PLEX_Media.OBJ_BY_ID[key]
-            obj_type = obj.get('type', '').rstrip('*')
-            library = obj.get('library')
-
-            # Remove from OBJ_BY_ID
-            del PLEX_Media.OBJ_BY_ID[key]
-
-            # Remove from OBJ_BY_FILEPATH (all file paths for this entry)
-            for file_info in obj.get('files', {}).values():
-                fp = file_info.get('filepath', '')
-                if fp:
-                    _unindex_filepath(fp, key)
-            # Also check legacy single 'file' key
-            single_file = obj.get('file')
-            if single_file:
-                _unindex_filepath(single_file, key)
-
-            # Remove from OBJ_BY_LIBRARY
-            if library and library in PLEX_Media.OBJ_BY_LIBRARY:
-                for type_key in list(PLEX_Media.OBJ_BY_LIBRARY[library].keys()):
-                    if key in PLEX_Media.OBJ_BY_LIBRARY[library][type_key]:
-                        PLEX_Media.OBJ_BY_LIBRARY[library][type_key].remove(key)
-
-            # Remove from type-specific structures
-            if obj_type == 'Movie' and key in PLEX_Media.OBJ_BY_MOVIE:
-                del PLEX_Media.OBJ_BY_MOVIE[key]
-            elif obj_type == 'Series':
-                series_key = obj.get('series_key', key)
-                if series_key in PLEX_Media.OBJ_BY_SERIES:
-                    del PLEX_Media.OBJ_BY_SERIES[series_key]
-                if series_key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
-                    del PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key]
-            elif obj_type == 'Episode':
-                series_key = obj.get('series_key')
-                s_str = obj.get('S_str')
-                e_str = obj.get('E_str')
-                if series_key and s_str and e_str and series_key in PLEX_Media.OBJ_BY_SERIES_EPISODES:
-                    season = PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key].get(s_str, {})
-                    if e_str in season:
-                        for ver, ep_keys in list(season[e_str].items()):
-                            if key in ep_keys:
-                                ep_keys.remove(key)
-                                if not ep_keys:
-                                    del season[e_str][ver]
-                        if not season[e_str]:
-                            del season[e_str]
+            PLEX_Media._drop_from_cache(key)
 
         # Save updated cache to disk
         update_and_save_cache(build_media_cache_dict())
