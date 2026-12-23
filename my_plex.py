@@ -11898,7 +11898,9 @@ def sync_view_state_into_cache() -> tuple[int, int]:
     incremental --update-cache (which keys on library updatedAt) misses
     them.  Symptom: a Plex-watched episode keeps `viewCount=0` /
     `lastViewedAt=None` in our cache, and --plex2disk writes no [vu]
-    marker for it.  This sweep closes that gap.
+    marker for it.  This sweep closes that gap, in both directions: an item
+    marked unwatched in Plex has no row in the answer, so what the cache still
+    says about it is reset.
 
     Cheap: one SQL query for ALL items, joined by GUID (mis is GUID-
     keyed not id-keyed).  In-process patch, then save cache.  Returns
@@ -11915,9 +11917,11 @@ def sync_view_state_into_cache() -> tuple[int, int]:
     if not rows:
         return (0, 0)
     n_changed = 0
+    with_view_state: set[str] = set()
     for row in rows:
         try:
             mid = int(row[0])
+            with_view_state.update((f"Movie:{mid}", f"Episode:{mid}"))
             db_vc = int(row[2]) if row[2] not in (None, '') else 0
             db_lva = int(row[3]) if row[3] not in (None, '') else None
         except (ValueError, IndexError):
@@ -11935,6 +11939,16 @@ def sync_view_state_into_cache() -> tuple[int, int]:
                 obj['lastViewedAt'] = db_lva
                 n_changed += 1
             break
+    for ck in PLEX_Media.OBJ_BY_ID:
+        if ck in with_view_state or not ck.startswith(('Movie:', 'Episode:')):
+            continue
+        obj = media_record(ck)
+        if obj is not None and (obj.get('viewCount') or obj.get('lastViewedAt')):
+            obj['viewCount'] = 0
+            obj['lastViewedAt'] = None
+            n_changed += 1
+    if n_changed:
+        finalize_disk_plex_map_uniform_fields(DISK_PLEX_MAP)
     if n_changed and not READ_ONLY_MODE:
         try:
             update_and_save_cache(CACHE)

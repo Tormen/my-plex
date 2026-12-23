@@ -12668,6 +12668,36 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertIn('mis.guid IS NOT NULL', region)
         self.assertIn('mis.view_count > 0 OR mis.last_viewed_at IS NOT NULL', region)
 
+    def test_the_view_state_sweep_resets_what_is_unwatched_in_plex(self):
+        """An item marked unwatched in Plex is in no row of the sweep's query:
+        the cache kept it watched, so --plex2disk --force kept its [vu]."""
+        from unittest import mock
+        m = self.m
+        watched = {'type': 'Movie', 'viewCount': 0, 'lastViewedAt': None}
+        unwatched = {'type': 'Movie', 'viewCount': 1, 'lastViewedAt': 1700000000}
+        episode = {'type': 'Episode', 'viewCount': 0, 'lastViewedAt': 1700000000}
+        never = {'type': 'Episode', 'viewCount': 0, 'lastViewedAt': None}
+        records = {'Movie:1': watched, 'Movie:2': unwatched, 'Episode:3': episode, 'Episode:4': never,
+                   'Series:5': {'type': 'Series', 'viewCount': 9}, 'Collection:6': {'type': 'Collection'}}
+        save = mock.Mock()
+
+        def sweep(rows: 'list[tuple[str, ...]] | None') -> 'tuple[int, int]':
+            with mock.patch.multiple(m, query_plex_database=mock.Mock(return_value=rows), READ_ONLY_MODE=False,
+                                     DISK_PLEX_MAP={}, update_and_save_cache=save), \
+                    mock.patch.object(m.PLEX_Media, 'OBJ_BY_ID', records):
+                return m.sync_view_state_into_cache()
+
+        # A query that failed or found nothing at all says nothing about any item.
+        self.assertEqual(sweep(None), (0, 0))
+        self.assertEqual(unwatched['viewCount'], 1)
+        self.assertEqual(sweep([('1', 'guid-1', '2', '1800000000')]), (3, 1))
+        self.assertEqual((watched['viewCount'], watched['lastViewedAt']), (2, 1800000000))
+        self.assertEqual((unwatched['viewCount'], unwatched['lastViewedAt']), (0, None))
+        self.assertEqual((episode['viewCount'], episode['lastViewedAt']), (0, None))
+        self.assertEqual(records['Series:5']['viewCount'], 9)
+        save.assert_called_once()
+        self.assertEqual(sweep([('1', 'guid-1', '2', '1800000000')]), (0, 1), "a second sweep changes nothing")
+
     def test_sync_view_state_wired_into_cmd_plex2disk(self):
         """cmd_plex2disk must invoke the sweep BEFORE building items —
         otherwise the bug (Plex-watched but no [vu]) silently recurs."""
