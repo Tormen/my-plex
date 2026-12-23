@@ -3213,6 +3213,8 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #   {{'from': 'SRC_LIB', 'when': '<filter-expression>', 'to': 'DST_LIB'}}
 # `when` uses the same grammar as --list (e.g. 'original_lang:de OR lang:de').
 # `when` = '*' is a catch-all.
+# A movie's own folder moves whole; from a folder it shares with another item
+# only its file and sidecars move, into a new folder of its own.
 #
 # Default: {CONFIG_DEFAULTS['SORT_NEW_MOVIE_ROUTES']!r}  (empty → movies stay where they land; no cross-library routing)
 # Example — uncomment + adjust to YOUR library names to opt in:
@@ -6602,7 +6604,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Movie / other libraries — for each bare video in a scanned location:")
             print("    → Wrap it in a per-movie subdir <stem-lowercased-dots>/ in the SAME")
             print("      location.  Sidecars follow.  After that, SORT_NEW_MOVIE_ROUTES may")
-            print("      route the wrapped movie to a destination library by language / filter.")
+            print("      route the wrapped movie to a destination library by language / filter:")
+            print("      its own folder whole; from a folder it shares with another item, its")
+            print("      file and sidecars alone, into a new folder <stem-lowercased-dots>/.")
             print()
             print("  A sidecar is a file named after the video: 'X.srt' beside 'X [marker].mkv'")
             print("  included, another video ('Film.cut.mkv' beside 'Film.mkv') never.  One that")
@@ -7243,10 +7247,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  nothing is trashed, the item is not moved, and an error says why.")
             print()
             print("SIBLINGS:")
-            print("  A movie in a folder of its own moves as that whole folder.  Any other")
-            print("  video takes the files named after it along: foo.nfo and foo.en.srt next")
-            print("  to foo.mkv, or next to 'foo [marker].mkv'.  They keep their names.  One")
-            print("  whose name is taken in the destination stays behind, and is named.")
+            print("  A movie in a folder of its own moves as that whole folder; a folder that")
+            print("  also holds another item's file is not its own, and that file stays.  Any")
+            print("  other video takes the files named after it along: foo.nfo and foo.en.srt")
+            print("  next to foo.mkv, or next to 'foo [marker].mkv'.  They keep their names.")
+            print("  One whose name is taken in the destination stays behind, and is named.")
             print()
             print("PLEX SYNC:")
             print("  After all moves, triggers lib.update() on BOTH the source and the")
@@ -41111,14 +41116,26 @@ def _is_below(path: str, roots: set[str]) -> bool:
     return any(path.startswith(root + '/') for root in roots)
 
 
-def _movie_wrapper(filepaths: list[str], src_root: str) -> str:
-    """The folder right below SRC_ROOT that holds all files of a movie; ''
-    when there is none: it lies at the root itself, or in several folders."""
-    if not filepaths or not filepaths[0].startswith(src_root + '/'):
+def _others_below(folder: str, keys: set[str]) -> list[str]:
+    """The files below FOLDER that the cache knows as an item's not in KEYS."""
+    return [fp for fp, held in PLEX_Media.OBJ_BY_FILEPATH.items()
+            if fp.startswith(folder + '/') and not keys.issuperset(held)]
+
+
+def _movie_wrapper(filepaths: list[str], key: str, base: str) -> str:
+    """The folder of the movie KEY that moves whole: the topmost one below
+    BASE that holds all its files and no other item's; '' when there is none."""
+    if not filepaths or not all(fp.startswith(base + '/') for fp in filepaths):
         return ''
-    name, slash, _ = filepaths[0][len(src_root) + 1:].partition('/')
-    wrapper = f"{src_root}/{name}"
-    return wrapper if slash and all(fp.startswith(wrapper + '/') for fp in filepaths) else ''
+    # a file that is another item's too goes with this one anyway
+    others = [fp for fp in _others_below(base, {key}) if fp not in filepaths]
+    shared = os.path.commonpath([os.path.dirname(fp) for fp in filepaths])
+    folder = base
+    for name in shared[len(base) + 1:].split('/') if shared != base else []:
+        folder = f"{folder}/{name}"
+        if not any(fp.startswith(folder + '/') for fp in others):
+            return folder
+    return ''
 
 
 def _place_in(dest_root: str, src_root: str, filepath: str) -> str:
@@ -41137,8 +41154,7 @@ def _own_folder(filepaths: list[str], keys: set[str], roots: set[str], remote_ho
     shared = os.path.commonpath([os.path.dirname(fp) for fp in filepaths])
     if not _is_below(shared, roots):
         return ''
-    if any(fp.startswith(shared + '/') and not keys.issuperset(held)
-           for fp, held in PLEX_Media.OBJ_BY_FILEPATH.items()):
+    if _others_below(shared, keys):
         return ''
     folder, there = resolve_path(shared, remote_host, check='any')
     if not there:
@@ -41238,6 +41254,53 @@ def _remove_emptied_folders(folders: list[str], roots: set[str], remote_host: st
             folder = os.path.dirname(folder)
 
 
+def _make_folder(folder: str, remote_host: str | None) -> bool:
+    """Create FOLDER and those above it where they are missing; False, said on
+    stderr, when that fails."""
+    if remote_host:
+        r = subprocess.run([*_ssh_args(remote_host), f"mkdir -p {shlex.quote(folder)}"],
+                           capture_output=True, text=True, start_new_session=True)
+        if r.returncode != 0:
+            print(f"  ✗ ERROR mkdir on {remote_host}: {folder}\n    {r.stderr.strip()}", file=sys.stderr)
+        return r.returncode == 0
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as e:
+        print(f"  ✗ ERROR mkdir local: {folder} — {e}", file=sys.stderr)
+        return False
+    return True
+
+
+def _move_along(src: str, dst: str, remote_host: str | None) -> None:
+    """Move SRC, a file that goes with a video, to DST in a folder that is
+    there; it stays when DST is taken.  Says which."""
+    if my_plex_file_operation('CHECK', dst, remote_host)[0]:
+        print(f"          ! sibling stays: {src} -- {dst} is there already")
+    elif my_plex_file_operation('MOVE', src, remote_host, dest_path=dst)[0]:
+        print(f"          + sibling: {os.path.basename(src)} → {os.path.basename(dst)}")
+        if src in PLEX_Media.OBJ_BY_FILEPATH:
+            PLEX_Media.OBJ_BY_FILEPATH[dst] = PLEX_Media.OBJ_BY_FILEPATH.pop(src)
+    else:
+        print(f"          ! sibling move failed: {src}")
+
+
+def _move_rest_of_folder(folder: str, dest: str, roots: set[str], remote_host: str | None) -> None:
+    """Move what is left in FOLDER to the same places in DEST, which is there
+    already, and remove the folders below ROOTS that this empties."""
+    folder, there = resolve_path(folder, remote_host, check='any')
+    if not there:
+        return
+    listed, files = my_plex_file_operation('LIST_DIR', folder, remote_host, skip_alternatives=True)
+    left: list[str] = files if listed and files else []
+    held = {folder}
+    for src in left:
+        dst = dest + src[len(folder):]
+        if _make_folder(os.path.dirname(dst), remote_host):
+            _move_along(src, dst, remote_host)
+        held.add(os.path.dirname(src))
+    _remove_emptied_folders(sorted(held, key=len, reverse=True), roots, remote_host)
+
+
 def _move_identity(obj: ScopeRecord) -> tuple[str, ...]:
     """What --mv-to compares to find an item in the destination library.
 
@@ -41279,9 +41342,10 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
          If duplicate found and not --force: prompt user ([r]eplace this, [s]kip,
          [R]eplace all, [S]kip all, [q]uit).  Replacing trashes what is the
          duplicate's, and only that, before the move (see _plan_replacement).
-      5. Move each file with SSH `mv` to DEST_LIB rootpath, preserving the relative
-         directory structure under the source library root.  Sibling files (.nfo, .srt
-         etc., see siblings_that_follow) move alongside.
+      5. Move to DEST_LIB rootpath, preserving the relative directory structure
+         under the source library root: a movie's own folder whole (see
+         _movie_wrapper), any other video with its sibling files (.nfo, .srt etc.,
+         see siblings_that_follow).
       6. Update cache: remove old OBJ_BY_FILEPATH / OBJ_BY_LIBRARY / OBJ_BY_ID / type-
          specific indices (Plex assigns a new ID after the cross-library scan; user
          runs --update-cache to repopulate destination entries).
@@ -41605,7 +41669,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                 n_errors += 1
                 continue
 
-            src_wrapper = _movie_wrapper(filepaths, src_root) if type_str == 'Movie' else ''
+            src_wrapper = _movie_wrapper(filepaths, cache_key, src_root) if type_str == 'Movie' else ''
             dst_wrapper = _place_in(dest_root, src_root, src_wrapper) if src_wrapper else ''
             replacement = Replacement()
             if action == 'overwrite':
@@ -41622,16 +41686,10 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     continue
                 print(f"  ⚠ DUPLICATE in {dest_lib}: {title_disp} — {replacing}")
 
-            # v2.6: Movie moves now relocate the WHOLE WRAPPER FOLDER (the first
-            # directory under the library rootpath that contains the video).
-            # This carries along EVERYTHING — non-matching basenames (e.g.
-            # RARBG.com.txt), nested subdirs (Subs/, Other/), posters,
-            # .nfo files — preserving the user's on-disk grouping.  Previously
-            # only same-basename siblings moved, leaving orphan wrappers behind.
-            #
-            # For Episodes we still move per-file: the wrapper of an episode is
-            # the SEASON folder, which contains many sibling episodes that
-            # shouldn't all relocate together.
+            # A movie's own folder moves whole, with everything in it: files not
+            # named after the video, Subs/, posters, .nfo.  A folder that also
+            # holds another item's file is not its own -- a season's never is an
+            # episode's -- so from there each video moves with its siblings only.
             item_failed = False
             moved_filepaths: list[tuple[str, str]] = []
             moved_as_wrapper = False
@@ -41700,16 +41758,12 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     PLEX_Media._drop_from_cache(key)
                 n_replaced += len(dup_keys)
 
-            if src_wrapper and not item_failed:
-                # mkdir -p the dest_root on the Plex host (the wrapper itself
-                # will be created by mv since the source IS the wrapper).
-                if PLEX_DB_REMOTE_HOST:
-                    esc_dst_root = shlex.quote(dest_root)
-                    mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dst_root}"]
-                    r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
-                    if r.returncode != 0:
-                        print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {dest_root}\n    {r.stderr.strip()}", file=sys.stderr)
-                        item_failed = True
+            # DEST_LIB has a folder of that name, e.g. from the other movie that
+            # shared it: the files join it one by one, and none is overwritten.
+            joins = bool(dst_wrapper) and not item_failed and bool(
+                my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)[0])
+            if src_wrapper and not joins and not item_failed:
+                item_failed = not _make_folder(os.path.dirname(dst_wrapper), PLEX_DB_REMOTE_HOST)
                 if not item_failed:
                     ok, actual = my_plex_file_operation('MOVE', src_wrapper, PLEX_DB_REMOTE_HOST, dest_path=dst_wrapper)
                     if ok:
@@ -41726,30 +41780,13 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                         print(f"  ✗ ERROR wrapper move: {src_wrapper} → {dst_wrapper}", file=sys.stderr)
                         item_failed = True
 
-            # Per-file path (Episodes, and Movies that didn't qualify for wrapper-move:
-            # bare files at library root OR multi-wrapper multi-version).
+            # File by file: episodes, and movies without a folder to move whole.
             if not moved_as_wrapper and not item_failed:
                 for fp in filepaths:
                     new_path = _place_in(dest_root, src_root, fp)
-                    new_dir = os.path.dirname(new_path)
-
-                    # mkdir -p the destination directory on the Plex host
-                    if PLEX_DB_REMOTE_HOST:
-                        esc_dir = shlex.quote(new_dir)
-                        mkdir_cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"mkdir -p {esc_dir}"]
-                        r = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
-                        if r.returncode != 0:
-                            print(f"  ✗ ERROR mkdir on {PLEX_DB_REMOTE_HOST}: {new_dir}", file=sys.stderr)
-                            print(f"    stderr: {r.stderr.strip()}")
-                            item_failed = True
-                            break
-                    else:
-                        try:
-                            os.makedirs(new_dir, exist_ok=True)
-                        except OSError as e:
-                            print(f"  ✗ ERROR mkdir local: {new_dir} — {e}", file=sys.stderr)
-                            item_failed = True
-                            break
+                    if not _make_folder(os.path.dirname(new_path), PLEX_DB_REMOTE_HOST):
+                        item_failed = True
+                        break
 
                     ok, actual = my_plex_file_operation('MOVE', fp, PLEX_DB_REMOTE_HOST, dest_path=new_path)
                     if not ok:
@@ -41765,18 +41802,9 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     # Its siblings (.nfo, .srt, ...) follow it into its new folder.
                     okls, listing = my_plex_file_operation('LIST_DIR', os.path.dirname(fp), PLEX_DB_REMOTE_HOST, maxdepth=1)
                     for sib, sib_name in siblings_that_follow(fp, actual_new, listing if okls and listing else []):
-                        sib_new = os.path.join(os.path.dirname(actual_new), sib_name)
-                        exists, _ = my_plex_file_operation('CHECK', sib_new, PLEX_DB_REMOTE_HOST)
-                        if exists:
-                            print(f"          ! sibling stays: {sib} -- {sib_new} is there already")
-                            continue
-                        ok_sib, _ = my_plex_file_operation('MOVE', sib, PLEX_DB_REMOTE_HOST, dest_path=sib_new)
-                        if ok_sib:
-                            print(f"          + sibling: {os.path.basename(sib)} → {sib_name}")
-                            if sib in PLEX_Media.OBJ_BY_FILEPATH:
-                                PLEX_Media.OBJ_BY_FILEPATH[sib_new] = PLEX_Media.OBJ_BY_FILEPATH.pop(sib)
-                        else:
-                            print(f"          ! sibling move failed: {sib}")
+                        _move_along(sib, os.path.join(os.path.dirname(actual_new), sib_name), PLEX_DB_REMOTE_HOST)
+                if joins and not item_failed:
+                    _move_rest_of_folder(src_wrapper, dst_wrapper, {src_root}, PLEX_DB_REMOTE_HOST)
 
             if item_failed:
                 n_errors += 1
@@ -41899,6 +41927,53 @@ if TYPE_CHECKING:
     _MovieRoutePlanEntry: TypeAlias = tuple[str, ScopeRecord, str, str, str, str, int]
 
 
+def _movie_folder_name(stem: str) -> str:
+    """The folder --sort-new makes for a movie file named STEM: lowercase,
+    spaces and underscores as dots."""
+    return re.sub(r'[\s_]+', '.', stem.lower())
+
+
+def _landing_folder(filepaths: list[str], roots: list[str]) -> str:
+    """The deepest folder movies land in that holds all FILEPATHS: a library
+    folder of ROOTS or one of its SORT_NEW_SCAN_LOCATIONS.  Such a folder is
+    never one movie's own.  '' when none holds them all."""
+    landing = [os.path.normpath(os.path.join(root, place))
+               for root in roots for place in ('.', *(path for path, _mode in _parse_sort_new_locations()))]
+    return max((f for f in landing if all(fp.startswith(f + '/') for fp in filepaths)), key=len, default='')
+
+
+def _route_move(key: str, filepaths: list[str], roots: list[str], dst_root: str) -> tuple[str, str]:
+    """(what to move, where to) when --sort-new routes the movie KEY from the
+    library at ROOTS below DST_ROOT: its own folder, or, when it has none, its
+    one file into a new folder of its own.  ('', '') when it can do neither."""
+    base = _landing_folder(filepaths, roots)
+    if base and (wrapper := _movie_wrapper(filepaths, key, base)):
+        return wrapper, f"{dst_root}/{_strip_tvoon_suffix(os.path.basename(wrapper))}"
+    if base and len(filepaths) == 1:
+        name = os.path.basename(filepaths[0])
+        folder = _strip_tvoon_suffix(_movie_folder_name(os.path.splitext(name)[0]))
+        return filepaths[0], f"{dst_root}/{folder}/{name}"
+    return '', ''
+
+
+def _route_command(src: str, dst: str, force: bool) -> str:
+    """The shell command that moves SRC, a movie's folder or its one file, to
+    DST, and a file's siblings with it.  Prints one line, MOVED or FAILED; what
+    was in the way goes to stderr."""
+    s, d = shlex.quote(src), shlex.quote(dst)
+    free = '' if force else f"{{ [ ! -e {d} ] || {{ echo {shlex.quote(dst + ' is there already')} >&2; false; }}; }} && "
+    along = ''
+    if _is_video(src):
+        listed, files = my_plex_file_operation('LIST_DIR', os.path.dirname(src), PLEX_DB_REMOTE_HOST, maxdepth=1)
+        for sib, name in siblings_that_follow(src, dst, files if listed and files else []):
+            sib_dst = os.path.join(os.path.dirname(dst), name)
+            stays = shlex.quote(f"sibling stays: {sib} -- {sib_dst} is there already")
+            along += (f" if [ -e {shlex.quote(sib_dst)} ]; then echo {stays} >&2;"
+                      f" else mv {shlex.quote(sib)} {shlex.quote(sib_dst)}; fi;")
+    return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && {free}mv {'-f' if force else '-n'} {s} {d};"
+            f" then echo MOVED;{along} else echo FAILED; fi")
+
+
 def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool = False,
                      force: bool = False) -> tuple[int, int, int]:
     """v2.24+: route MOVIES across libraries per SORT_NEW_MOVIE_ROUTES.
@@ -41969,11 +42044,15 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         for key, obj in matches:
             if key in claimed or obj.get('type') != 'Movie' or obj.get('library') != src:
                 continue
-            src_wrapper = _derive_wrapper_path(obj)
-            if not src_wrapper:
+            filepaths = _get_all_filepaths(obj)
+            if not filepaths:
                 continue
-            clean_base = _strip_tvoon_suffix(os.path.basename(src_wrapper))
-            dst_wrapper = f"{dst_root}/{clean_base}"
+            src_wrapper, dst_wrapper = _route_move(key, filepaths, locations_by_lib.get(src) or [], dst_root)
+            if not src_wrapper:
+                claimed.add(key)
+                print(f"  ⚠ {key} {obj.get('title') or '?'}: not routed, its {len(filepaths)} file(s) lie in no "
+                      f"folder of its own -- `my-plex --mv-to {shlex.quote(dst)} {key}` moves them")
+                continue
             if dst_wrapper == src_wrapper:
                 continue  # already in place
             claimed.add(key)
@@ -41997,6 +42076,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                 yr = obj.get('year') or '----'
                 marker = f"[rule #{rule_idx+1}]"
                 renamed = ' (cleaned)' if os.path.basename(sw) != os.path.basename(dw) else ''
+                if sw in _get_all_filepaths(obj):
+                    renamed = ' (the file and its siblings, into a folder of its own)'
                 # External-id link: prefer IMDB, fall back to TMDB.
                 _ext = obj.get('external_ids') or {}
                 _link = ''
@@ -42138,21 +42219,9 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     # Phase 4: bulk SSH mv.  ONE session.  Per-op outcome on its own
     # stdout line so we can attribute MOVED/FAILED back to plan entries.
     import subprocess
-    bulk: list[str] = []
-    # `mv -n` (no-clobber) skips duplicates; `mv -f` (force) overwrites the
-    # existing wrapper.  --force flips to overwrite.  Cross-library duplicate
-    # detection is now responsibility of the user via the edit step + this
-    # switch — much simpler than the per-item Skip/Overwrite/SkipAll/OverwriteAll
-    # prompts that the legacy cmd_move per-item path used.
-    _mv_flag = '-f' if force else '-n'
-    for _key, _obj, _src, _dst, sw, dw, _ri in plan:
-        parent = os.path.dirname(dw)
-        bulk.append(
-            f"mkdir -p {shlex.quote(parent)} && "
-            f"mv {_mv_flag} {shlex.quote(sw)} {shlex.quote(dw)} "
-            f"&& echo MOVED || echo FAILED"
-        )
-    payload = " ; ".join(bulk)
+    # What is there already fails its move, unless --force.  Cross-library
+    # duplicates are the user's to spot, in the preview and the edit step.
+    payload = " ; ".join(_route_command(sw, dw, force) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
     cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
     print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
     if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
@@ -42166,8 +42235,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         n_moved = sum(1 for ln in outcomes if ln.strip() == 'MOVED')
         n_errors = len(plan) - n_moved
         print(f">>> Bulk done: {n_moved} moved, {n_errors} failed.")
-        if n_errors and result.stderr:
-            print(f"    stderr: {result.stderr.strip()[:1000]}")
+        if result.stderr.strip():
+            print(f"    stderr: {result.stderr.strip()}")
 
         # Phase 5: cache invalidation.  Plex assigns NEW IDs on cross-library
         # re-scan; remove the OLD cache entries so --update-cache cleanly picks
@@ -42178,7 +42247,15 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             if outcome.strip() != 'MOVED':
                 continue
             moved_keys.append(key)
-            _note_moved(folders, src, sw, dw, dst)
+            if sw in (filepaths := _get_all_filepaths(obj)):
+                # the file alone: Plex scans above the folder made for it, and
+                # the one it left goes when nothing is in it any more
+                _note_moved(folders, src, os.path.dirname(sw), os.path.dirname(dw), dst)
+                _remove_emptied_folders([os.path.dirname(sw)],
+                                        {_landing_folder(filepaths, locations_by_lib.get(src) or [])},
+                                        PLEX_DB_REMOTE_HOST)
+            else:
+                _note_moved(folders, src, sw, dw, dst)
             # Drop old cache entries (filepath / library / id / movie indices).
             if src in PLEX_Media.OBJ_BY_LIBRARY and 'Movie' in PLEX_Media.OBJ_BY_LIBRARY[src]:
                 try: PLEX_Media.OBJ_BY_LIBRARY[src]['Movie'].remove(key)
@@ -43402,9 +43479,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                 listing = [os.path.join(scan_dir_server, f) for f in all_root_files]
                 for fn in bare_files:
                     stem = os.path.splitext(fn)[0]
-                    # Directory name: lowercase, spaces/underscores → dots
-                    dir_name = stem.lower()
-                    dir_name = _re.sub(r'[\s_]+', '.', dir_name)
+                    dir_name = _movie_folder_name(stem)
 
                     target_dir_server = os.path.join(scan_dir_server, dir_name)
                     siblings = [name for _src, name in siblings_that_follow(

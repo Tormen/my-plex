@@ -14636,9 +14636,10 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         return out
 
     def _mv_to_library2(self, root: str, key: str, force: bool = False,
-                        answer: str = '') -> tuple[tuple[int, int, int], str, str]:
+                        answer: str = '', host: str | None = None) -> tuple[tuple[int, int, int], str, str]:
         """`--mv-to library2 KEY --yes` on the real files below ROOT, whose
-        trash is ROOT/trash, with ANSWER to the duplicate's prompt; what
+        trash is ROOT/trash, with ANSWER to the duplicate's prompt; with a
+        HOST, what goes to it over ssh is run by a shell here.  What
         cmd_move() returned, its stdout and its stderr."""
         from unittest import mock
         import types
@@ -14663,7 +14664,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, fake_plex)), \
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', dict.fromkeys(libraries, lib_type)), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {n: [p] for n, p in libraries.items()}}}), \
-                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', host), \
+                 mock.patch.object(mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
                  mock.patch.object(mp, 'get_trash_dir', return_value=trash), \
                  mock.patch.object(mp, 'ensure_plex_api', return_value=fake_plex), \
                  mock.patch.object(mp, 'ask_key', side_effect=[answer]), \
@@ -14785,6 +14787,151 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             self.assertEqual(self._tree(os.path.join(root, 'library2')), ['A/a.mkv', 'Box/b.mkv', 'Box/b.srt'])
             self.assertIn('Movie:3', self.mp.PLEX_Media.OBJ_BY_ID)
 
+    def test_moving_a_movie_leaves_another_one_in_its_folder(self):
+        """2026-12-23: `--mv-to library2 Movie:1` took Films/Two.mkv along with
+        Films/One.mkv, unsaid, and the cache kept Movie:2 at its old path."""
+        for host in (None, 'plexhost'):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                self.mp.PLEX_Media.OBJ_BY_ID.clear()
+                self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+                self._movie(root, 1, 'One', 'library1', 'Films/One.mkv', 'One.srt', 'poster.jpg')
+                two = self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv', 'Two.srt')
+                result, out, err = self._mv_to_library2(root, 'Movie:1', host=host)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Films/One.mkv', 'Films/One.srt'])
+                self.assertEqual(self._tree(os.path.join(root, 'library1')),
+                                 ['Films/Two.mkv', 'Films/Two.srt', 'Films/poster.jpg'])
+                self.assertEqual(self._index().get(two), ['Movie:2'])
+                self.assertNotIn('WHOLE WRAPPER', out)
+
+                # the folder is Movie:2's own now, and library2 has one of that name
+                self._write(os.path.join(root, 'library1/Films/Subs'), ('two.en.srt',))
+                self._write(os.path.join(root, 'library2/Films'), ('poster.jpg',))
+                result, out, err = self._mv_to_library2(root, 'Movie:2', host=host)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), [
+                    'Films/One.mkv', 'Films/One.srt', 'Films/Subs/two.en.srt', 'Films/Two.mkv', 'Films/Two.srt',
+                    'Films/poster.jpg'])
+                self.assertEqual(self._tree(os.path.join(root, 'library1')), ['Films/poster.jpg'])
+                self.assertIn(f"sibling stays: {os.path.join(root, 'library1/Films/poster.jpg')} -- ", out)
+                self.assertIn(f"  NOT EMPTY  {os.path.join(root, 'library1/Films')}  (1 file(s), no video)\n", out)
+
+    def test_moving_a_movie_takes_its_own_folder_whole(self):
+        """Its own is the topmost one no other item has a file in."""
+        for other, place in (('Other/Two.mkv', 'Films/One/One.mkv'), ('Films/Two/Two.mkv', 'Films/One/One.mkv')):
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as root:
+                self.mp.PLEX_Media.OBJ_BY_ID.clear()
+                self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+                self._movie(root, 1, 'One', 'library1', place, 'poster.jpg')
+                self._write(os.path.join(root, 'library1/Films/One/Subs'), ('en.srt',))
+                self._movie(root, 2, 'Two', 'library1', other)
+                result, out, err = self._mv_to_library2(root, 'Movie:1')
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')),
+                                 ['Films/One/One.mkv', 'Films/One/Subs/en.srt', 'Films/One/poster.jpg'])
+                self.assertEqual(self._tree(os.path.join(root, 'library1')), [other])
+                self.assertIn('[WHOLE WRAPPER]', out)
+
+    def test_moving_every_movie_of_a_folder_removes_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            for mid, title in ((1, 'One'), (2, 'Two')):
+                self._movie(root, mid, title, 'library1', f'Films/{title}.mkv')
+            out = ''
+            for key in ('Movie:1', 'Movie:2'):
+                result, out, err = self._mv_to_library2(root, key)
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Films/One.mkv', 'Films/Two.mkv'])
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), [])
+            self.assertIn(f"  REMOVED    {os.path.join(root, 'library1/Films')}  (empty)\n", out)
+
+    def _route_to_library2(self, root: str, when: str = '*') -> tuple[tuple[int, int, int], str, str]:
+        """`--sort-new --yes` routing the movies of ROOT/library1 that match
+        WHEN to library2 on the real files, the ssh command run by a shell
+        here; what _sort_new_movies() returned, its stdout and its stderr."""
+        from unittest import mock
+        import types
+        mp = self.mp
+        media = mp.PLEX_Media
+        libraries = {name: os.path.join(root, name) for name in ('library1', 'library2')}
+        for name in libraries:
+            os.makedirs(libraries[name], exist_ok=True)
+        media.OBJ_BY_LIBRARY = {name: {'Movie': [k for k, o in media.OBJ_BY_ID.items() if o['library'] == name]}
+                                for name in libraries}
+        media.OBJ_BY_MOVIE = {}
+        plex, _scans = _watching_plex()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
+                 mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
+                 mock.patch.object(mp, 'SORT_NEW_MOVIE_ROUTES', [{'from': 'library1', 'when': when, 'to': 'library2'}]), \
+                 mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', dict.fromkeys(libraries, types.SimpleNamespace())), \
+                 mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {n: [p] for n, p in libraries.items()}}}), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
+                 mock.patch.object(mp, 'ensure_plex_api', plex), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result = mp._sort_new_movies(yes=True)
+        finally:
+            m = re.search(r'log\s*:\s*(/tmp/my-plex\.sort-new\.\S+\.json)', out.getvalue())
+            if m and os.path.exists(m.group(1)):
+                os.remove(m.group(1))
+        return result, out.getvalue(), err.getvalue()
+
+    def test_routing_a_movie_leaves_another_one_in_its_folder(self):
+        """--sort-new took the box whole; its film goes alone, into a folder of its own."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'Films/The One.mkv', 'The One.srt', 'poster.jpg')
+            two = self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv', 'Two.srt')
+            result, out, err = self._route_to_library2(root, 'title:One')
+            self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['the.one/The One.mkv', 'the.one/The One.srt'])
+            self.assertEqual(self._tree(os.path.join(root, 'library1')),
+                             ['Films/Two.mkv', 'Films/Two.srt', 'Films/poster.jpg'])
+            self.assertEqual(self._index().get(two), ['Movie:2'])
+
+    def test_routing_a_movie_overwrites_nothing_and_says_what_stays(self):
+        """`mv -n` onto a file that is there does nothing and exits 0: it read as MOVED."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'Films/One.mkv', 'One.srt')
+            self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv', 'Two.srt')
+            self._write(os.path.join(root, 'library2/one'), ('One.srt',))
+            self._write(os.path.join(root, 'library2/two'), ('Two.mkv',))
+            result, out, _err = self._route_to_library2(root)
+            self.assertEqual(result, (1, 0, 1), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), ['Films/One.srt', 'Films/Two.mkv', 'Films/Two.srt'])
+            self.assertIn('Movie:2', self.mp.PLEX_Media.OBJ_BY_ID)
+            self.assertIn(f"sibling stays: {os.path.join(root, 'library1/Films/One.srt')} -- ", out)
+            self.assertIn(f"{os.path.join(root, 'library2/two/Two.mkv')} is there already", out)
+
+    def test_routing_every_movie_of_a_folder_moves_each_and_removes_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'Films/One.mkv')
+            self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv')
+            result, out, err = self._route_to_library2(root)
+            self.assertEqual((result, err), ((2, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv', 'two/Two.mkv'])
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), [])
+
+    def test_routing_a_movie_takes_its_own_folder_out_of_a_scanned_location(self):
+        """',new' is where new films land, never a film's own folder."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', ',new/one/One.mkv', 'poster.jpg')
+            result, out, err = self._route_to_library2(root)
+            self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['one/One.mkv', 'one/poster.jpg'])
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), [',new/'])
+
+    def test_routing_leaves_a_movie_spread_over_folders_and_says_so(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'A/One.mkv')
+            second = os.path.join(root, 'library1/B/One.mkv')
+            self._write(os.path.dirname(second), ('One.mkv',))
+            self.mp.PLEX_Media.OBJ_BY_ID['Movie:1']['files']['other'] = {'filepath': second, 'filesize': 1}
+            result, out, _err = self._route_to_library2(root)
+            self.assertEqual(result, (0, 0, 0), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), ['A/One.mkv', 'B/One.mkv'])
+            self.assertIn('my-plex --mv-to library2 Movie:1', out)
+
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
         before = [self._tree(os.path.join(root, name)) for name in ('library1', 'library2')]
@@ -14904,6 +15051,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         def _sections() -> list[object]:
             return []
         fake_plex = types.SimpleNamespace(library=types.SimpleNamespace(sections=_sections))
+        def _nothing_in_the_way(operation: str, *_args: object, **_kwargs: object) -> tuple[bool, str | None]:
+            return (False, None) if operation == 'CHECK' else (True, '/m/library2/A')
         try:
             with mock.patch.object(mp, 'READ_ONLY_MODE', True), \
                  mock.patch.object(mp, '_maybe_refresh_cache_for_state_changing_command'), \
@@ -14911,7 +15060,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                  mock.patch.object(mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Movie', 'library2': 'Movie'}), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1'], 'library2': ['/m/library2']}}}), \
                  mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
-                 mock.patch.object(mp, 'my_plex_file_operation', return_value=(True, '/m/library2/A')), \
+                 mock.patch.object(mp, 'my_plex_file_operation', side_effect=_nothing_in_the_way), \
+                 mock.patch.object(mp, '_make_folder', return_value=True), \
                  mock.patch.object(mp, 'ensure_plex_api', return_value=fake_plex), \
                  contextlib.redirect_stdout(buf):
                 result = mp.cmd_move(['library2', 'Movie:1'], yes=True)
