@@ -14762,6 +14762,19 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             self.assertEqual(sorted(os.path.basename(name) for name in trashed), ['A.mkv', 'poster.jpg', 'trailer.mkv'])
             self.assertIn(f"with it: {os.path.join(root, 'library2', 'A (2023)', 'trailer.mkv')}", out)
 
+    def test_replacing_a_movie_whose_folder_has_the_same_name(self):
+        """On the Plex machine itself: the folder there stopped the move."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'Film', 'library1', 'Film/Film.mkv')
+            self._movie(root, 2, 'Film', 'library2', 'Film/Film.mkv', 'old.jpg')
+            result, out, err = self._mv_to_library2(root, 'Movie:1', force=True)
+            self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['Film/Film.mkv'])
+            with open(os.path.join(root, 'library2', 'Film/Film.mkv'), encoding='utf-8') as f:
+                self.assertIn('library1', f.read())
+            trashed = self._tree(os.path.join(root, 'trash'))
+            self.assertEqual(sorted(os.path.basename(name) for name in trashed), ['Film.mkv', 'old.jpg'])
+
     def test_replacing_a_movie_leaves_another_one_in_its_folder(self):
         with tempfile.TemporaryDirectory() as root:
             self._movie(root, 1, 'A', 'library1', 'A/a.mkv')
@@ -15121,6 +15134,34 @@ class TestSortNewSeasonWrapper(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(root, 'Show', 's01', 'Show.e01.mkv')))
         self.assertFalse(os.path.exists(wrapper))
         self.assertEqual(series['file'], os.path.join(root, 'Show'))
+
+    def test_a_wrapper_that_still_holds_something_is_not_called_removed(self):
+        """An empty folder in it keeps it: on the Plex machine itself it was
+        reported as removed all the same."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        wrapper = os.path.join(root, 'Show.s01.release')
+        os.makedirs(os.path.join(wrapper, 'Sample'))
+        open(os.path.join(wrapper, 'Show.e01.mkv'), 'w').close()
+        series = _make_movie(10, 'Show', wrapper, version='Series', library='lib6')
+        series['type'] = 'Series'
+        media.OBJ_BY_ID, media.OBJ_BY_FILEPATH = {'Series:10': series}, {}
+        self.mp.CACHE = {'library_stats': {'locations': {'lib6': [root]}}}
+        self.mp.PLEX_DB_REMOTE_HOST = None
+        out = io.StringIO()
+        with mock.patch.object(self.mp, 'load_disk_map_sidecar', return_value={}), \
+             mock.patch.object(self.mp, 'save_disk_map_sidecar'), \
+             mock.patch.object(self.mp, 'update_and_save_cache'), \
+             mock.patch.object(self.mp, 'build_media_cache_dict'), \
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None), \
+             contextlib.redirect_stdout(out):
+            done = self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
+        self.assertTrue(os.path.exists(os.path.join(wrapper, 'Sample')), out.getvalue())
+        self.assertIn(f'NOT EMPTY: {wrapper}', out.getvalue())
+        self.assertNotIn('wrapper removed', out.getvalue())
+        self.assertEqual(done, set())
 
 
 class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
@@ -18363,6 +18404,51 @@ class _RealFiles(unittest.TestCase):
                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             result = act(mp)
         return result, said.getvalue()
+
+
+class TestCheckFindsFilesAndFolders(_RealFiles):
+    """CHECK says a file or a folder is there, on the server and locally.
+
+    The reason it exists: locally a folder was 'not there', so what asks
+    before it moves or trashes one behaved differently on the Plex machine
+    itself."""
+
+    def _check(self, path: str, host: str | None, **more: bool) -> tuple[bool, str | None]:
+        result, _said = self._said(lambda mp: mp.my_plex_file_operation('CHECK', path, host, **more))
+        return result
+
+    def test_a_file_and_a_folder_are_there(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('F/f.mkv', 'one')
+                for name in ('F', 'F/f.mkv'):
+                    path = os.path.join(self.files, name)
+                    self.assertEqual(self._check(path, host), (True, path))
+                    self.assertTrue(self._check(path, host, skip_alternatives=True)[0], path)
+
+    def test_nothing_is_there(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                path = os.path.join(self.files, 'F')
+                self.assertEqual(self._check(path, host), (False, None))
+                self.assertFalse(self._check(path, host, skip_alternatives=True)[0])
+
+    def test_a_folder_is_found_and_trashed_at_its_other_root(self):
+        """The path Plex names is another machine's; the folder is here."""
+        from unittest import mock
+        mp = _main_module()
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('disk/F/f.mkv', 'one')
+                named, here = '/no/such/root/F', os.path.join(self.files, 'disk/F')
+                with mock.patch.object(mp, 'get_alternative_paths', return_value=[named, here]):
+                    self.assertEqual(self._check(named, host), (True, here))
+                    trash = os.path.join(self.files, 'trash')
+                    os.mkdir(trash)
+                    result, said = self._said(lambda mp: mp.my_plex_file_operation(
+                        'TRASH', named, host, trash_dir=trash))
+                self.assertTrue(result[0], said)
+                self.assertFalse(os.path.exists(here), said)
 
 
 class TestRenameKeepsWhatIsThere(_RealFiles):
@@ -24947,6 +25033,7 @@ _UNITTEST_SCOPES = {
     'typecheck':          [TestTypeCheck],
     'run-tests':          [TestRunTestsTAP, TestSuiteRunList, TestDeployedCopyWithItsSuite],
     'launcher':           [TestLauncherAndModules],
+    'check':              [TestCheckFindsFilesAndFolders],
     'rename-taken':       [TestRenameKeepsWhatIsThere],
     'move-taken':         [TestMoveKeepsWhatIsThere],
     'sidecars':           [TestSidecarsGoWithTheirVideo],

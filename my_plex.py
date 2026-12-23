@@ -11366,7 +11366,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
               bytes (what --sort-new's 'touch' leaves behind)
 
     Returns:
-        For CHECK: (exists: bool, resolved_filepath or None)
+        For CHECK: (exists: bool, a file or a folder; resolved_filepath or None)
         For TRASH/RENAME/MOVE: (success: bool, result_path: str or None)
         For REMOVE_REPLACED/RMDIR: (success: bool, None)
         For LIST_DIR: (success: bool, list_of_files: list or None)
@@ -11374,7 +11374,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
     # Resolve filepath using alternative paths (unless explicitly disabled)
     skip_alternatives = kwargs.get('skip_alternatives', False)
     if not skip_alternatives:
-        resolved_filepath, exists = resolve_path(filepath, remote_host)
+        # A folder counts as a file does.  With a remote host it is looked for
+        # there only: a folder on a mount here says nothing about the server.
+        resolved_filepath, exists = resolve_path(filepath, remote_host, check='file' if remote_host else 'any')
         if operation == 'CHECK':
             # For CHECK operation, return the resolved path if it exists
             return (exists, resolved_filepath if exists else None)
@@ -11549,7 +11551,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
     else:
         # Local operations
         if operation == 'CHECK':
-            exists = os.path.isfile(filepath)
+            exists = os.path.exists(filepath)
             return (exists, None)
 
         elif operation == 'TRASH':
@@ -12532,7 +12534,10 @@ def check_file_exists(filepath: str, remote_host: str | None = None) -> bool:
 
 
 def check_file_exists_with_path(filepath: str, remote_host: str | None = None) -> tuple[bool, str | None]:
-    """Check if file exists and return the resolved path
+    """Check if a file exists and return the resolved path
+
+    Here only a FILE counts, where my_plex_file_operation('CHECK') takes a
+    folder too: a media file's folder can be here while the file is on the server.
 
     This function automatically checks alternative paths using ALTERNATIVE_ROOTPATHS.
     Unlike check_file_exists(), this returns both the existence status AND the resolved path.
@@ -12551,7 +12556,8 @@ def check_file_exists_with_path(filepath: str, remote_host: str | None = None) -
         if exists:
             print(f"File found at: {path}")  # Might print: /Volumes/2/watch.v/movie.mp4
     """
-    return my_plex_file_operation('CHECK', filepath, remote_host)
+    resolved_path, exists = resolve_path(filepath, remote_host, check='file')
+    return (exists, resolved_path if exists else None)
 
 
 def has_other_video_files_in_dir(directory: str, exclude_file: str, remote_host: str | None = None) -> bool:
@@ -42521,7 +42527,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
                       f"→ {dest_season_dir}/  (wrapper removed)")
             else:
                 print(f"  ⚠ NOT EMPTY: {wrapper_dir} — contents moved but the wrapper "
-                      f"still holds something (dotfiles?), left in place")
+                      f"still holds something (an empty folder?), left in place")
         else:
             print(f"  ⚠ {series_key}: {wrapper_failed} file(s) failed — wrapper kept")
 
