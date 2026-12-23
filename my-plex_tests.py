@@ -3154,6 +3154,8 @@ class TestOndiskLabels(unittest.TestCase):
         _put(PLEX_Media, 'OBJ_BY_ID', objs)
         _put(PLEX_Media, 'OBJ_BY_SERIES_EPISODES', seasons or {})
         _put(PLEX_Media, 'OBJ_BY_SERIES', {})
+        _put(PLEX_Media, 'OBJ_BY_FILEPATH', {fi['filepath']: [key] for key, obj in objs.items()
+                                             for fi in obj['files'].values()})
         _put(PLEX_Media, 'OBJ_BY_ONDISK_LABEL', build_ondisk_labels_index())
         _put(mp, 'CACHE', cache or {})
         _put(mp, 'update_and_save_cache', mock.Mock())
@@ -3251,6 +3253,20 @@ class TestOndiskLabels(unittest.TestCase):
         movie['files']['small']['filesize'] = 5_000_000_000
         self._marked(['Movie:1'])
         self.assertEqual(renames, [(folder, 'Film (2023) [reencode]')])
+
+    def test_reencode_mark_brings_the_cache_along(self):
+        """After --mark the cache holds the new paths and their labels: the
+        nightly --reencode --resolve reads what is labelled from the cache,
+        and found nothing until the next --update-cache."""
+        keys, _renames = self._reencode_library({'Season 1/a.mkv': (1, 3), 'Season 1/b.mkv': (1, 1), 'Season 2/c.mkv': (2, 3)})
+        self._marked(keys, dry_run=True)
+        self.assertEqual(PLEX_Media.OBJ_BY_ONDISK_LABEL, {})
+        self._marked(keys)
+        root = '/lib/library1/tagesschau'
+        paths = [f'{root}/Season 1/a [reencode].mkv', f'{root}/Season 1/b.mkv', f'{root}/Season 2 [reencode]/c.mkv']
+        self.assertEqual(sorted(PLEX_Media.OBJ_BY_FILEPATH), paths)
+        self.assertEqual([_main_module().media_record(k)['files']['orig']['filepath'] for k in keys], paths)
+        self.assertEqual(sorted(PLEX_Media.OBJ_BY_ONDISK_LABEL['reencode']), ['Episode:1', 'Episode:3'])
 
     def test_reencode_mark_leaves_a_labelled_place_alone(self):
         """A second --mark renames nothing: below a labelled folder, and for a
@@ -21968,6 +21984,17 @@ class TestReencodeResolve(unittest.TestCase):
         self.cache('Movie:6', new, added=200)
         plan = self.m.reencode_labelled_plan(None)
         self.assertEqual([i.key for i in plan], ['Movie:6', 'Movie:5'])
+
+    def test_only_the_labelled_version_of_an_item_is_encoded(self):
+        """Two versions of one movie, the big one labelled: the plan is that
+        file alone.  It held both, so the small one was encoded too -- and its
+        original removed."""
+        big = self.put('Film (2023)/Film big [reencode].mkv')
+        small = self.put('Film (2023)/Film small.mkv')
+        self.cache('Movie:7', big)
+        movie = self.m.media_record('Movie:7')
+        movie['files']['v2'] = {**movie['files']['v1'], 'filepath': small}
+        self.assertEqual([i.path for i in self.m.reencode_labelled_plan(None)], [big])
 
     def test_a_folder_label_moves_onto_the_files_not_encoded_yet(self):
         """A series labelled at its folder, one episode encoded: the folder

@@ -33641,9 +33641,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 remove_count += 1
             else:
                 labeled_count += 1
+            new_path = os.path.join(os.path.dirname(path), new_name)
             if path in file_paths:
-                rename_file_siblings(path, os.path.join(os.path.dirname(path), new_name), remote_host=remote_host,
-                                     dry_run=dry_run, log_prefix=f"  {pfx}")
+                rename_file_siblings(path, new_path, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
+            if not dry_run:
+                _update_cache_child_paths(path, new_path)
 
         # --- SUMMARY ---
         print()
@@ -33668,6 +33670,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print(f"\n  Refreshing on-disk labels in cache...")
             refresh_ondisk_labels_from_cache()
             update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
+                                   'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
                                    'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
             print(f"  Cache updated. Run --scan to update Plex library paths.")
 
@@ -39867,7 +39870,8 @@ def reencode_labelled_plan(scope: list[str] | None) -> list[ReencodeItem]:
             continue
         for fi in obj['files'].values():
             path = fi.get('filepath') or ''
-            if path and path not in seen and os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
+            # The index names the item; of its versions, only the labelled ones
+            if _label_marker() in path and path not in seen and os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
                 seen.add(path)
                 found.append((obj.get('addedAt') or 0, _reencode_item(key, path)))
     found.sort(key=lambda added_item: -added_item[0])
