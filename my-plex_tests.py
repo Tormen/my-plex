@@ -14484,6 +14484,53 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertEqual(self._index().get(old), ['Movie:9'])
         self.assertEqual(self._index().get(new), ['Movie:1'])
 
+    def _naming_resolve(self, root: str, rules: dict[str, dict[str, str]]) -> tuple[int, str]:
+        """`--naming --resolve --yes` with RULES on the real files of
+        ROOT/library1: how many it renamed, and what it printed."""
+        from unittest import mock
+        mp = self.mp
+        said = io.StringIO()
+        with mock.patch.object(mp, 'NAMING_RULES', rules), \
+             mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {
+                 'library1': [os.path.join(root, 'library1')]}}}), \
+             mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+             mock.patch.object(mp, 'load_disk_map_sidecar', return_value={}), \
+             mock.patch.object(mp, 'save_disk_map_sidecar'), \
+             mock.patch.object(mp, 'update_and_save_cache'), \
+             mock.patch.object(mp, 'build_media_cache_dict'), \
+             mock.patch.object(mp, '_write_resolve_log', return_value=None), \
+             contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
+        return applied, said.getvalue()
+
+    def test_naming_resolve_changes_the_case_of_a_name(self):
+        """On a Mac's disk 'Film.mkv' is there already: it is film.mkv itself."""
+        for rule, before, after in (('MOVIE_FILE', 'box/film.mkv', 'box/Film.mkv'),
+                                    ('MOVIE_DIR', 'film/a.mkv', 'Film/a.mkv')):
+            with self.subTest(rule=rule), tempfile.TemporaryDirectory() as root:
+                self._movie(root, 1, 'Film', 'library1', before)
+                applied, said = self._naming_resolve(root, {rule: {'template': '{TITLE}'}})
+                self.assertEqual(applied, 1, said)
+                self.assertEqual(self._tree(os.path.join(root, 'library1')), [after])
+                self.assertEqual(self._index(), {os.path.join(root, 'library1', after): ['Movie:1']})
+                self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+
+    def test_naming_resolve_leaves_the_name_another_one_has(self):
+        """Another file or folder Plex does not list has the new name."""
+        for rule, before, there in (('MOVIE_FILE', 'box/a.mkv', 'box/Film.mkv'),
+                                    ('MOVIE_DIR', 'a/a.mkv', 'Film/b.mkv')):
+            with self.subTest(rule=rule), tempfile.TemporaryDirectory() as root:
+                library = os.path.join(root, 'library1')
+                self._movie(root, 1, 'Film', 'library1', before)
+                self._write(os.path.join(library, os.path.dirname(there)), (os.path.basename(there),))
+                applied, said = self._naming_resolve(root, {rule: {'template': '{TITLE}'}})
+                self.assertEqual(applied, 0, said)
+                self.assertEqual(self._tree(library), sorted((before, there)))
+                self.assertIn('already, both stay as they are', said)
+                self.assertIn('FAILED    : 1', said)
+                self.assertEqual(self._index(), {os.path.join(library, before): ['Movie:1']})
+                self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+
     def test_process_single_library_removed_entry_keeps_the_other_key(self):
         from unittest import mock
         import types

@@ -30941,15 +30941,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             old_path, new_path = entry['old_path'], entry['new_path']
             new_name = os.path.basename(new_path)
             is_dir = entry['rule'].endswith('_DIR')
-            # Never clobber: the plan checked the cache, the disk is checked here.
-            target_exists, _ = my_plex_file_operation('CHECK', new_path, PLEX_DB_REMOTE_HOST)
-            if target_exists:
-                failed.append(entry)
-                log_entries.append({'key': entry['key'], 'rule': entry['rule'],
-                                    'old_path': old_path, 'new_path': new_path,
-                                    'status': 'failed', 'reason': 'target exists on disk'})
-                print(f"  ✗ FAILED  : {old_path} → {new_name}   (target exists on disk)")
-                continue
+            # Never clobber: the plan checked the cache, the rename checks the
+            # disk -- where a change of case only finds the file itself.
             ok, _ = rename_file(old_path, new_name, remote_host=PLEX_DB_REMOTE_HOST)
             if not ok:
                 failed.append(entry)
