@@ -2973,29 +2973,6 @@ class TestReencode(unittest.TestCase):
         src = self._read_script()
         self.assertIn("use -V to show details", src)
 
-    def test_reencode_rollup_season(self):
-        """_list_reencode_candidates must check season-level rollup."""
-        src = self._read_script()
-        self.assertIn("season_rollup", src)
-        self.assertIn("'full'", src)
-
-    def test_reencode_rollup_show(self):
-        """_list_reencode_candidates must check series-level rollup."""
-        src = self._read_script()
-        self.assertIn("series_full", src)
-        self.assertIn("ALL", src)
-
-    def test_reencode_returns_count(self):
-        """_list_reencode_candidates must return total file count."""
-        src = self._read_script()
-        import re
-        match = re.search(r'def _list_reencode_candidates\(.*?\n(.*?)(?=\n    @staticmethod)', src, re.DOTALL)
-        assert match is not None, "the pattern above did not match"
-        self.assertIsNotNone(match, "Must find _list_reencode_candidates body")
-        body = match.group(1)
-        self.assertIn("return 0", body, "Must return 0 when no candidates")
-        self.assertIn("return total_file_count", body, "Must return total count")
-
     def test_reencode_in_problems_help(self):
         """--help problems must surface --reencode (auto-generated from the registry)."""
         src = self._read_script()
@@ -3050,12 +3027,6 @@ class TestReencode(unittest.TestCase):
         """_mark_reencode_candidates_on_disk must print REENCODE MARK SUMMARY."""
         src = self._read_script()
         self.assertIn("REENCODE MARK SUMMARY", src)
-
-    def test_mark_warns_mislabeled(self):
-        """_mark_reencode_candidates_on_disk must warn about labeled-but-below-threshold items."""
-        src = self._read_script()
-        self.assertIn("mislabeled_keys", src)
-        self.assertIn("BELOW threshold", src)
 
     def test_detect_reinject_in_remaining_args(self):
         """--detect must be re-injected into remaining_args."""
@@ -3188,6 +3159,148 @@ class TestOndiskLabels(unittest.TestCase):
         _put(mp, 'update_and_save_cache', mock.Mock())
         _put(mp, 'my_plex_file_operation', _op)
         return renames
+
+    LIBRARY1 = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
+
+    def _reencode_library(self, files: dict[str, tuple[int, float]], unsafe: tuple[str, ...] = (),
+                          exclude: tuple[str, ...] = ('_TVOON_DE.',)) -> tuple[list[str], list[tuple[str, str]]]:
+        """Make FILES -- {path under /lib/library1/tagesschau: (season, Mbps)} --
+        the episodes 1, 2, ... of one series, the whole cache; UNSAFE: those
+        whose codecs no MKV takes.  Returns their keys and _on_library's renames."""
+        from unittest import mock
+        mp = _main_module()
+        eps: dict[str, MediaRecord] = {}
+        seasons: dict[str, Any] = {}
+        for n, (path, (season, mbps)) in enumerate(files.items(), 1):
+            ep = _make_episode(n, f'e{n}', os.path.normpath(f'/lib/library1/tagesschau/{path}'), 'Series:9',
+                               'tagesschau', season, n, version='orig', filesize=int(mbps * 1_000_000 / 8 * 1320))
+            if path in unsafe:
+                ep['video_codec'], ep['audio_codec'] = 'msmpeg4v3', 'wmav2'
+            eps[f'Episode:{n}'] = ep
+            seasons.setdefault(f'S{season:02d}', {})[f'E{n:02d}'] = {'orig': [f'Episode:{n}']}
+        renames = self._on_library(eps, {'Series:9': seasons}, cache=self.LIBRARY1)
+        for name, value in (('REENCODE_THRESHOLD_MBPS', 2.0), ('REENCODE_EXCLUDE_FILEPATH_CONTAINS', list(exclude))):
+            patch: Any = mock.patch.object(mp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return list(eps), renames
+
+    def _listed(self, keys: list[str]) -> tuple[int, str]:
+        """What --reencode returns and prints for KEYS."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            count = PLEX_Media._list_reencode_candidates(keys, None)
+        return count, out.getvalue()
+
+    def _marked(self, keys: list[str], dry_run: bool = False, force: bool = False) -> str:
+        """What --reencode --mark prints for KEYS."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            PLEX_Media._mark_reencode_candidates_on_disk(keys, None, 'reencode', False, dry_run=dry_run, force=force)
+        return out.getvalue()
+
+    def test_reencode_mark_labels_the_files_reencode_lists(self):
+        """--reencode --mark labels what --reencode lists: not the 3 Mbps
+        recording REENCODE_EXCLUDE_FILEPATH_CONTAINS keeps out, but the 1 Mbps
+        .avi no container change saves.  It did the reverse of both, reading
+        the bitrate alone, and the nightly job encodes what is labelled."""
+        keys, renames = self._reencode_library({'Season 1/x_TVOON_DE.mkv': (1, 3), 'Season 1/y.avi': (1, 1)},
+                                               unsafe=('Season 1/y.avi',))
+        count, listed = self._listed(keys)
+        self.assertEqual(count, 1)
+        self.assertIn('/y.avi', listed)
+        self.assertNotIn('_TVOON_DE', listed)
+        tried = self._marked(keys, dry_run=True)
+        self.assertIn('Would rename: y.avi', tried)
+        self.assertNotIn('_TVOON_DE', tried)
+        self.assertEqual(renames, [])
+        self._marked(keys)
+        self.assertEqual(renames, [('/lib/library1/tagesschau/Season 1/y.avi', 'y [reencode].avi')])
+
+    def test_reencode_mark_labels_a_folder_only_when_all_below_it_needs_it(self):
+        """A folder's label has every file below it encoded, so a season or
+        series folder is labelled only when each cached file below it needs it
+        -- a special and another version count -- and --reencode shows the path
+        --mark labels.  A library's own folder is never labelled."""
+        series = '/lib/library1/tagesschau'
+        cases: list[tuple[dict[str, tuple[int, float]], list[str]]] = [
+                ({'Season 1/a.mkv': (1, 3), 'Season 2/b.mkv': (2, 3)}, [series]),
+                ({'Season 1/a.mkv': (1, 3), 'Season 2/b.mkv': (2, 1)}, [f'{series}/Season 1']),
+                ({'Season 1/a.mkv': (1, 3), 'Specials/b.mkv': (0, 1)}, [f'{series}/Season 1']),
+                ({'Season 1/a.mkv': (1, 3), 'Season 1/b_TVOON_DE.mkv': (1, 3)}, [f'{series}/Season 1/a.mkv']),
+                ({'../a.mkv': (1, 3)}, ['/lib/library1/a.mkv'])]
+        for files, labelled in cases:
+            with self.subTest(files=files):
+                keys, renames = self._reencode_library(files)
+                listed = self._listed(keys)[1]
+                self._marked(keys)
+                self.assertEqual([path for path, _ in renames], labelled)
+                for path in labelled:
+                    self.assertRegex(listed, rf'(?m)  {re.escape(path)}$')
+
+    def test_reencode_mark_reads_every_version_of_a_movie(self):
+        """A movie's folder is labelled only when each of its versions needs a
+        re-encode; else the version that does, by its own path."""
+        folder = '/lib/library1/Film (2023)'
+        movie = _make_movie(1, 'Film', f'{folder}/Film small.mkv', version='small', filesize=500_000_000)
+        movie['files']['big'] = {**movie['files']['small'], 'filepath': f'{folder}/Film big.mkv', 'filesize': 5_000_000_000}
+        renames = self._on_library({'Movie:1': movie}, cache=self.LIBRARY1)
+        self._marked(['Movie:1'])
+        self.assertEqual(renames, [(f'{folder}/Film big.mkv', 'Film big [reencode].mkv')])
+        renames.clear()
+        movie['files']['small']['filesize'] = 5_000_000_000
+        self._marked(['Movie:1'])
+        self.assertEqual(renames, [(folder, 'Film (2023) [reencode]')])
+
+    def test_reencode_mark_leaves_a_labelled_place_alone(self):
+        """A second --mark renames nothing: below a labelled folder, and for a
+        labelled file, the label is there."""
+        for path in ('Season 1 [reencode]/a.mkv', 'Season 1/a [reencode].mkv'):
+            with self.subTest(path=path):
+                keys, renames = self._reencode_library({path: (1, 3), 'Season 2/b.mkv': (2, 1)})
+                self._marked(keys)
+                self.assertEqual(renames, [])
+
+    def test_reencode_mark_force_unlabels_what_needs_none(self):
+        """--mark warns of a labelled file that needs no re-encode, excluded
+        ones too; --force takes the label off where it sits, and a file below
+        that folder which needs one gets its own.  A folder that also holds
+        files outside the scope given keeps its label."""
+        season = '/lib/library1/tagesschau/Season 1'
+        keys, renames = self._reencode_library({'Season 1 [reencode]/a.mkv': (1, 3), 'Season 1 [reencode]/b.mkv': (1, 1),
+                                                'Season 1/c_TVOON_DE [reencode].mkv': (1, 3)})
+        warned = self._marked(keys)
+        self.assertIn('2 file(s) have [reencode] but need no re-encode', warned)
+        self.assertRegex(warned, r'WARNING Episode:2 .*\(1\.0 Mbps\)')
+        self.assertRegex(warned, r'WARNING Episode:3 .*\(3\.0 Mbps, excluded by REENCODE_EXCLUDE_FILEPATH_CONTAINS\)')
+        self.assertEqual(renames, [])
+        self.assertIn('label kept', self._marked(['Episode:2'], force=True))
+        self.assertEqual(renames, [])
+        self._marked(keys, force=True)
+        self.assertEqual(renames, [(f'{season} [reencode]/a.mkv', 'a [reencode].mkv'),
+                                   (f'{season}/c_TVOON_DE [reencode].mkv', 'c_TVOON_DE.mkv'),
+                                   (f'{season} [reencode]', 'Season 1')])
+
+    def test_reencode_takes_a_multi_episode_file_once(self):
+        """A file that holds two episodes is listed and labelled once, under
+        its first episode."""
+        path = 'Season 1/x S01E01-E02.mkv'
+        keys, renames = self._reencode_library({path: (1, 3), 'Season 1/b.mkv': (1, 1), 'Season 1/c.mkv': (1, 3)})
+        first, second = (_main_module().media_record(key) for key in ('Episode:1', 'Episode:3'))
+        for episode in (first, second):
+            episode['multi_episode_siblings'] = ['Episode:1', 'Episode:3']
+        second['files'] = first['files']
+        count, listed = self._listed(keys)
+        self.assertEqual((count, listed.count(path)), (1, 1))
+        self._marked(keys)
+        self.assertEqual([p for p, _ in renames], [f'/lib/library1/tagesschau/{path}'])
+
+    def test_reencode_filter_and_list_agree(self):
+        """The --reencode filter keeps the items --reencode lists."""
+        keys, _ = self._reencode_library({'Season 1/x_TVOON_DE.mkv': (1, 3), 'Season 1/y.mkv': (1, 3), 'Season 1/z.mkv': (1, 1)})
+        parsed = PLEX_Media._parse_filter_sub_expr('--reencode')
+        assert parsed is not None
+        self.assertEqual([k for k in keys if parsed[1](PLEX_Media.OBJ_BY_ID[k], {})], ['Episode:2'])
 
     def test_reencode_mark_keeps_the_extension_of_a_file(self):
         """The label of a single file goes before its extension, and its .srt
@@ -8658,22 +8771,6 @@ class TestMultiEpisodeSiblings(unittest.TestCase):
         multi-episode file is listed exactly once."""
         content = self._read_script()
         idx = content.index('def _list_broken_files(')
-        end = content.index('\n    @staticmethod', idx + 1)
-        section = content[idx:end]
-        self.assertIn('_is_multi_ep_non_leader', section)
-
-    def test_reencode_list_skips_multi_ep_non_leader(self):
-        """_list_reencode_candidates must skip non-leader siblings."""
-        content = self._read_script()
-        idx = content.index('def _list_reencode_candidates(')
-        end = content.index('\n    @staticmethod', idx + 1)
-        section = content[idx:end]
-        self.assertIn('_is_multi_ep_non_leader', section)
-
-    def test_reencode_mark_skips_multi_ep_non_leader(self):
-        """_mark_reencode_candidates_on_disk must skip non-leader siblings."""
-        content = self._read_script()
-        idx = content.index('def _mark_reencode_candidates_on_disk(')
         end = content.index('\n    @staticmethod', idx + 1)
         section = content[idx:end]
         self.assertIn('_is_multi_ep_non_leader', section)

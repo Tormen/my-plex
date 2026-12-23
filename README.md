@@ -172,9 +172,11 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 
 ### Re-encoding what is labelled (`--reencode --resolve`)
 
-`--reencode` lists what needs re-encoding; `--reencode --mark` labels it
-`[reencode]` on disk (a movie folder, a series or season folder, or single
-episode files). `--reencode --resolve [SCOPE]` encodes everything labelled:
+`--reencode` lists what needs re-encoding; `--reencode --mark` labels the same
+files `[reencode]` on disk: a movie, season or series folder when every cached
+file below it needs it, else the single file. A path matching
+`REENCODE_EXCLUDE_FILEPATH_CONTAINS` is neither listed nor labelled.
+`--reencode --resolve [SCOPE]` encodes everything labelled:
 
 - **What it takes:** every video file under a labelled folder, and every
   labelled file, from the cache's `ondisk_labels_index` -- nothing is read

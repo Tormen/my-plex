@@ -466,7 +466,7 @@ _my-plex() {
             'plex2disk:Sync Plex metadata to disk'
             'plex-disk-sync:Bidirectional Plex/disk sync'
             'problems:Problem detection overview'
-            'reencode:High-bitrate detection and labeling'
+            'reencode:What needs re-encoding: detection and labeling'
             'rename:Episode file renaming'
             'renumber:Episode renumbering'
             'scan:Library scanning'
@@ -541,9 +541,9 @@ _my-plex() {
         '--excess-versions[List entries with too many file versions]:limit:'
         '--problems[Run all problem detection checks (add -V for details)]'
         '--reencode[List media files that need reencode: high bitrate, or outdated container with codecs that cannot stream-copy]'
-        '--mark[Detect high-bitrate candidates and write on-disk labels (use with --reencode; respects --try)]'
+        '--mark[Write on-disk labels for the files --reencode lists (use with --reencode; respects --try)]'
         '--detect[Deprecated alias for --reencode (candidates are now always listed)]'
-        '--force[With --reencode --mark: also remove labels from items below threshold]'
+        '--force[With --reencode --mark: also remove labels from files that need no re-encode]'
         '--now[With --reencode --resolve: run now, ignoring the window of REENCODE_SCHEDULE]'
         '--test-mail[Send ONE test mail through MAIL_CMD; exit 75 when it could only be queued]'
         '--scan[Trigger Plex lib.refresh() (re-walk disk on the server) + sync cache. Does NOT re-probe files via ffmpeg — add --force-metadata for that.]'
@@ -6128,31 +6128,34 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("This keeps the --reencode list MINIMAL: only items that genuinely need")
             print("a re-encode (which is destructive and CPU-expensive).")
             print()
-            print("Episodes roll up to season/series level when all items in a group qualify.")
+            print("Episodes roll up to the season or series folder when every file below it qualifies.")
             print()
             print("REASON column: shown as `[needs_reencode_container]` next to the bitrate")
             print("info when an item is flagged for the container reason; pure-bitrate")
             print("flags omit the column for back-compat readability.")
             print()
             print("ROLLUP DISPLAY:")
-            print("  Individual episodes   → shown per episode")
-            print("  All eps in a season   → shown as one Season row")
-            print("  All seasons in a series → shown as one Series row")
+            print("  One row per path --mark would label:")
+            print("  Every cached file below the series folder qualifies → one Series row")
+            print("  Every cached file below a season folder qualifies   → one Season row")
+            print("  Else                                                → one row per file")
+            print("  A special, a second version or an excluded file that needs nothing keeps")
+            print("  the folder above it out: a folder's label has every file below it encoded.")
             print()
             print("LABEL LEVEL (with --mark):")
             print("  The level at which [reencode] is written on disk honors the scope you")
             print("  pass on the command line — labeling never escalates above what you asked:")
             print("    my-plex Show:XXX    --reencode --mark   → may label series dir")
-            print("                                              (only if ALL non-special seasons")
-            print("                                               exceed the threshold)")
+            print("                                              (whatever the bitrates)")
             print("    my-plex Season:XXX  --reencode --mark   → always labels the season dir")
             print("                                              (never escalates to series,")
             print("                                               even if it's the only season)")
             print("    my-plex Episode:XXX --reencode --mark   → always labels the episode file")
             print("                                              (never escalates to season/series)")
-            print("    my-plex --reencode --mark                → threshold-driven rollup")
-            print("                                              (labels series/season/file at")
-            print("                                               the highest fully-flagged level)")
+            print("    my-plex --reencode --mark                → the files --reencode lists, on the")
+            print("                                              highest folder of the item below")
+            print("                                              which every file qualifies, else on")
+            print("                                              the file; never a library's folder")
             print()
             print("  The cache is always synced after labeling: Season.file / Show.file and")
             print("  every affected episode filepath are rewritten to match the on-disk state,")
@@ -6160,10 +6163,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("MODES:")
             print()
-            print("  --reencode           List reencode candidates above threshold (read-only).")
+            print("  --reencode           List the files that need a re-encode (read-only).")
             print()
-            print("  --reencode --mark    Detect candidates and write on-disk labels via SSH rename.")
-            print("                       Warns about labeled items below threshold.")
+            print("  --reencode --mark    Write on-disk labels for the same files, via SSH rename.")
+            print("                       Warns about labeled files that need no re-encode.")
             print("                       Always prints a SUMMARY.")
             print()
             print("  --reencode --mark --try")
@@ -6172,7 +6175,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                       prefixed with [DRY-RUN].")
             print()
             print("  --reencode --mark --force")
-            print("                       Also REMOVES labels from items below threshold.")
+            print("                       Also REMOVES labels from files that need no re-encode,")
+            print("                       unless the labeled folder also holds files outside")
+            print("                       the scope given.")
             print()
             print("  When AUTO_MARK_ON_DISK = True (default in PROBLEMS2DISK config),")
             print("  --problems also runs detection and marks automatically.")
@@ -6264,13 +6269,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("EXAMPLES:")
             print()
-            print("  my-plex --reencode                        # List candidates above threshold")
+            print("  my-plex --reencode                        # List what needs a re-encode")
             print("  my-plex --reencode lib4              # Limit to one library")
             print()
             print("  my-plex --reencode --mark                 # Detect + write on-disk labels")
             print("  my-plex --reencode --mark --try           # Dry-run: preview labels/renames")
             print("  my-plex --reencode lib4 --mark       # Detect + label one library")
-            print("  my-plex --reencode --mark --force         # Also remove labels below threshold")
+            print("  my-plex --reencode --mark --force         # Also remove labels not needed")
             print("  my-plex --reencode --mark --force --try   # Preview --force without writes")
             print()
             print("  my-plex --reencode --resolve --try        # Tonight's plan, nothing encoded")
@@ -28799,7 +28804,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         labeltext       = reencode_cfg.get('LABELTEXT_ON_DISK', 'reencode')
         _remove_existing = reencode_cfg.get('REMOVE_EXISTING_LABELS', False)
 
-        # Always show what candidates exist above threshold
+        # Always show the candidates
         print(f"\n--- Reencode Candidates for '{media_identifier}' (threshold: {REENCODE_THRESHOLD_MBPS} Mbps) ---")
         PLEX_Media._list_reencode_candidates(obj_keys, library_name=None)
 
@@ -31311,112 +31316,29 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def _list_reencode_candidates(obj_keys: list[str], library_name: str | None) -> int:
-        """List media files whose avg bitrate exceeds REENCODE_THRESHOLD_MBPS.
-        For series: rolls up episodes → seasons → show when ALL items in a group are flagged.
-        Columns: KEY  DETAILS(bitrate/size/duration)  LABELED  FILEPATH
-        Returns total count of flagged files."""
+        """List the media files that need a re-encode (_reencode_files), and
+        return how many.  Episodes are listed per path --mark would label
+        (_reencode_label_places): a series, a season, or a single file.
+        Columns: KEY  DETAILS(bitrate/size/duration)  LABELED  FILEPATH"""
         threshold  = REENCODE_THRESHOLD_MBPS
-        labeltext  = PROBLEMS2DISK.get('reencode', {}).get('LABELTEXT_ON_DISK', 'reencode')
-        lbl_marker = f"{ONDISK_LABEL_START_MARKER}{labeltext}{ONDISK_LABEL_END_MARKER}"
-
-        flagged_movies: list[tuple[float, int, int, str, str, int, str, str, str, bool, str]] = []
-        # {series_key: {s_str: {e_str: [(bitrate, filesize, dur_ms, cache_key, ep_title, filepath, version, labeled)]}}}
-        flagged_ep_by_series: dict[str, dict[str, dict[str, list[tuple[float, int, int, str, str, str, str, None, str]]]]] = {}
-        series_meta: dict[str, tuple[str, str]] = {}  # {series_key: (series_title, library)}
-
-        for key in set(obj_keys):
-            obj = media_record(key)
-            if not obj:
-                continue
-            obj_type = obj.get('type', '')
-            if obj_type not in ('Movie', 'Movie*', 'Episode', 'Episode*'):
-                continue
-            if library_name and obj.get('library') != library_name:
-                continue
-            # Skip non-leader siblings of Plex multi-episode files — the
-            # leader evaluates the shared physical file exactly once.
-            if PLEX_Media._is_multi_ep_non_leader(key, obj):
-                continue
-            duration_ms = obj.get('duration') or 0
-            if duration_ms < 60_000:  # skip clips < 1 min
-                continue
-            files_dict = obj.get('files', {})
-            for version, file_info in files_dict.items():
-                filesize = file_info.get('filesize') or 0
-                if not filesize:
-                    continue
-                # v1.4: classifier-driven gating — listed only when the
-                # action is 'reencode' (high_bitrate or
-                # needs_reencode_container).  Outdated-container files
-                # with safe codecs go to --remux instead, NOT here:
-                # --reencode lists only what a cheaper migration cannot fix.
-                _cls = _classify_migration_action(obj, version=version)
-                if _cls['action'] != 'reencode':
-                    continue
-                bitrate_mbps = _cls['bitrate_mbps'] or 0
-                reasons_str = ','.join(_cls['reasons']) or 'high_bitrate'
-                filepath = file_info.get('filepath', '')
-                if REENCODE_EXCLUDE_FILEPATH_CONTAINS and any(s in filepath for s in REENCODE_EXCLUDE_FILEPATH_CONTAINS):
-                    continue
-                lib = obj.get('library', '?')
-                if obj_type in ('Movie', 'Movie*'):
-                    title = obj.get('title', '?')
-                    year = obj.get('year', 0)
-                    # For movies: label may be on the file OR on the movie-dir (parent)
-                    movie_dir = os.path.dirname(filepath) if filepath else ''
-                    labeled = (labeltext in parse_ondisk_labels(os.path.basename(filepath)) or
-                               labeltext in parse_ondisk_labels(os.path.basename(movie_dir)))
-                    flagged_movies.append((bitrate_mbps, filesize, duration_ms, lib, title, year, key, filepath, version, labeled, reasons_str))
-                else:
-                    series_key = obj.get('series_key', '')
-                    if not series_key:
-                        continue
-                    s_str = obj.get('S_str', 'S?')
-                    e_str = obj.get('E_str', 'E?')
-                    ep_title = obj.get('title', '')
-                    if series_key not in flagged_ep_by_series:
-                        flagged_ep_by_series[series_key] = {}
-                        series_meta[series_key] = (obj.get('series', series_key), lib)
-                    # Store filepath for level-specific labeled checks at render time
-                    # an Episode always carries S_str and E_str (None only on a Movie / Series)
-                    flagged_ep_by_series[series_key].setdefault(s_str, {}).setdefault(e_str, []).append(  # pyright: ignore[reportArgumentType, reportCallIssue]
-                        (bitrate_mbps, filesize, duration_ms, key, ep_title, filepath, version, None, reasons_str)
-                    )
-
-        total_file_count = len(flagged_movies) + sum(
-            len(eps) for s in flagged_ep_by_series.values()
-            for season in s.values()
-            for eps in season.values()
-        )
+        lbl_marker = _label_marker()
+        needed = [f for f in _reencode_files_in(obj_keys, library_name) if f.reasons]
+        total_file_count = len(needed)
 
         if not total_file_count:
             scope = f" in '{library_name}'" if library_name else ""
             print(f"  No reencode candidates{scope} found (threshold: {threshold} Mbps).")
             return 0
 
-        def _fmt_item(br: float, sz: float, dur_ms: float) -> str:
-            return f"{br:.1f}Mbps/{format_filesize(int(sz)).replace(' ', '')}/{int(dur_ms/60000)}min"
-
-        def _fmt_avg(items: list[tuple[float, int, int, str, str, str, str, None, str]], n: int | None = None) -> str:
-            n = n or len(items)
-            avg_br = sum(i[0] for i in items) / n
-            avg_sz = sum(i[1] for i in items) / n
-            return f"avg {avg_br:.1f}Mbps/{format_filesize(int(avg_sz)).replace(' ', '')} ({n} eps)"
-
-        def _sample_fp(seasons_dict: dict[str, dict[str, list[tuple[float, int, int, str, str, str, str, None, str]]]]) -> str:
-            for s_eps in seasons_dict.values():
-                for e_items in s_eps.values():
-                    if e_items:
-                        return e_items[0][5]
-            return ''
-
-        def _labeled_at_dir(dirpath: str) -> bool:
-            """True if the label is on the directory itself (not inherited from parent/child)."""
-            return labeltext in parse_ondisk_labels(os.path.basename(dirpath)) if dirpath else False
-
-        def _labeled_at_file(filepath: str) -> bool:
-            """True if the label is on the episode filename itself."""
-            return labeltext in parse_ondisk_labels(os.path.basename(filepath)) if filepath else False
+        def _details(files: list[ReencodeFile]) -> str:
+            n = len(files)
+            bitrate = sum(f.bitrate_mbps for f in files) / n
+            size = format_filesize(int(sum(f.filesize for f in files) / n)).replace(' ', '')
+            if n > 1:
+                return f"avg {bitrate:.1f}Mbps/{size} ({n} eps)"
+            why = ','.join(files[0].reasons)    # high_bitrate alone shows in the bitrate
+            return (f"{bitrate:.1f}Mbps/{size}/{files[0].duration_ms // 60000}min"
+                    + (f" [{why}]" if why != 'high_bitrate' else ''))
 
         key_w = 20
         det_w = 30
@@ -31424,91 +31346,62 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         hdr   = f"  {'KEY':<{key_w}}  {'DETAILS':<{det_w}}  {'LABELED':<{lbl_w}}  FILE/PATH"
         sep   = "  " + "-" * (key_w + det_w + lbl_w + 14)
 
-        def _row(cache_key: str, details: str, labeled: bool, filepath: str, indent: int = 0) -> None:
-            pad = ' ' * (indent * 2)
-            k   = f"{pad}{cache_key}"
-            lbl = lbl_marker if labeled else ''
-            print(f"  {k:<{key_w}}  {details:<{det_w}}  {lbl:<{lbl_w}}  {filepath}")
+        def _row(cache_key: str, files: list[ReencodeFile], path: str, indent: int = 0) -> None:
+            """LABELED: every one of FILES has the label, on itself or on a folder above it."""
+            k   = f"{'  ' * indent}{cache_key}"
+            lbl = lbl_marker if all(lbl_marker in f.path for f in files) else ''
+            print(f"  {k:<{key_w}}  {_details(files):<{det_w}}  {lbl:<{lbl_w}}  {path}")
 
-        # --- MOVIES ---
-        if flagged_movies:
-            flagged_movies.sort(key=lambda x: (-x[0], x[3].lower(), x[4].lower()))
-            print(f"\n  MOVIES  ({len(flagged_movies)} file(s) — high bitrate ≥{threshold} Mbps OR outdated container with unsafe codecs)")
+        why_listed = f"high bitrate >{threshold} Mbps OR outdated container with unsafe codecs"
+        movies   = [f for f in needed if f.obj['type'].startswith('Movie')]
+        episodes = [f for f in needed if not f.obj['type'].startswith('Movie')]
+
+        if movies:
+            movies.sort(key=lambda f: (-f.bitrate_mbps, f.obj.get('library', '').lower(), f.obj.get('title', '').lower()))
+            print(f"\n  MOVIES  ({len(movies)} file(s) — {why_listed})")
             print(hdr)
             print(sep)
-            for br, sz, dur_ms, lib, title, year, cache_key, filepath, version, labeled, reasons_str in flagged_movies:
-                # Append REASON to details when it's not the implicit
-                # high_bitrate-only case (so the simple bitrate column
-                # stays readable for the common path).
-                _details = _fmt_item(br, sz, dur_ms)
-                if reasons_str and reasons_str != 'high_bitrate':
-                    _details = f"{_details} [{reasons_str}]"
-                _row(cache_key, _details, labeled, filepath)
+            for f in movies:
+                _row(f.key, [f], f.path)
 
-        # --- SERIES: rollup logic ---
-        if flagged_ep_by_series:
-            total_ep_files = sum(
-                len(eps)
-                for s in flagged_ep_by_series.values()
-                for season in s.values()
-                for eps in season.values()
-            )
-            print(f"\n  SERIES  ({total_ep_files} episode file(s) across {len(flagged_ep_by_series)} series — high bitrate ≥{threshold} Mbps OR outdated container with unsafe codecs)")
+        if episodes:
+            by_series: dict[str, dict[str, list[ReencodeFile]]] = {}    # {series_key: {label place: files}}
+            for place, files in _reencode_label_places(needed).items():
+                for f in files:
+                    if not f.obj['type'].startswith('Movie'):
+                        by_series.setdefault(f.obj.get('series_key') or '', {}).setdefault(place, []).append(f)
+            print(f"\n  SERIES  ({len(episodes)} episode file(s) across {len(by_series)} series — {why_listed})")
             print(hdr)
             print(sep)
 
-            for series_key in sorted(flagged_ep_by_series, key=lambda k: (series_meta[k][1].lower(), series_meta[k][0].lower())):
-                series_title, lib = series_meta[series_key]
-                flagged_seasons   = flagged_ep_by_series[series_key]
+            def _of_series(series_key: str) -> tuple[str, str]:
+                obj = next(iter(by_series[series_key].values()))[0].obj
+                return obj.get('library', '?'), obj.get('series') or series_key
 
-                all_seasons_data = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-                all_season_keys  = [s for s in all_seasons_data if s != 'S00']
+            def _slot(f: ReencodeFile) -> tuple[str, str, str]:
+                return f.obj.get('S_str') or 'S?', f.obj.get('E_str') or 'E?', f.path
 
-                season_rollup: dict[str, str] = {}
-                for s_str, ep_dict_total in all_seasons_data.items():
-                    if s_str not in flagged_seasons:
-                        season_rollup[s_str] = 'none'
-                        continue
-                    season_rollup[s_str] = 'full' if set(flagged_seasons[s_str]) >= set(ep_dict_total) else 'partial'
+            for series_key in sorted(by_series, key=lambda k: tuple(part.lower() for part in _of_series(k))):
+                places = by_series[series_key]
+                seasons_of = {place: {_slot(f)[0] for f in files} for place, files in places.items()}
+                all_seasons = set(PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}))
+                first = next(iter(places))
+                if len(places) == 1 and first != places[first][0].path and seasons_of[first] >= all_seasons:
+                    _row(series_key, places[first], first)
+                    continue
+                # part of a series: the series as group header, then its seasons and episodes
+                lib, title = _of_series(series_key)
+                print(f"  {series_key:<{key_w}}  [{lib}]  {title}")
+                for place in sorted(places, key=lambda p: min(map(_slot, places[p]))):
+                    files = places[place]
+                    key = files[0].key
+                    if len(files) > 1:
+                        season = next(iter(seasons_of[place]))
+                        key = (series_key if len(seasons_of[place]) > 1 else
+                               (PLEX_Media.OBJ_BY_SERIES.get(series_key) or {}).get(season, season))
+                    _row(key, files, place, indent=1)
 
-                series_full = bool(all_season_keys) and all(season_rollup.get(s, 'none') == 'full' for s in all_season_keys)
-
-                all_items_flat = [item for s in flagged_seasons.values() for eps in s.values() for item in eps]
-
-                if series_full:
-                    sample_fp  = _sample_fp(flagged_seasons)
-                    series_dir = os.path.dirname(os.path.dirname(sample_fp)) if sample_fp else ''
-                    labeled    = _labeled_at_dir(series_dir)   # labeled only if series DIR has the label
-                    _row(series_key, _fmt_avg(all_items_flat), labeled, series_dir)
-                else:
-                    # Partial show: print show as group header, then seasons/episodes
-                    print(f"  {series_key:<{key_w}}  [{lib}]  {series_title}")
-                    for s_str in sorted(flagged_seasons.keys()):
-                        ep_dict        = flagged_seasons[s_str]
-                        rollup         = season_rollup.get(s_str, 'partial')
-                        season_key     = (PLEX_Media.OBJ_BY_SERIES.get(series_key) or {}).get(s_str, s_str)
-                        season_items   = [item for eps in ep_dict.values() for item in eps]
-                        if rollup == 'full':
-                            sample_fp  = next((i[5] for i in season_items if i[5]), '')
-                            season_dir = os.path.dirname(sample_fp) if sample_fp else ''
-                            labeled    = _labeled_at_dir(season_dir)   # labeled only if SEASON DIR has the label
-                            _row(season_key, _fmt_avg(season_items), labeled, season_dir, indent=1)
-                        else:
-                            for e_str in sorted(ep_dict.keys()):
-                                items    = ep_dict[e_str]
-                                avg_br   = sum(i[0] for i in items) / len(items)
-                                avg_sz   = sum(i[1] for i in items) / len(items)
-                                avg_dur  = sum(i[2] for i in items) / len(items)
-                                ep_key   = items[0][3]
-                                ep_fp    = items[0][5]
-                                ep_reasons = items[0][8] if len(items[0]) > 8 else ''
-                                labeled  = _labeled_at_file(ep_fp)   # labeled only if EPISODE FILE has the label
-                                _details = _fmt_item(avg_br, avg_sz, avg_dur)
-                                if ep_reasons and ep_reasons != 'high_bitrate':
-                                    _details = f"{_details} [{ep_reasons}]"
-                                _row(ep_key, _details, labeled, ep_fp, indent=1)
-
-        print(f"\n  Total: {total_file_count} file(s) needing reencode (bitrate ≥{threshold} Mbps or container/codec migration)")
+        print(f"\n  Total: {total_file_count} file(s) needing reencode (bitrate >{threshold} Mbps or container/codec migration)")
         return total_file_count
 
     # Regex to extract S0xE0x from a filename (case-insensitive, any padding)
@@ -32192,7 +32085,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 def _reenc_fn(obj: dict[str, Any], fi: dict[str, Any]) -> bool:
                     if obj.get('type') not in ('Movie', 'Episode'):
                         return False
-                    return _classify_migration_action(obj).get('action') == 'reencode'
+                    return any(f.reasons for f in _reencode_files('', obj))
                 return '--reencode', _reenc_fn
             if sub == '--remux':
                 def _remux_fn(obj: dict[str, Any], fi: dict[str, Any]) -> bool:
@@ -33680,272 +33573,90 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def _mark_reencode_candidates_on_disk(obj_keys: list[str], library_name: str | None, labeltext: str,
                                           remove_existing: bool, dry_run: bool = False,
                                           force: bool = False) -> None:
-        """Label or remove on-disk label for reencode candidates.
-
-        Placement rules (same as detection rollup):
-          - Movie          → label on movie directory
-          - Show (all seasons flagged) → label on series directory
-          - Season (all eps flagged)   → label on season directory
-          - Individual episodes        → label on episode file(s) + sibling files
+        """Write the on-disk label for the files --reencode lists, where
+        _reencode_label_places puts it: on a movie's, series' or season's
+        folder, or on a single file and its sibling files (.srt, .nfo).
 
         dry_run: print what would happen but do not rename anything.
-        force:   also REMOVE the label from items that are BELOW threshold.
-        Prints WARNINGS for items that are labeled but below threshold.
+        force:   also REMOVE the label from the files that need no re-encode.
+        Prints a WARNING for each labelled file that needs none.
         Always prints a SUMMARY at the end.
         """
         start = ONDISK_LABEL_START_MARKER
         end   = ONDISK_LABEL_END_MARKER
-        label_marker = f"{start}{labeltext}{end}"
+        marker = _label_marker()
         pfx = "[DRY-RUN] " if dry_run else ""
+        remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
 
         _label_pattern = re.escape(start) + r'(?:(?!' + re.escape(start) + r'|' + re.escape(end) + r').)+' + re.escape(end)
 
-        def _add_label_to_name(name: str, is_file: bool = False) -> str:
-            """NAME with the label, its other labels taken out first when remove_existing."""
-            return _with_label(re.sub(_label_pattern, '', name).strip() if remove_existing else name, is_file)
+        files  = _reencode_files_in(obj_keys, library_name)
+        needed = [f for f in files if f.reasons]
+        mislabeled = [f for f in files if not f.reasons and marker in f.path]
 
-        def _do_rename(path: str, new_name: str, remote_host: str | None) -> tuple[bool, str]:
-            """Execute or simulate a rename. Returns (success, new_path)."""
-            parent = os.path.dirname(path)
-            old_name = os.path.basename(path)
-            if new_name == old_name:
-                return True, path
-            if dry_run:
-                print(f"  {pfx}Would rename: {old_name}")
-                print(f"              → {new_name}")
-                return True, os.path.join(parent, new_name)
-            success, _new_path = my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)
-            if success:
-                print(f"  Renamed: {old_name}\n        → {new_name}")
-                return True, os.path.join(parent, new_name)
-            print(f"  WARNING: rename failed: {old_name}", file=sys.stderr)
-            return False, path
-
-        remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
-
-        # --- Build above/below threshold sets from cache ---
-        threshold = REENCODE_THRESHOLD_MBPS
-        flagged_movies: list[tuple[str, MediaRecord, str]] = []  # (key, obj, fp)  — above threshold
-        flagged_ep_by_series: dict[str, dict[str | None, dict[str | None, str]]] = {}  # series_key → {s_str → {e_str → fp}}
-        series_meta: dict[str, tuple[str, str]] = {}  # series_key → (series_title, lib)
-
-        for key in set(obj_keys):
-            obj = PLEX_Media.OBJ_BY_ID.get(key)
-            if not obj:
-                continue
-            obj_type = obj.get('type', '')
-            if obj_type not in ('Movie', 'Movie*', 'Episode', 'Episode*'):
-                continue
-            if obj['type'] == 'Collection':     # never, after the line above: narrows obj
-                continue
-            if library_name and obj.get('library') != library_name:
-                continue
-            # Skip non-leader siblings of Plex multi-episode files — the
-            # leader evaluates the shared physical file exactly once.
-            if PLEX_Media._is_multi_ep_non_leader(key, obj):
-                continue
-            duration_ms = obj.get('duration') or 0
-            if duration_ms < 60_000:
-                continue
-            files_dict = obj.get('files', {})
-            is_above = any(
-                (size := fi.get('filesize') or 0) > 0 and
-                (size * 8) / (duration_ms / 1000) / 1_000_000 >= threshold
-                for fi in files_dict.values()
-            )
-            fp = next((fi.get('filepath', '') for fi in files_dict.values() if fi.get('filepath')), '')
-            if is_above:
-                if obj_type in ('Movie', 'Movie*'):
-                    flagged_movies.append((key, obj, fp))
-                else:
-                    series_key = obj.get('series_key', '')
-                    if not series_key:
+        # --- Labels to take off: where the label of a file that needs none sits ---
+        strip: set[str] = set()
+        if mislabeled:
+            outside = _cached_media_paths() - {f.path for f in files}
+            print(f"\n  {pfx}WARNING: {len(mislabeled)} file(s) have [{labeltext}] but need no re-encode"
+                  f" (threshold: {REENCODE_THRESHOLD_MBPS} Mbps):")
+            for f in mislabeled:
+                why = f"{f.bitrate_mbps:.1f} Mbps" + (", excluded by REENCODE_EXCLUDE_FILEPATH_CONTAINS" if f.excluded else "")
+                print(f"    WARNING {f.key}  [{f.obj.get('library', '?')}]  {f.obj.get('title', '')}  ({why})  {f.path}")
+                for path in [*_item_folders(f), f.path] if force else []:
+                    if marker not in os.path.basename(path) or path in strip:
                         continue
-                    s_str = obj.get('S_str', 'S?')
-                    e_str = obj.get('E_str', 'E?')
-                    flagged_ep_by_series.setdefault(series_key, {})
-                    flagged_ep_by_series[series_key].setdefault(s_str, {})[e_str] = fp
-                    series_meta[series_key] = (obj.get('series', series_key), obj.get('library', '?'))
+                    if any(p.startswith(path + os.sep) for p in outside):
+                        print(f"      label kept: {path} also holds files outside this scope")
+                        continue
+                    strip.add(path)
 
-        # --- Find labeled-but-below-threshold items (warnings for --mark; core action for --force) ---
-        labeled_keys = set(PLEX_Media.OBJ_BY_ONDISK_LABEL.get(labeltext, []))
-        if library_name:
-            labeled_keys = {k for k in labeled_keys
-                            if (PLEX_Media.OBJ_BY_ID.get(k) or {}).get('library') == library_name}
-        above_keys = {k for k, _, _ in flagged_movies}
-        for sk, seasons in flagged_ep_by_series.items():
-            for ss, eps in seasons.items():
-                for es in eps:
-                    for k in labeled_keys:
-                        o = PLEX_Media.OBJ_BY_ID.get(k) or {}
-                        if (o.get('series_key') == sk
-                                and o.get('S_str') == ss
-                                and o.get('E_str') == es):
-                            above_keys.add(k)
-                            break
-        # Simpler: keys in labeled_keys that are NOT above threshold
-        flagged_obj_keys: set[str] = set()
-        for key in set(obj_keys):
-            obj = PLEX_Media.OBJ_BY_ID.get(key)
-            if not obj: continue
-            obj_type = obj.get('type', '')
-            if obj_type not in ('Movie', 'Movie*', 'Episode', 'Episode*'): continue
-            if obj['type'] == 'Collection': continue    # never, after the line above: narrows obj
-            if library_name and obj.get('library') != library_name: continue
-            if PLEX_Media._is_multi_ep_non_leader(key, obj): continue
-            duration_ms = obj.get('duration') or 0
-            if duration_ms < 60_000: continue
-            files_dict = obj.get('files', {})
-            is_above = any(
-                (size := fi.get('filesize') or 0) > 0 and
-                (size * 8) / (duration_ms / 1000) / 1_000_000 >= threshold
-                for fi in files_dict.values()
-            )
-            if is_above:
-                flagged_obj_keys.add(key)
-        mislabeled_keys = labeled_keys - flagged_obj_keys  # labeled but below threshold
+        # --- Labels to add: each place whose files do not all carry it already ---
+        def _stays_labeled(f: ReencodeFile) -> bool:
+            return any(marker in os.path.basename(p) and p not in strip for p in [*_item_folders(f), f.path])
 
-        renamed_count = 0
+        new_names = {path: _without_label(os.path.basename(path)) for path in strip}
+        file_paths = {f.path for f in files}
+        for place, covered in _reencode_label_places(needed).items():
+            if not all(_stays_labeled(f) for f in covered):
+                name = os.path.basename(place)
+                new_names[place] = _with_label(re.sub(_label_pattern, '', name).strip() if remove_existing else name,
+                                               is_file=place in file_paths)
+
+        # --- Rename, deepest path first: the paths above it stay valid ---
+        labeled_count = 0
         remove_count  = 0
-        skip_count    = 0
         fail_count    = 0
-
-        # --- Warn / remove mislabeled items ---
-        if mislabeled_keys:
-            print(f"\n  {'[DRY-RUN] ' if dry_run else ''}WARNING: {len(mislabeled_keys)} item(s) have [{labeltext}] but are BELOW threshold ({threshold} Mbps):")
-            for k in sorted(mislabeled_keys):
-                obj = PLEX_Media.OBJ_BY_ID.get(k) or {}
-                obj_type = obj.get('type', '')
-                lib = obj.get('library', '?')
-                title = obj.get('title', k)
-                files_dict = obj.get('files', {})
-                fp = next((fi.get('filepath', '') for fi in files_dict.values() if fi.get('filepath')), '')
-                duration_ms = obj.get('duration') or 1
-                mbps = max(
-                    ((fi.get('filesize') or 0) * 8) / (duration_ms / 1000) / 1_000_000
-                    for fi in files_dict.values()
-                ) if files_dict else 0.0
-                print(f"    WARNING [{lib}]  {title}  ({mbps:.1f} Mbps — below {threshold} Mbps threshold)")
-                if force:
-                    # Remove label from the path where it lives
-                    _path = fp
-                    # For movies, remove from dir; episodes same (label may be on dir)
-                    for candidate in ([os.path.dirname(fp), fp] if fp else []):
-                        cname = os.path.basename(candidate)
-                        if label_marker in cname:
-                            new_name = _without_label(cname)
-                            ok, _ = _do_rename(candidate, new_name, remote_host)
-                            if ok:
-                                remove_count += 1
-                            else:
-                                fail_count += 1
-                            break
-
-        # --- Add labels: Movies ---
-        for key, obj, fp in flagged_movies:
-            if not fp:
-                skip_count += 1
-                continue
-            movie_dir = os.path.dirname(fp)
-            new_name = _add_label_to_name(os.path.basename(movie_dir))
-            ok, new_dir = _do_rename(movie_dir, new_name, remote_host)
-            if ok and new_dir != movie_dir:
-                renamed_count += 1
-            elif not ok:
-                fail_count += 1
-
-        # --- Add labels: Episodes with rollup ---
-        for series_key, flagged_seasons in flagged_ep_by_series.items():
-            all_seasons_data = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-            all_season_keys = [s for s in all_seasons_data if s != 'S00']
-
-            season_rollup: dict[str | None, str] = {}
-            for s_str, ep_dict_total in all_seasons_data.items():
-                if s_str not in flagged_seasons:
-                    season_rollup[s_str] = 'none'
-                    continue
-                flagged_e = set(flagged_seasons[s_str].keys())
-                total_e   = set(ep_dict_total.keys())
-                season_rollup[s_str] = 'full' if flagged_e >= total_e else 'partial'
-
-            series_full = (bool(all_season_keys) and
-                         all(season_rollup.get(s, 'none') == 'full' for s in all_season_keys))
-
-            sample_fp = next((fp for s in flagged_seasons.values() for fp in s.values() if fp), None)
-            if not sample_fp:
-                skip_count += 1
-                continue
-            season_dir = os.path.dirname(sample_fp)
-            series_dir = os.path.dirname(season_dir)
-
-            if series_full:
-                new_name = _add_label_to_name(os.path.basename(series_dir))
-                ok, new_dir = _do_rename(series_dir, new_name, remote_host)
-                if ok and new_dir != series_dir:
-                    renamed_count += 1
-                elif not ok:
-                    fail_count += 1
+        for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):
+            old_name, new_name = os.path.basename(path), new_names[path]
+            if dry_run:
+                print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
+            elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
+                print(f"  Renamed: {old_name}\n        → {new_name}")
             else:
-                for s_str in flagged_seasons:
-                    rollup = season_rollup.get(s_str, 'partial')
-                    season_fp = next(iter(flagged_seasons[s_str].values()), None)
-                    if not season_fp:
-                        skip_count += 1
-                        continue
-                    s_season_dir = os.path.dirname(season_fp)
-                    if rollup == 'full':
-                        new_name = _add_label_to_name(os.path.basename(s_season_dir))
-                        ok, new_dir = _do_rename(s_season_dir, new_name, remote_host)
-                        if ok and new_dir != s_season_dir:
-                            renamed_count += 1
-                        elif not ok:
-                            fail_count += 1
-                    else:
-                        for e_str, fp in flagged_seasons[s_str].items():
-                            if not fp:
-                                skip_count += 1
-                                continue
-                            new_name = _add_label_to_name(os.path.basename(fp), is_file=True)
-                            ok, new_fp = _do_rename(fp, new_name, remote_host)
-                            if ok and new_fp != fp:
-                                renamed_count += 1
-                                # Rename sibling files (.srt, .nfo, etc.)
-                                base_no_ext = os.path.splitext(fp)[0]
-                                new_base_no_ext = os.path.splitext(new_fp)[0]
-                                parent = os.path.dirname(fp)
-                                ok2, listing = my_plex_file_operation('LIST_DIR', parent, remote_host, maxdepth=1)
-                                if ok2 and listing:
-                                    for sibling in listing:
-                                        if sibling != fp and sibling.startswith(base_no_ext + '.'):
-                                            ext = sibling[len(base_no_ext):]
-                                            sib_new = os.path.basename(new_base_no_ext + ext)
-                                            _do_rename(sibling, sib_new, remote_host)
-                            elif not ok:
-                                fail_count += 1
+                print(f"  WARNING: rename failed: {path}", file=sys.stderr)
+                fail_count += 1
+                continue
+            if path in strip:
+                remove_count += 1
+            else:
+                labeled_count += 1
+            if path in file_paths:
+                rename_file_siblings(path, os.path.join(os.path.dirname(path), new_name), remote_host=remote_host,
+                                     dry_run=dry_run, log_prefix=f"  {pfx}")
 
         # --- SUMMARY ---
-        total_candidates = len(flagged_movies) + sum(
-            len(eps) for series_seasons in flagged_ep_by_series.values()
-            for eps in series_seasons.values()
-        )
         print()
         print("=" * 76)
         print(f"{pfx}REENCODE MARK SUMMARY")
         print("=" * 76)
         print(f"  Threshold:           {REENCODE_THRESHOLD_MBPS} Mbps / {int(REENCODE_THRESHOLD_MBPS * _MB_PER_HOUR_PER_MBPS)} MB/hr")
-        print(f"  Candidates (above):  {total_candidates}")
-        if dry_run:
-            print(f"  Would label:         {renamed_count}")
-        else:
-            print(f"  Labeled:             {renamed_count}")
-        if mislabeled_keys:
+        print(f"  Candidates:          {len(needed)} file(s)")
+        print(f"  {'Would label' if dry_run else 'Labeled'}:".ljust(23) + f"{labeled_count} path(s)")
+        if mislabeled:
+            print(f"  Need no re-encode:   {len(mislabeled)} labelled file(s)" + ("" if force else "  (use --force to remove labels)"))
             if force:
-                action = "Removed (--force)" if not dry_run else "Would remove (--force)"
-                print(f"  {action}: {remove_count}  (were labeled but below threshold)")
-            else:
-                print(f"  WARNING below threshold: {len(mislabeled_keys)}  (use --force to remove labels)")
-        if skip_count:
-            print(f"  Skipped (no path):   {skip_count}")
+                print(f"  {'Would unlabel' if dry_run else 'Unlabeled'}:".ljust(23) + f"{remove_count} path(s)")
         if fail_count:
             print(f"  Rename failures:     {fail_count}")
         if dry_run:
@@ -33953,7 +33664,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print(f"  (Dry run — no files were renamed. Remove --try to apply.)")
         print("=" * 76)
 
-        if not dry_run and renamed_count > 0:
+        if not dry_run and labeled_count + remove_count > 0:
             print(f"\n  Refreshing on-disk labels in cache...")
             refresh_ondisk_labels_from_cache()
             update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
@@ -37685,6 +37396,93 @@ def _classify_migration_action(obj: Mapping[str, Any], version: str | None = Non
     return {'action': 'none', 'reasons': [], 'lang': lang,
             'filepath': filepath, 'version': version,
             'bitrate_mbps': bitrate_mbps, 'ext': ext}
+
+
+@dataclass(frozen=True)
+class ReencodeFile:
+    """One media file of a Movie or Episode, as --reencode judges it."""
+    key: str
+    obj: Mapping[str, Any]
+    path: str
+    filesize: int
+    duration_ms: int
+    bitrate_mbps: float
+    reasons: tuple[str, ...]    # why it needs a re-encode; empty: it needs none
+    excluded: bool              # its path matches REENCODE_EXCLUDE_FILEPATH_CONTAINS
+
+
+def _reencode_files(key: str, obj: Mapping[str, Any]) -> list[ReencodeFile]:
+    """Every file of the Movie or Episode OBJ with its verdict: the one test
+    --reencode, its --mark, the --reencode filter and the season table share.
+    A clip under a minute, a file without a known size and an excluded path
+    need no re-encode, whatever the classifier says; the exclusion reads the
+    path without the [reencode] label, which would hide a pattern ending at
+    the extension."""
+    found: list[ReencodeFile] = []
+    duration_ms: int = obj.get('duration') or 0
+    files: dict[str, FileEntry] = obj.get('files') or {}
+    for version, entry in files.items():
+        path = entry.get('filepath') or ''
+        if not path:
+            continue
+        filesize = entry.get('filesize') or 0
+        plain = _without_label(path)
+        excluded = any(s in plain for s in REENCODE_EXCLUDE_FILEPATH_CONTAINS or ())
+        verdict = _classify_migration_action(obj, version=version)
+        needed = verdict['action'] == 'reencode' and duration_ms >= 60_000 and filesize > 0 and not excluded
+        found.append(ReencodeFile(key, obj, path, filesize, duration_ms, verdict['bitrate_mbps'] or 0.0,
+                                  tuple(verdict['reasons']) if needed else (), excluded))
+    return found
+
+
+def _reencode_files_in(obj_keys: list[str], library_name: str | None) -> list[ReencodeFile]:
+    """_reencode_files of every Movie and Episode among OBJ_KEYS (in
+    LIBRARY_NAME, when given); a multi-episode file once, under its leader."""
+    found: list[ReencodeFile] = []
+    for key in sorted(set(obj_keys)):
+        obj = media_record(key)
+        if (obj is None or obj['type'] not in ('Movie', 'Movie*', 'Episode', 'Episode*')
+                or (library_name and obj.get('library') != library_name)
+                or PLEX_Media._is_multi_ep_non_leader(key, obj)):
+            continue
+        found.extend(_reencode_files(key, obj))
+    return found
+
+
+def _item_folders(file: ReencodeFile) -> list[str]:
+    """The folders that belong to FILE's item, highest first: a movie's own,
+    an episode's series and season folder."""
+    parent = os.path.dirname(file.path)
+    return [parent] if file.obj['type'].startswith('Movie') else [os.path.dirname(parent), parent]
+
+
+def _cached_media_paths() -> set[str]:
+    """The path of every media file in the cache."""
+    return {path for obj in PLEX_Media.OBJ_BY_ID.values() if obj['type'] != 'Collection'
+            for entry in (obj.get('files') or {}).values() if (path := entry.get('filepath') or '')}
+
+
+def _reencode_label_places(needed: list[ReencodeFile]) -> dict[str, list[ReencodeFile]]:
+    """Where the [reencode] label of the files NEEDED goes: {path: the files
+    it covers}.  A label on a folder has every file below it encoded, so the
+    path is the highest folder of the item below which every cached file is
+    one of NEEDED, else the file itself; never a library's own folder."""
+    needed_paths = {f.path for f in needed}
+    library_stats: dict[str, Any] = CACHE.get('library_stats', {}) or {}
+    locations: dict[str, list[str]] = library_stats.get('locations', {}) or {}
+    closed = {'', '/'}
+    # a path under each library folder closes that folder and all above it
+    for path in [os.path.join(p, '_') for paths in locations.values() for p in (paths or []) if p] + sorted(
+            _cached_media_paths() - needed_paths):
+        folder = os.path.dirname(path)
+        while folder not in closed:
+            closed.add(folder)
+            folder = os.path.dirname(folder)
+    places: dict[str, list[ReencodeFile]] = {}
+    for f in needed:
+        place = next((d for d in _item_folders(f) if d not in closed), f.path)
+        places.setdefault(place, []).append(f)
+    return places
 
 
 def _resolve_target_to_cache_keys_via_filepath(target: object) -> list[str]:
@@ -46157,17 +45955,13 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
                                 ep_count += 1
                                 ep_obj: MediaRecord | CollectionRecord | dict[str, Any] = PLEX_Media.OBJ_BY_ID.get(ep_key, {})
                                 duration_ms = ep_obj.get('duration') or 0
+                                reencode_count += sum(1 for f in _reencode_files(ep_key, ep_obj) if f.reasons)
                                 for fi in ep_obj.get('files', {}).values():
                                     filesize = fi.get('filesize') or 0
                                     if filesize and duration_ms >= 60_000:
                                         total_filesize += filesize
                                         total_duration_ms += duration_ms
                                         file_count += 1
-                                        bitrate_mbps = (filesize * 8) / (duration_ms / 1000) / 1_000_000
-                                        fp = fi.get('filepath', '')
-                                        excluded = REENCODE_EXCLUDE_FILEPATH_CONTAINS and any(s in fp for s in REENCODE_EXCLUDE_FILEPATH_CONTAINS)
-                                        if bitrate_mbps >= REENCODE_THRESHOLD_MBPS and not excluded:
-                                            reencode_count += 1
                                     fm = fi.get('file_metadata')
                                     if fm:
                                         if fm.get('broken'):
@@ -47100,7 +46894,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         PLEX_Media._list_episode_numbering_issues(obj_keys, library_name)
         return
 
-    # Handle --reencode [SCOPE]: list candidates above threshold; --mark writes on-disk labels
+    # Handle --reencode [SCOPE]: list the files that need a re-encode; --mark writes their on-disk labels
     reencode_val = safe_getattr(cmd_args, 'reencode', None)
     if reencode_val is not None:
         if safe_getattr(cmd_args, 'resolve', False) or safe_getattr(args, 'resolve', False):
@@ -47125,8 +46919,8 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         dry_run     = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         force       = safe_getattr(cmd_args, 'force', False) or safe_getattr(args, 'force', False)
 
-        # Always list candidates above threshold
-        print(f"\n--- Reencode Candidates{scope} (avg bitrate ≥ {REENCODE_THRESHOLD_MBPS} Mbps / {int(REENCODE_THRESHOLD_MBPS * _MB_PER_HOUR_PER_MBPS)} MB/hr) ---")
+        # Always list the candidates
+        print(f"\n--- Reencode Candidates{scope} (avg bitrate > {REENCODE_THRESHOLD_MBPS} Mbps / {int(REENCODE_THRESHOLD_MBPS * _MB_PER_HOUR_PER_MBPS)} MB/hr, or a container that cannot be remuxed) ---")
         PLEX_Media._list_reencode_candidates(obj_keys, library_name)
 
         if force_mark:
@@ -48418,10 +48212,10 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--library-language-mismatch', metavar='SCOPE', nargs='*', default=None, help="List items whose audio language disagrees with their library's configured language (AUTO_RESOLVE_AUDIO_LANGUAGE_BY_LIBRARY). Use --help library-language-mismatch for details.")
     GLOBAL_CMD_PARSER.add_argument('--bad-structure', '--nested-media', metavar='SCOPE', nargs='*', default=None, dest='bad_structure', help="List items whose on-disk path is nested too deeply for Plex's expected flat layout. Movies should sit at library_root/wrapper/file (≤1 dir below root); Episodes at library_root/series[/season]/file (≤2 dirs). Anything deeper is flagged — typically a downloader that extracted an archive into a subdirectory. SCOPE: library / cache key / Plex ID / title / filepath. Use --help bad-structure for details.")
     GLOBAL_CMD_PARSER.add_argument('--episode-numbering-issues', metavar='SCOPE', nargs='?', const=True, default=None, help=argparse.SUPPRESS)  # Deprecated — use --renumber --plex instead
-    GLOBAL_CMD_PARSER.add_argument('--reencode', metavar='SCOPE', nargs='*', default=None, help=f"List media files that need reencode: high bitrate (≥ {REENCODE_THRESHOLD_MBPS} Mbps) OR outdated container with codecs that can't stream-copy.  Files with safe codecs in outdated containers go to --remux instead, not here.  Use --mark to write on-disk labels.")
-    GLOBAL_CMD_PARSER.add_argument('--mark', action='store_true', default=False, help="Detect high-bitrate candidates and write on-disk labels (use with --reencode). Respects --try for dry-run.")
+    GLOBAL_CMD_PARSER.add_argument('--reencode', metavar='SCOPE', nargs='*', default=None, help=f"List media files that need reencode: high bitrate (> {REENCODE_THRESHOLD_MBPS} Mbps) OR outdated container with codecs that can't stream-copy.  Files with safe codecs in outdated containers go to --remux instead, not here.  Use --mark to write on-disk labels.")
+    GLOBAL_CMD_PARSER.add_argument('--mark', action='store_true', default=False, help="Write on-disk labels for the files --reencode lists (use with --reencode). Respects --try for dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--detect', action='store_true', default=False, help=argparse.SUPPRESS)  # Deprecated — candidates are always listed by --reencode
-    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --reencode --mark: also remove labels from items now below the threshold.")
+    GLOBAL_CMD_PARSER.add_argument('--force', action='store_true', default=False, help="With --reencode --mark: also remove labels from files that need no re-encode.")
     GLOBAL_CMD_PARSER.add_argument('--renumber', metavar='SCOPE', nargs='*', default=None, help="List episodes with incorrect S0xE0x numbering in filename. Use --fix to rename files. Use --plex to show Plex metadata numbering issues.")
     GLOBAL_CMD_PARSER.add_argument('--fix', action='store_true', default=False, help="With --renumber: rename episode files to correct numbering. With --unsorted: sort files into season dirs (= --sort-new). Respects --try/--dry-run.")
     GLOBAL_CMD_PARSER.add_argument('--plex', action='store_true', default=False, help="With --renumber: show Plex metadata numbering issues instead of filename issues (replaces --episode-numbering-issues).")
