@@ -16381,12 +16381,12 @@ class TestTrashNotRemove(unittest.TestCase):
         self.assertEqual(self._replaced('the encode', flush_fails=True), (False, True))
 
     def test_an_overwrite_trashes_what_it_replaces(self):
-        """Both --move --overwrite paths: the wrapper, and the bare file."""
+        """--mv-to trashes every path of its replacement plan, a folder or a
+        file (what lands in the trash: TestFilepathIndexKeepsTheOtherKeys)."""
         src = io.open(TOOL_SOURCE, encoding='utf-8').read()
-        self.assertIn("my_plex_file_operation('TRASH', dst_wrapper", src,
-                      "an overwrite must trash the destination wrapper")
-        self.assertIn("my_plex_file_operation('TRASH', new_path", src,
-                      "an overwrite must trash the destination file")
+        self.assertRegex(src, r"for path in replacement\.trash:\n"
+                              r"\s+trashed, trash_path = my_plex_file_operation\('TRASH', path,",
+                         "an overwrite must trash what it replaces")
         self.assertNotIn("my_plex_file_operation('REMOVE'", src,
                          "no caller may ask for a plain remove any more")
 

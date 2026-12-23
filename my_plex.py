@@ -41615,8 +41615,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     [dst_wrapper] if dst_wrapper else [_place_in(dest_root, src_root, fp) for fp in filepaths],
                     dest_roots, PLEX_DB_REMOTE_HOST)
                 if replacement.blocked:
-                    print(f"  ✗ ERROR {cache_key}: {title_disp} is not moved and its duplicate in {dest_lib} stays"
-                          f" -- {replacement.blocked}", file=sys.stderr)
+                    stays = f"{title_disp} is not moved and its duplicate in {dest_lib} stays"
+                    print(f"  ✗ ERROR {cache_key}: {stays} -- {replacement.blocked}", file=sys.stderr)
                     n_errors += 1
                     _log_op('error', cache_key, obj, src=(filepaths[0] if filepaths else ''),
                             error=f"not-replaced: {replacement.blocked}")
