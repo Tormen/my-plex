@@ -1171,7 +1171,7 @@ class TestGlobalListScope(unittest.TestCase):
     def test_a_two_token_filter_is_no_scope(self):
         """`genre:romance sort:rating` became `--list=genre=romance AND +rating`,
         which argparse left positional (it holds a space): read as a scope, it
-        died on ERROR 00158 (the gate, 2026-12-12)."""
+        died on ERROR 00161 (the gate, 2026-12-12)."""
         out = self._list('year>2004', 'year<2100')
         self.assertIn('Movie:2', out)       # 2005
         self.assertNotIn('Movie:1', out)    # 2001
@@ -12707,7 +12707,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00237; Plex says unwatched, whoever wrote the marker."""
+        00241; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -12754,7 +12754,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00237; the movie is watched in Plex and has no marker."""
+        00241; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -12865,7 +12865,7 @@ class TestSyncCommands(unittest.TestCase):
             with self.subTest(argv=argv):
                 r = self._run_tool(*argv, '--dry-run', '--force')
                 self.assertEqual(r.returncode, 1)
-                self.assertRegex(r.stderr, 'ERROR 002(13|21)')
+                self.assertRegex(r.stderr, 'ERROR 002(16|25)')
                 self.assertIn('my-plex --plex2disk --force', r.stderr)
                 self.assertIn('my-plex --disk2plex --force', r.stderr)
                 r = self._run_tool(*argv, '--dry-run')
@@ -15169,6 +15169,304 @@ class TestFilepathIndexIsAList(unittest.TestCase):
                           if k in media.OBJ_BY_ID], ['Both'])
 
 
+class TestRenameList(unittest.TestCase):
+    """--naming --rename-list FILE on real files: library1 below a temporary
+    folder holds 'Show' with its season folders.  Plex is a stand-in: its scan
+    gives every file the cache does not know a new item."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        self.mp = _main_module()
+        media = self.mp.PLEX_Media
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.library = os.path.join(self.root, 'library1')
+        self.view_states: list[tuple[object, ...]] = []
+        self.scans: list[set[str]] = []
+        self.plex = SimpleNamespace(fetchItem=self._item)
+        for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE', 'OBJ_BY_SERIES',
+                     'OBJ_BY_SERIES_EPISODES'):
+            empty: dict[str, object] = {}
+            stack.enter_context(mock.patch.object(media, name, empty))
+        for name, value in {
+                'CACHE': {'library_stats': {'locations': {'library1': [self.library]}}},
+                'PLEX_DB_REMOTE_HOST': None,
+                'DISK_MAP_FILE': os.path.join(self.root, 'disk_map.json'),
+                '_MOVE_STATE_DIR': os.path.join(self.root, 'state'),
+                'update_and_save_cache': mock.Mock(),
+                'build_media_cache_dict': mock.Mock(),
+                '_write_resolve_log': mock.Mock(return_value=None),
+                '_build_playlist_membership_map': mock.Mock(return_value={}),
+                '_restore_plex_item_state': self._restored,
+                '_trigger_plex_scan_and_refresh_cache': self._scanned,
+                'ensure_plex_api': lambda required=True: self.plex}.items():
+            stack.enter_context(mock.patch.object(self.mp, name, value))
+
+    def _item(self, rating_key: int) -> object:
+        """What Plex says of an item: as the cache does, and what only Plex knows."""
+        from types import SimpleNamespace
+        known = self.mp.PLEX_Media.OBJ_BY_ID[f'Episode:{rating_key}']
+        return SimpleNamespace(viewCount=known.get('viewCount'), viewOffset=known.get('viewOffset'),
+                               originallyAvailableAt=_dt.datetime(2001, 1, 1), labels=(), collections=())
+
+    def _restored(self, _plex: object, new_rk: int, snapshot: dict[str, object], library: str) -> list[str]:
+        self.view_states.append((new_rk, snapshot.get('viewCount'), snapshot.get('viewOffset'),
+                                 snapshot.get('originallyAvailableAt'), library))
+        return []
+
+    def _scanned(self, libraries: set[str]) -> None:
+        self.scans.append(set(libraries))
+        for path in self._tree():
+            full = os.path.join(self.library, path)
+            if path.endswith('.mkv') and full not in self.mp.PLEX_Media.OBJ_BY_FILEPATH:
+                self._cache(100 + len(self.mp.PLEX_Media.OBJ_BY_ID), path)
+
+    def _cache(self, eid: int, place: str, **fields: object) -> str:
+        """Episode:EID of the file PLACE, numbered as its name says; its path."""
+        path = os.path.join(self.library, place)
+        numbers = self.mp._episode_numbers(os.path.basename(place)) or (0, 0)
+        episode: Any = _make_episode(eid, 'Pilot', path, 'Series:5', 'Show', numbers[0], numbers[1], library='library1')
+        episode.update(fields)
+        self.mp.PLEX_Media.OBJ_BY_ID[f'Episode:{eid}'] = episode
+        self.mp.PLEX_Media.OBJ_BY_FILEPATH.setdefault(path, []).append(f'Episode:{eid}')
+        return path
+
+    def _file(self, eid: int, place: str, *beside: str, **fields: object) -> str:
+        path = self._cache(eid, place, **fields)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for name in (os.path.basename(path), *beside):
+            with open(os.path.join(os.path.dirname(path), name), 'w', encoding='utf-8') as f:
+                f.write(name)
+        return path
+
+    def _tree(self) -> list[str]:
+        return sorted(os.path.relpath(os.path.join(at, name), self.library)
+                      for at, _, names in os.walk(self.library) for name in names)
+
+    def _list(self, *rows: tuple[str, str, str], header: str = 'old\tnew\twhy') -> str:
+        """The list file with ROWS, their places made full paths."""
+        path = os.path.join(self.root, 'list.tsv')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(['# made by a test', '', header, *(
+                '\t'.join((os.path.join(self.library, old), new and os.path.join(self.library, new), why))
+                for old, new, why in rows), '']))
+        return path
+
+    def _run(self, *rows: tuple[str, str, str], **flags: bool) -> tuple[int, str]:
+        """`--naming --rename-list` with ROWS: its result, or the exit status, and what it printed."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            try:
+                result = self.mp.PLEX_Media._list_naming(rename_list=self._list(*rows), yes=True, **flags)
+            except SystemExit as e:
+                return -int(e.code or 0), said.getvalue()
+        return result, said.getvalue()
+
+    def _plan(self, *rows: tuple[str, str, str]) -> list[tuple[str, str]]:
+        """(status, reason) of each row."""
+        plan = self.mp.plan_of_rename_list(self.mp.read_rename_list(self._list(*rows)), {self.library})
+        return [(entry['status'], entry['reason']) for entry in plan]
+
+    OLD = 'Show/s26/S26E414 - 2014-11-03 - Pilot.mkv'
+    NEW = 'Show/s16/S16E15 - 2014-11-03 - Pilot.mkv'
+
+    def test_a_file_goes_to_its_season_and_comes_back_with_what_was_watched(self):
+        self._file(1, self.OLD, 'S26E414 - 2014-11-03 - Pilot.nfo', viewCount=3, viewOffset=7000)
+        before = self._tree()
+        applied, said = self._run((self.OLD, self.NEW, 'by its date'), resolve=True)
+        self.assertEqual(applied, 1, said)
+        self.assertEqual(self._tree(), ['Show/s16/S16E15 - 2014-11-03 - Pilot.mkv',
+                                        'Show/s16/S16E15 - 2014-11-03 - Pilot.nfo'])
+        self.assertFalse(os.path.exists(os.path.join(self.library, 'Show/s26')), said)
+        self.assertEqual(self.scans, [{'library1'}])
+        self.assertEqual(self.view_states, [(100, 3, 7000, None, 'library1')], said)
+        self.assertEqual(list(self.mp.PLEX_Media.OBJ_BY_ID), ['Episode:100'])
+        self.assertEqual(self.mp.PLEX_Media.OBJ_BY_FILEPATH, {os.path.join(self.library, self.NEW): ['Episode:100']})
+        self.assertEqual(os.listdir(os.path.join(self.root, 'state')), [])
+        self.assertIn('given back to 1 item(s), 0 failed', said)
+        self.assertEqual({path: entry['naming_original'] for path, entry in self.mp.load_disk_map_sidecar().items()},
+                         {os.path.join(self.library, self.NEW): '../s26/' + os.path.basename(self.OLD)})
+
+        self.mp.PLEX_Media.OBJ_BY_ID['Episode:100'].update(viewCount=4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            reverted = self.mp.PLEX_Media._list_naming(revert=True, yes=True)
+        self.assertEqual(reverted, 1, out.getvalue())
+        self.assertEqual(self._tree(), before, out.getvalue())
+        self.assertEqual(self.view_states[1][1], 4)
+        self.assertNotIn('naming_original', str(self.mp.load_disk_map_sidecar()))
+
+    def test_the_first_old_name_is_kept_over_two_moves(self):
+        self._file(1, self.OLD)
+        self._run((self.OLD, self.NEW, ''), resolve=True)
+        third = 'Show/s17/S17E01 - Pilot.mkv'
+        applied, said = self._run((self.NEW, third, ''), resolve=True)
+        self.assertEqual((applied, self._tree()), (1, [third]), said)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mp.PLEX_Media._list_naming(revert=True, yes=True)
+        self.assertEqual(self._tree(), [self.OLD])
+
+    def test_a_new_name_in_place_keeps_the_item_and_scans_nothing(self):
+        self._file(1, 'Show/s16/S16E15 - a.mkv', viewCount=3)
+        new = 'Show/s16/S16E15 - b.mkv'
+        applied, said = self._run(('Show/s16/S16E15 - a.mkv', new, ''), resolve=True)
+        self.assertEqual((applied, self._tree(), self.scans), (1, [new], []), said)
+        self.assertEqual(self.mp.PLEX_Media.OBJ_BY_FILEPATH, {os.path.join(self.library, new): ['Episode:1']})
+
+    def test_a_new_number_in_the_same_folder_is_a_new_item(self):
+        self._file(1, 'Show/s16/S16E15 - a.mkv', viewCount=3)
+        applied, said = self._run(('Show/s16/S16E15 - a.mkv', 'Show/s16/S16E16 - a.mkv', ''), resolve=True)
+        self.assertEqual((applied, self.scans), (1, [{'library1'}]), said)
+        self.assertEqual(self.view_states[0][:2], (100, 3))
+
+    def test_the_preview_changes_nothing_and_names_what_is_left_alone(self):
+        self._file(1, self.OLD)
+        self._file(2, 'Show/s26/S26E415 - x.mkv')
+        before = self._tree()
+        applied, said = self._run((self.OLD, self.NEW, 'by its date'), ('Show/s26/S26E415 - x.mkv', '', 'no date'))
+        self.assertEqual((applied, self._tree(), self.scans), (1, before, []), said)
+        self.assertIn('s26/S26E414 - 2014-11-03 - Pilot.mkv → s16/S16E15 - 2014-11-03 - Pilot.mkv   (by its date)', said)
+        self.assertIn('Left alone (1):', said)
+        self.assertIn('S26E415 - x.mkv', said)
+        self.assertIn('no date', said)
+        self.assertIn('1 rename(s), 0 renamed already, 1 left alone, 0 conflict(s)', said)
+        self.assertIn('--rename-list', said.split('Apply with: ')[1])
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'state')))
+
+    def test_a_conflict_stops_the_run_before_any_rename(self):
+        self._file(1, self.OLD)
+        self._file(2, 'Show/s26/S26E415 - x.mkv')
+        self._file(3, 'Show/s16/S16E16 - y.mkv')
+        before = self._tree()
+        code, said = self._run((self.OLD, self.NEW, ''),
+                               ('Show/s26/S26E415 - x.mkv', 'Show/s16/S16E16 - x.mkv', ''), resolve=True)
+        self.assertEqual((code, self._tree(), self.scans), (-1, before, []), said)
+        self.assertIn("S16E16 is Episode:3's there", said)
+
+    def test_which_rows_are_conflicts(self):
+        self._cache(1, 'Show/s26/S26E1 - a.mkv')
+        self._cache(2, 'Show/s26/S26E2 - b.mkv')
+        self._cache(3, 'Show/s16/S16E03 - c.mkv')
+        self._cache(4, 'Other/s16/S16E04 - d.mkv')
+        self._cache(5, 'Show/s26/S26E5 - two items.mkv')
+        self._cache(6, 'Show/s26/S26E5 - two items.mkv')
+        both = self._cache(7, 'Show/s26/S26E7 - one of two.mkv')
+        self.mp.PLEX_Media.OBJ_BY_ID['Episode:7']['files']['v2'] = {'filepath': both + '2', 'filesize': 5}
+        a, b = 'Show/s26/S26E1 - a.mkv', 'Show/s26/S26E2 - b.mkv'
+        for expected, rows in (
+                ('', [(a, 'Show/s16/S16E04 - a.mkv', '')]),
+                ('', [(a, 'Show/s26/S26E02 - a.mkv', ''), (b, 'Show/s26/S26E01 - b.mkv', '')]),
+                ("S16E03 is Episode:3's there", [(a, 'Show/s16/S16E03 - a.mkv', '')]),
+                ("S16E03 is Episode:3's there", [(a, 'Show/s16/S16E02-E03 - a.mkv', '')]),
+                ("S16E09 is Episode:1's there", [(a, 'Show/s16/S16E09 - a.mkv', ''), (b, 'Show/s16/S16E09 - b.mkv', '')]),
+                ('of 1 file(s) of Episode:5 and Episode:6', [
+                    ('Show/s26/S26E5 - two items.mkv', 'Show/s16/S16E05 - x.mkv', '')]),
+                ('of 2 file(s) of Episode:7', [('Show/s26/S26E7 - one of two.mkv', 'Show/s16/S16E07 - x.mkv', '')]),
+                ('twice, on lines 4 and 5', [(a, 'Show/s16/S16E08 - a.mkv', ''), (a, 'Show/s16/S16E09 - a.mkv', '')]),
+                ('neither the old nor the new name', [('Show/s26/none.mkv', 'Show/s16/S16E08 - a.mkv', '')]),
+                ('another extension', [(a, 'Show/s16/S16E08 - a.mp4', '')]),
+                ('hidden', [(a, 'Show/s16/.S16E08 - a.mkv', '')]),
+                ('not in the library library1', [(a, os.path.join(self.root, 'library9', 'S16E08 - a.mkv'), '')]),
+                ('no plain absolute path', [(a, 'Show/../Show/s16/S16E08 - a.mkv', '')])):
+            with self.subTest(expected=expected, rows=rows):
+                status, reason = self._plan(*rows)[-1]
+                self.assertEqual(status, 'conflict' if expected else 'rename', reason)
+                self.assertIn(expected, reason)
+
+    def test_a_row_renamed_by_an_earlier_run_is_no_conflict(self):
+        self._cache(1, self.NEW)
+        self.assertEqual(self._plan((self.OLD, self.NEW, 'by its date'))[0][0], 'unchanged')
+
+    def test_a_refused_move_leaves_no_state_file_and_the_record(self):
+        self._file(1, self.OLD, viewCount=3)
+        there = os.path.join(self.library, self.NEW)
+        os.makedirs(os.path.dirname(there))
+        with open(there, 'w', encoding='utf-8') as f:
+            f.write('not in the cache')
+        before = self._tree()
+        with contextlib.ExitStack() as stack:
+            from unittest import mock
+            stack.enter_context(mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache'))
+            applied, said = self._run((self.OLD, self.NEW, ''), resolve=True)
+        self.assertEqual((applied, self._tree()), (0, before), said)
+        self.assertEqual(os.listdir(os.path.join(self.root, 'state')), [])
+        self.assertIn('Episode:1', self.mp.PLEX_Media.OBJ_BY_ID)
+
+    def test_what_a_run_without_plex_kept_is_given_back_by_the_next(self):
+        """The scan did not list the file: its state waits, and the next
+        --resolve gives it back though it renames nothing."""
+        from unittest import mock
+        self._file(1, self.OLD, viewCount=3)
+        with mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache'):
+            _, said = self._run((self.OLD, self.NEW, ''), resolve=True)
+        self.assertEqual(self.view_states, [])
+        self.assertIn('WARNING: 1 moved file(s) are not in Plex yet', said)
+        applied, said = self._run((self.OLD, self.NEW, ''), resolve=True)
+        self.assertEqual((applied, self.view_states[0][:2]), (0, (100, 3)), said)
+        self.assertEqual(self.scans, [{'library1'}])
+
+    def test_a_file_that_is_no_list_ends_the_run(self):
+        self._file(1, self.OLD)
+        for text, code in (('old\tnew\n', '00077'), ('', '00077'), ('old\tnew\twhy\n/a\t/b\n', '00078'),
+                           ('old\tnew\twhy\n\t/b\tx\n', '00078'), (None, '00076')):
+            path = os.path.join(self.root, 'bad.tsv')
+            if text is not None:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(text)
+            said = io.StringIO()
+            with self.subTest(text=text), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                with self.assertRaises(SystemExit):
+                    self.mp.PLEX_Media._list_naming(rename_list=path if text is not None else path + '.none')
+                self.assertIn(code, said.getvalue())
+
+    def _typed(self, *argv: str) -> 'subprocess.CompletedProcess[str]':
+        """my-plex with ARGV as typed, on the fixture library."""
+        return subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+    def test_the_preview_as_typed(self):
+        old = '/lib/library_fr/Une Serie/S01/une.serie.s01e01.mkv'
+        path = self._list((old, '/lib/library_fr/Une Serie/S02/S02E05.mkv', 'its number'))
+        for argv in (('--naming', '--rename-list', path), ('--rename-list', path, '--naming')):
+            r = self._typed(*argv)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('Episode:12', r.stdout)
+            self.assertIn('S01/une.serie.s01e01.mkv → S02/S02E05.mkv   (its number)', r.stdout)
+            self.assertIn(f'Apply with: my-plex --naming --rename-list {path} --resolve', r.stdout)
+        # A file in the current folder is a bare word, and no title search.
+        self.assertIn('--rename-list no-such-list.tsv: the file can not be read',
+                      self._typed('--naming', '--rename-list', 'no-such-list.tsv').stderr)
+        for argv in (('--rename-list', '--help'), ('--rename-list', 'renames.tsv', '--help')):
+            r = self._typed(*argv)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('NAMES FROM A FILE', self._typed('--rename-list', '--help').stdout)
+
+    def test_the_option_where_it_does_not_belong(self):
+        path = self._list()
+        for argv, code in ((('--rename-list', path), '00243'), (('--naming', 'library_fr', '--rename-list', path), '00221'),
+                           (('--naming', '--revert', '--rename-list', path), '00221')):
+            r = self._typed(*argv)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn(code, r.stdout + r.stderr)
+
+    def test_a_template_that_gives_a_taken_number_is_a_conflict(self):
+        """The rule is --naming's, whatever the names come from."""
+        self._cache(1, 'Show/s16/x1 S16E01.mkv')
+        self._cache(2, 'Show/s16/x2 S16E02.mkv')
+        number_two = self.mp.PLEX_Media.OBJ_BY_ID['Episode:1']
+        plan = self.mp.build_naming_plan([('Episode:1', number_two)], {'EPISODE_FILE': {'template': 'S16E02'}}, {},
+                                         {self.library})
+        self.assertEqual([(e['status'], e['key']) for e in plan], [('conflict', 'Episode:1')])
+        self.assertIn("S16E02 is Episode:2's there", plan[0]['reason'])
+
+    def test_the_numbers_in_a_name(self):
+        for name, numbers in (('S03E07-E08 - x.mkv', (3, 7, 8)), ('s1e2.mkv', (1, 2)), ('S26E414 - x S15E21.mkv', (26, 414)),
+                              ('Film (1999).mkv', ()), ('S14.E04 x.mkv', (14, 4))):
+            self.assertEqual(self.mp._episode_numbers(name), numbers, name)
+
+
 class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
     """OBJ_BY_FILEPATH lists key k under path p exactly while k's record names
     p.  When one item leaves a file -- moved, renamed, trashed, dropped from
@@ -16200,12 +16498,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00237."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00241."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00237', r.stderr)
+                self.assertNotIn('00241', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -16213,7 +16511,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00237', r.stderr)
+                    self.assertIn('ERROR 00241', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -18019,7 +18317,7 @@ class TestReadingTheCacheTakesNoLock(unittest.TestCase):
     """A read-only command reads cache.pkl without the cache lock: every
     write of cache.pkl is a temp file and a rename, so a reader never sees a
     torn file.  The real case (2026-12-02): 'my-plex Episode:115860 --info' in
-    a session that cannot write ~/.my-plex stopped with ERROR 00223 (a bug
+    a session that cannot write ~/.my-plex stopped with ERROR 00227 (a bug
     report, PermissionError on cache.lock) instead of showing the item."""
 
     def _read_only_setup(self, d: str) -> tuple[str, dict[str, str]]:
@@ -20533,7 +20831,7 @@ def _firewall_stub(d: str) -> str:
                 '  allow) [ -f "$D/allow-says" ] && cat "$D/allow-says"\n'
                 '         [ -f "$D/fail-allow" ] && { echo "ERROR 00050 [1]: refused" >&2; exit 1; }\n'
                 '         [ -f "$D/already" ] && echo " >>> already there: x";;\n'
-                '  *) echo "ERROR 00099 [1]: not expected here: $1" >&2; exit 1;;\n'
+                '  *) echo "ERROR 00102 [1]: not expected here: $1" >&2; exit 1;;\n'
                 'esac\n'
                 'exit 0\n')
     os.chmod(stub, 0o755)
@@ -24666,7 +24964,7 @@ class TestReencodeResolve(unittest.TestCase):
         under 's03 [reencode]/', which the run the night before had renamed
         to 's03/'; Plex's updated_at for the library was past the cache's
         plexUpdatedAt.  Planned from that cache, the file failed with
-        ERROR 00168.  The refresh before the plan brings the current path."""
+        ERROR 00171.  The refresh before the plan brings the current path."""
         m = self.m
         old = self.put('Show/s03 [reencode]/Show S03E01.mkv')
         self.cache('Episode:1', old)
@@ -24958,7 +25256,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00181', errs)
+        self.assertIn('ERROR 00184', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -26163,7 +26461,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00092 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00095 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
@@ -26456,7 +26754,7 @@ class TestSortToken(unittest.TestCase):
     def test_an_unknown_field_is_an_error_naming_the_fields(self):
         r, out = self._run('genre:romance', 'sort:colour')
         self.assertNotEqual(r.returncode, 0, out)
-        self.assertIn("ERROR 00122 [1]: sort:colour: no field 'colour'", out)
+        self.assertIn("ERROR 00125 [1]: sort:colour: no field 'colour'", out)
         self.assertIn('rating', out)
 
     def test_help_scope_names_the_sort_token(self):
@@ -26524,7 +26822,7 @@ _UNITTEST_SCOPES = {
     'compound':           [TestCompoundFilter],
     'sort':               [TestSortToken],
     'sync':               [TestSyncDispatchAndDoubleMarkerFix, TestSyncCommands],
-    'naming':             [TestPlaceholders, TestNaming],
+    'naming':             [TestPlaceholders, TestNaming, TestRenameList],
     'v269':               [TestV269RetroactiveCoverage],
     'version':            [TestVersionAndStamp, TestVersionNamesItsRelease, TestRunViaSymlink],
     'errcodes':           [TestErrCodes],
