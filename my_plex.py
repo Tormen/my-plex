@@ -27411,7 +27411,7 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
 class PLEX_Collection(PLEX_OBJ_TYPE_ABC):
     TYPE_STR = 'collection'
 
-    argparser = argparse.ArgumentParser( add_help=False, usage="{US} [--collection] <collection_name> [<COLLECTION_COMMAND> [..]]", description="Without any COLLECTION_COMMAND> this does the same as with <COLLECTION_COMMAND> '--list'.", allow_abbrev=False, exit_on_error=False)
+    argparser = argparse.ArgumentParser( add_help=False, usage=f"{US} [--collection] <collection_name> [<COLLECTION_COMMAND> [..]]", description="Without any COLLECTION_COMMAND> this does the same as with <COLLECTION_COMMAND> '--list'.", allow_abbrev=False, exit_on_error=False)
     argparser._optionals.title = "supported <COLLECTION_COMMAND>s"
     argparser.add_argument('--list', action='store_true',  help="List media items to collection.")
     argparser.add_argument('--add-to', nargs='+',      help="Add media items to collection. Example: --add-to-collection <media1> <media2>...", metavar='MEDIA_ITEM')
@@ -28709,7 +28709,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         except (OSError, pickle.PicklingError, RuntimeError) as e:
             if DBG: print(f"{DBGPFX}Failed to save checkpoint: {e}")
 
-    argparser = argparse.ArgumentParser( add_help=False, usage=f"{US} [--media] <media_item> [<MEDIA_COMMAND> [..]]", description="Without any <MEDIA_COMMAND> this does the same as with <MEDIA_COMMAND> '--info'.", allow_abbrev=False, exit_on_error=False, epilog="""Examples:
+    argparser = argparse.ArgumentParser( add_help=False, usage=f"{US} [--media] <media_item> [<MEDIA_COMMAND> [..]]", description="Without any <MEDIA_COMMAND> this does the same as with <MEDIA_COMMAND> '--info'.", allow_abbrev=False, exit_on_error=False, epilog=f"""Examples:
   {US} lib5 -V --list --type show     # lists all series in PLEX library lib5 and because of -V also prints their directories on disk
     """)
     # help="Media-related commands. This is selected if <PLEX_OBJECT> is either <media_title> or <media_filename>. For more info: --help media",

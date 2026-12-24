@@ -1256,6 +1256,11 @@ class TestDuplicatesScope(unittest.TestCase):
         self.assertNotIn('Another Movie', out)
 
 
+# `{US}` in a printed text: an f-string without its f.  `{{KEY}}` is a
+# placeholder the help explains, `{tvdb,tmdb}` argparse's list of choices.
+UNFILLED_PLACEHOLDER = re.compile(r'(?<!\{)\{[A-Z][A-Z_]*\}(?!\})')
+
+
 class TestLongHelp(unittest.TestCase):
     """Tests for extended help text availability."""
 
@@ -1277,6 +1282,21 @@ class TestLongHelp(unittest.TestCase):
         for topic in self.HELP_TOPICS:
             self.assertIn(f"'{topic}'", content,
                 f"Help topic '{topic}' not found in match cases of main_print_help()")
+
+    def test_no_object_parser_shows_an_unfilled_placeholder(self):
+        """The usage of PLEX_Collection.argparser and the epilog of
+        PLEX_Media.argparser were plain strings: they read `{US}` where the
+        command's name belongs.  `--help all` drops the usage lines, so the
+        parsers themselves are asked."""
+        mp = _main_module()
+        parsers = mp.PLEXOBJ[mp.PARSER]
+        for obj_class in (mp.PLEX_Collection, mp.PLEX_Media):
+            self.assertIs(parsers[obj_class.TYPE_STR], obj_class.argparser)
+        for obj_type, parser in parsers.items():
+            with self.subTest(parser=obj_type):
+                self.assertTrue(parser.usage.startswith('my-plex '), parser.usage)
+                self.assertEqual(UNFILLED_PLACEHOLDER.findall(parser.format_help()), [])
+        self.assertIn('my-plex lib5 ', mp.PLEX_Media.argparser.epilog)
 
 
 class TestHelpFlags(unittest.TestCase):
@@ -1408,6 +1428,13 @@ class TestHelpFlags(unittest.TestCase):
                          f"--help after -- is taken for a help request:\n{help_.stderr[-400:]}")
         self.assertTrue(help_.stdout == other.stdout,
                         f"--help after -- printed something else than -x there:\n{help_.stdout[:300]}")
+
+    def test_help_all_shows_no_unfilled_placeholder(self):
+        """`my-plex --help all` printed `Examples: {US} lib5 -V ...`."""
+        r, _ = self._run('--help', 'all')
+        self.assertEqual(r.returncode, 0, f"exit {r.returncode}\n{r.stderr[-400:]}")
+        self.assertIn('Examples: my-plex lib5 ', r.stdout)
+        self.assertEqual(UNFILLED_PLACEHOLDER.findall(r.stdout), [])
 
     def test_upper_h_and_help_print_the_usage(self):
         for flag in ('-H', '--help'):
