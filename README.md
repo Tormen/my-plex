@@ -85,7 +85,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Interactive resolution** — guided duplicate/language cleanup, one key per choice: `[s]kip`, `[u]ndo`, `[A]` apply the pending choices and continue, `[q]uit` applying them, `[Q]` cancel discarding them (asks first when any are pending). In every `--resolve` wizard (and `--disk2plex`, `--mv-to`, `--sort-new`, `--naming --revert`), Ctrl-C exits 130 and input that ends before an answer is an ERROR (exit 1): what is pending is not applied, what was already done stays, is saved to the cache and is logged (a Ctrl-C while an item is being written first finishes that item; a second Ctrl-C stops at once, unsaved), and a script piping answers in never reads the stop as a finished run
 
 ### Episode Management
-- **Missing episode detection** (`--missing`) — compares what you have vs what should exist
+- **Missing episode detection** (`--missing`) — compares what you have vs what should exist: counts the aired episodes not on disk, a wholly missing season on one line; episodes without an air date are listed apart
 - **Which episode a broadcast is** (`--get-episode-infos SERIES`) — one rule, for `--sort-new` and for other programs: the episode list's own number for that day, else the one after the last. It reads requests on standard input and writes nothing (`my-plex --help get-episode-infos`)
 - **Multi-source episode data** with automatic fallback chain:
   - **TVDB** (API, most complete for TV, free key)

@@ -6482,8 +6482,13 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("OUTPUT FORMAT:")
             print("  S01E05    2025-03-10  Episode Title    (individual missing episode)")
             print("  S03       2024-10-07  (entire season — 22 episodes)")
+            print("  S28       2026-08-24  (entire season — 18 aired of 26 episodes)")
             print()
-            print("  Future episodes (date > today) are not shown.")
+            print("  'Missing: N of M aired episode(s)' counts episodes, never lines: a season of")
+            print("  which nothing is on disk is one line, all its aired episodes are in N.")
+            print("  Future episodes (date > today) are neither shown nor counted. Those without")
+            print("  a date in the list may not have aired: they are listed apart, not in N.")
+            print("  An episode whose files are all empty is not on disk.")
             print()
             print("EPISODES.TSV:")
             print("  The file episodes.tsv in the series directory caches scraped data.")
@@ -29869,64 +29874,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if not all_episodes:
                 continue
 
-            # Build have_set from cached episodes.
-            # v2.55: an Episode whose ONLY file version is 0 bytes is
-            # effectively absent — treat it as missing (don't add to
-            # have_set) so --missing reports it.  --broken skips 0-byte
-            # files for the same reason (they aren't truncated; they're
-            # not there at all).
-            def _ep_has_real_content(ek: str) -> bool:
-                _eo = media_record(ek)
-                if _eo is None:
-                    return False
-                _fdict = _eo.get('files') or {}
-                if not _fdict:
-                    return False
-                for _fi in _fdict.values():
-                    if (_fi.get('filesize') or 0) == 0:
-                        continue
-                    _fm = _fi.get('file_metadata') or {}
-                    # Sparse (logical size but 0 blocks allocated) → no content.
-                    if _fm.get('disk_bytes') == 0:
-                        continue
-                    return True
-                return False
-            cached_episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-            have_set: set[tuple[int, int]] = set()
-            for s_str, eps in cached_episodes.items():
-                try:
-                    s_num = int(s_str[1:])
-                except (ValueError, IndexError):
-                    continue
-                e_nums: list[int] = []
-                for e_str, vmap in eps.items():
-                    # vmap: {version: [episode_keys]}; an Episode counts as
-                    # "have" only if SOME version of it has filesize > 0.
-                    ep_keys: list[str] = []
-                    for _eks in vmap.values():
-                        ep_keys.extend(_eks)
-                    if ep_keys and not any(_ep_has_real_content(ek) for ek in ep_keys):
-                        continue  # all-empty → treat as missing
-
-                    try:
-                        e_nums.append(int(e_str[1:]))
-                    except (ValueError, IndexError):
-                        continue
-                uses_absolute = (s_num > 0 and e_nums
-                                 and all(e >= 100 and e // 100 == s_num for e in e_nums))
-                for e_num in e_nums:
-                    if uses_absolute:
-                        e_num = e_num % 100
-                    have_set.add((s_num, e_num))
-
-            # Count missing (aired only — skip future episodes)
-            missing_count = 0
-            for ep in all_episodes:
-                ep_key = (ep['season'], ep['episode'])
-                if ep_key not in have_set:
-                    ep_date = ep.get('date', '')
-                    if ep_date and ep_date <= today:
-                        missing_count += 1
+            on_disk = _episodes_on_disk(series_key)
+            missing_count = len(_aired_vs_disk(all_episodes, on_disk, today).missing)
 
             if missing_count:
                 series_title = series_obj.get('title', '?')
@@ -29946,7 +29895,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     # Completion %: how much of the scraped catalog is on disk.
                     total_eps = max(1, len(all_episodes))
                     have_count = sum(1 for ep in all_episodes
-                                     if (ep['season'], ep['episode']) in have_set)
+                                     if (ep['season'], ep['episode']) in on_disk)
                     pct = (have_count * 100.0) / total_eps
                     if pct < _min_pct:
                         excluded_filtered += 1
@@ -37994,6 +37943,82 @@ def cmd_get_episode_infos(name: str, request_text: str) -> None:
             print(f"{answer.key}: {answer.state}: {answer.why}", file=sys.stderr)
 
 
+def _has_real_content(episode_key: str) -> bool:
+    """Whether some file version of the cached episode holds data: neither
+    0 bytes long nor sparse (a logical size, but no block allocated)."""
+    episode = media_record(episode_key)
+    versions = (episode.get('files') or {}).values() if episode is not None else ()
+    return any((version.get('filesize') or 0) > 0
+               and (version.get('file_metadata') or {}).get('disk_bytes') != 0
+               for version in versions)
+
+
+def _episodes_on_disk(series_key: str) -> set[tuple[int, int]]:
+    """The (season, episode) numbers of the series' cached episodes; one whose
+    files are all empty is not on disk.
+
+    Plex stores episode.index as the metadata agent or the filename scanner gave
+    it, and some series are numbered "absolute" in their filenames ("Tagesschau
+    101" is index 101 of S01E01).  A season whose episodes ALL have
+    index // 100 == season is taken as numbered so."""
+    on_disk: set[tuple[int, int]] = set()
+    for s_str, episodes in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).items():
+        try:
+            season = int(s_str[1:])
+        except ValueError:
+            continue
+        numbers: list[int] = []
+        for e_str, versions in episodes.items():
+            episode_keys = [key for keys in versions.values() for key in keys]
+            if episode_keys and not any(_has_real_content(key) for key in episode_keys):
+                continue
+            try:
+                numbers.append(int(e_str[1:]))
+            except ValueError:
+                continue
+        absolute = season > 0 and all(n >= 100 and n // 100 == season for n in numbers)
+        on_disk.update((season, n % 100 if absolute else n) for n in numbers)
+    return on_disk
+
+
+@dataclass(frozen=True)
+class AiredVsDisk:
+    """A series' episode list against its episodes on disk, each episode once.
+    One without an air date is not known to have aired: it is never MISSING."""
+    aired: int                              # episodes with a date up to today
+    missing: tuple[EpisodeTsvRow, ...]      # of those, the ones not on disk
+    undated: tuple[EpisodeTsvRow, ...]      # not on disk, and the list has no date
+
+
+def _aired_vs_disk(episodes: list[EpisodeTsvRow], on_disk: set[tuple[int, int]], today: str) -> AiredVsDisk:
+    """What of EPISODES is missing as of TODAY (YYYY-MM-DD), by season and number."""
+    listed = {(ep['season'], ep['episode']): ep for ep in episodes}
+    aired = {key: ep for key, ep in sorted(listed.items()) if ep['date'] and ep['date'] <= today}
+    return AiredVsDisk(
+        aired=len(aired),
+        missing=tuple(ep for key, ep in aired.items() if key not in on_disk),
+        undated=tuple(ep for key, ep in sorted(listed.items()) if not ep['date'] and key not in on_disk))
+
+
+def _missing_episode_lines(missing: tuple[EpisodeTsvRow, ...], episodes: list[EpisodeTsvRow],
+                           on_disk: set[tuple[int, int]]) -> list[str]:
+    """A line per missing episode; a season with no episode of the list on disk
+    is one line, which says how many of its episodes have aired."""
+    of_season: dict[int, set[tuple[int, int]]] = {}
+    for ep in episodes:
+        of_season.setdefault(ep['season'], set()).add((ep['season'], ep['episode']))
+    lines: list[str] = []
+    for season, group in itertools.groupby(missing, key=lambda ep: ep['season']):
+        rows = list(group)
+        if of_season[season].isdisjoint(on_disk):
+            total = len(of_season[season])
+            count = f"{total} episodes" if len(rows) == total else f"{len(rows)} aired of {total} episodes"
+            lines.append(f"S{season:02d}        {min(ep['date'] for ep in rows)}  (entire season — {count})")
+        else:
+            lines.extend(f"S{season:02d}E{ep['episode']:02d}    {ep['date']}  {ep['title']}".rstrip() for ep in rows)
+    return lines
+
+
 def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     """Show missing episodes for a series.
     Compares episodes.tsv (all aired episodes) against Plex cache (episodes on disk).
@@ -38072,79 +38097,11 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
 
     print(f"  >> TSV:       {len(all_episodes)} episodes (source: {(metadata or {}).get('source', '?')})")
 
-    # Get cached episodes from OBJ_BY_SERIES_EPISODES
-    cached_episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
+    on_disk = _episodes_on_disk(series_key)
+    print(f"  >> Cache:     {len(on_disk)} episodes on disk")
 
-    # Build set of (season, episode) tuples we HAVE
-    # Plex stores episode.index as-is from the metadata agent / filename scanner (per plexapi
-    # source: Episode.index is the episode number within the season).  Some shows use "absolute"
-    # numbering in filenames (e.g. "Tagesschau 101" → Plex stores index=101 for S01E01).
-    # Detect per-season: if ALL episodes in a season have index // 100 == season_num, normalise.
-    have_set: set[tuple[int, int]] = set()
-    for s_str, eps in cached_episodes.items():
-        try:
-            s_num = int(s_str[1:])
-        except (ValueError, IndexError):
-            continue
-        e_nums: list[int] = []
-        for e_str in eps:
-            try:
-                e_nums.append(int(e_str[1:]))
-            except (ValueError, IndexError):
-                continue
-        # Detect absolute numbering: ALL episodes in this season have index // 100 == season_num
-        uses_absolute = (s_num > 0 and e_nums
-                         and all(e >= 100 and e // 100 == s_num for e in e_nums))
-        for e_num in e_nums:
-            if uses_absolute:
-                e_num = e_num % 100
-            have_set.add((s_num, e_num))
-
-    print(f"  >> Cache:     {len(have_set)} episodes on disk")
-
-    # Build set of (season, episode) from TSV
-    # a row of episodes.tsv: int season/episode, str date/title (read_episodes_tsv)
-    tsv_set: dict[tuple[int, int], EpisodeTsvRow] = {}  # (season, episode) -> {'date': ..., 'title': ...}
-    for ep in all_episodes:
-        key = (ep['season'], ep['episode'])
-        tsv_set[key] = ep
-
-    # Find missing: in TSV but not in cache
-    missing: list[EpisodeTsvRow] = []
-    for key, ep in sorted(tsv_set.items()):
-        if key not in have_set:
-            missing.append(ep)
-
-    # Also count episodes we have but aren't in TSV (extras)
-    extras = have_set - set(tsv_set.keys())
-
-    # Group missing by season to detect fully missing seasons
-    from collections import defaultdict
-    missing_by_season: defaultdict[int, list[EpisodeTsvRow]] = defaultdict(list)
-    tsv_by_season: defaultdict[int, int] = defaultdict(int)
-    for ep in all_episodes:
-        tsv_by_season[ep['season']] += 1
-    for ep in missing:
-        missing_by_season[ep['season']].append(ep)
-
-    today = datetime.now().strftime('%Y-%m-%d')
-
-    # Filter out future-only seasons/episodes to get real missing count
-    missing_lines: list[str] = []
-    for season in sorted(missing_by_season):
-        season_missing = missing_by_season[season]
-        season_total = tsv_by_season[season]
-        if len(season_missing) == season_total:
-            first_date: str = min(ep['date'] for ep in season_missing)
-            if first_date > today:
-                continue
-            missing_lines.append(f"  S{season:02d}        {first_date}  (entire season — {season_total} episodes)")
-        else:
-            for ep in sorted(season_missing, key=lambda e: e['episode']):
-                if ep['date'] > today:
-                    continue
-                title_str = f"  {ep['title']}" if ep.get('title') else ""
-                missing_lines.append(f"  S{season:02d}E{ep['episode']:02d}    {ep['date']}{title_str}")
+    found = _aired_vs_disk(all_episodes, on_disk, datetime.now().strftime('%Y-%m-%d'))
+    extras = on_disk - {(ep['season'], ep['episode']) for ep in all_episodes}
 
     # Build extras lines — map (season, ep) back to Plex episode info
     extras_lines: list[str] = []
@@ -38162,17 +38119,17 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
                 break
         extras_lines.append(f"  {s_str}{e_str}    {title.strip()}")
 
-    if not missing_lines:
-        print(f"  >> No missing episodes! All {len(tsv_set)} TSV episodes are on disk.")
-        if extras_lines:
-            print(f"  >> Extra on disk, not in TSV: {len(extras_lines)}")
-            for line in extras_lines:
-                print(f"   > {line.strip()}")
-        return
+    if found.missing:
+        print(f"  >> Missing: {len(found.missing)} of {found.aired} aired episode(s)")
+        for line in _missing_episode_lines(found.missing, all_episodes, on_disk):
+            print(f"   > {line}")
+    else:
+        print(f"  >> No missing episodes! All {found.aired} aired episodes of the TSV are on disk.")
 
-    print(f"  >> Missing: {len(missing_lines)} episode(s)")
-    for line in missing_lines:
-        print(f"   > {line.strip()}")
+    if found.undated:
+        print(f"  >> Without an air date in the TSV, not on disk: {len(found.undated)}")
+        for ep in found.undated:
+            print(f"   > S{ep['season']:02d}E{ep['episode']:02d}    {ep['title']}".rstrip())
 
     if extras_lines:
         print(f"  >> Extra on disk, not in TSV: {len(extras_lines)}")

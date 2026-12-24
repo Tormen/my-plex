@@ -6781,6 +6781,72 @@ class TestMissingOffline(unittest.TestCase):
                 self.assertNotRegex(out, r'(?i)scrap|updating')
                 self.assertEqual(f'Not refreshed (--offline): the list is of 2020-01-02, from {source}' in out, old, out)
 
+    def _aggregate(self) -> int:
+        """The number `--missing` over several series, and --problems, count."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.mp.PLEX_Media._list_missing_episodes(['Series:3295'], None)
+
+    def test_missing_counts_episodes_never_lines(self):
+        """`my-plex --missing 'Wer wird Millionär?'` (ada, 2026-12-24) said
+        'Missing: 205 episode(s)' above 'S02 2000-08-31 (entire season — 100
+        episodes)': 205 was the number of lines.  And S28, still running, was
+        shown with all its 26 episodes, 8 of them not aired yet."""
+        today = _dt.date.today()
+        def rows(season: int, dates: list[_dt.date]) -> str:
+            return ''.join(f'{season}\t{n}\t{day}\tFolge {n}\t\n' for n, day in enumerate(dates, 1))
+        week = _dt.timedelta(days=7)
+        listed = (self.ROWS + rows(2, [_dt.date(2000, 8, 31)] * 100)
+                  + rows(28, [today + (n - 17) * week for n in range(26)])     # the 18th is today's
+                  + rows(29, [today + n * week for n in (30, 31)]))
+        with self._world():
+            self._list_on_disk(self.SOURCE, 0, listed)
+            out, aggregate = self._missing(), self._aggregate()
+        self.assertIn('>> Missing: 119 of 121 aired episode(s)\n', out)        # 1 + 100 + 18; S01E01 and E02 are there
+        self.assertEqual(aggregate, 119)
+        self.assertEqual(re.findall(r'^   > (.*)$', out, re.M), [
+            'S01E03    2015-01-03  Teil 3',
+            'S02        2000-08-31  (entire season — 100 episodes)',
+            f'S28        {today - 17 * week}  (entire season — 18 aired of 26 episodes)'])
+
+    def test_an_episode_listed_twice_is_missing_once(self):
+        """Lists on disk hold an episode twice (expedition.in.die.heimat: 113
+        of 267 rows); such a season is still one missing whole."""
+        twice = ''.join(f'2\t{n}\t2011-10-2{n}\tTeil {n}\t\n' for n in (1, 1, 2, 2))
+        with self._world():
+            self._list_on_disk(self.SOURCE, 0, self.ROWS + twice)
+            out, aggregate = self._missing(), self._aggregate()
+        self.assertIn('>> Missing: 3 of 5 aired episode(s)\n', out)
+        self.assertIn('S02        2011-10-21  (entire season — 2 episodes)\n', out)
+        self.assertEqual(aggregate, 3)
+
+    def test_an_episode_without_a_date_is_listed_apart(self):
+        """No date in the list (tmdb's rows of a season not broadcast yet): not
+        known to have aired, so not counted as missing, and named all the same."""
+        with self._world():
+            self._list_on_disk(self.SOURCE, 0, self.ROWS.replace('2015-01-03', '') + '2\t1\t\tOverboard\t\n')
+            out, aggregate = self._missing(), self._aggregate()
+        self.assertIn('No missing episodes! All 2 aired episodes of the TSV are on disk.\n', out)
+        self.assertIn('>> Without an air date in the TSV, not on disk: 2\n   > S01E03    Teil 3\n   > S02E01    Overboard\n', out)
+        self.assertEqual(aggregate, 0)
+
+    def test_an_episode_of_empty_files_is_not_on_disk(self):
+        """A file of 0 bytes, or one with a size and no block on the disk, is
+        no episode on disk, for one series as for the count over several."""
+        from unittest import mock
+        files = {'data': ({'filesize': 5, 'file_metadata': {'disk_bytes': 4096}}, 1),
+                 '0 bytes': ({'filesize': 0}, 2),
+                 'no block': ({'filesize': 5, 'file_metadata': {'disk_bytes': 0}}, 2)}
+        for name, (file, missing) in files.items():
+            media = self.mp.PLEX_Media
+            with self.subTest(file=name), self._world(), \
+                 mock.patch.dict(media.OBJ_BY_ID, {'Episode:7': {'type': 'Episode', 'files': {'v': file}}}), \
+                 mock.patch.dict(media.OBJ_BY_SERIES_EPISODES,
+                                 {'Series:3295': {'S01': {'E01': {}, 'E02': {'v': ['Episode:7']}}}}):
+                self._list_on_disk(self.SOURCE, 0)
+                out, aggregate = self._missing(), self._aggregate()
+                self.assertIn(f'>> Missing: {missing} of 3 aired episode(s)\n', out)
+                self.assertEqual(aggregate, missing)
+
     def test_offline_missing_without_a_list_says_so(self):
         """No list, or one without episodes: nothing is fetched, by the web or
         by ssh, nothing is written, and the line says how to get one."""
