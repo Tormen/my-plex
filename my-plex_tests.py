@@ -7763,14 +7763,14 @@ print(json.dumps({{'episodes': len(episodes), 'max_season': max_s}}))
         discover series_id from /episodenguide/0/<id> and scrape episodes
         whose title is 'Folge N' (where itemprop=episodeNumber is omitted)."""
         try:
-            slug, series_id = next(_find_fernsehserien_pages('Der Quiz-Champion'), (None, None))
+            slug, series_id = next(_find_fernsehserien_pages(('Der Quiz-Champion',)), (None, None))
         except Exception as e:
             self.skipTest(f"fernsehserien.de discovery failed: {e}")
         if not slug:
             self.skipTest("fernsehserien.de unreachable or slug not found")
         self.assertEqual(slug, 'der-quiz-champion')
         self.assertEqual(series_id, '23209')
-        res = _scrape_fernsehserien_de('Der Quiz-Champion', {}, [])
+        res = _scrape_fernsehserien_de(('Der Quiz-Champion',), {}, [])
         if res is None:
             self.skipTest("fernsehserien.de scrape returned None")
         meta, episodes = res
@@ -7867,7 +7867,7 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         with mock.patch('urllib.request.urlopen', side_effect=fake_urlopen), \
              mock.patch('time.sleep'), \
              contextlib.redirect_stdout(io.StringIO()):
-            res = _scrape_fernsehserien_de('Test Show', {'slug': 'test-show'}, existing)
+            res = _scrape_fernsehserien_de(('Test Show',), {'slug': 'test-show'}, existing)
 
         assert res is not None
         meta, eps = res
@@ -7882,6 +7882,8 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
     """fernsehserien.de is searched by title, and the first hit of its search was
     taken unread: a quiz show got the 26 episodes of another series, and kept
     them, as a list on disk was never compared with the series it lies with.
+    Another, which Plex names in English, was not found there at all, and kept
+    TMDB's 155 episodes of some 1800, in TMDB's own seasons.
     Titles here are shaped as the site's own were, seen in 170 lists."""
 
     HEAD = ('# source: fernsehserien.de\n# slug: heimatfilme\n# series_id: 35037\n{}'
@@ -7920,13 +7922,16 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
 
     @contextlib.contextmanager
     def _site(self, pages: Mapping[str, str], offline: bool = False) -> Generator[io.StringIO, None, None]:
-        """The site holds PAGES, by their path ('suche' is the search), and the
+        """The site holds PAGES, by their path ('suche' is the search for anything,
+        'suche?q=...' for that alone), and the
         library lies on this machine; yields what is written to stdout and stderr."""
         from unittest import mock
         import urllib.error
 
         def urlopen(req: Any, timeout: int = 10) -> io.BytesIO:
-            path = str(req.full_url).removeprefix('https://www.fernsehserien.de/').partition('?')[0]
+            path = str(req.full_url).removeprefix('https://www.fernsehserien.de/')
+            if path not in pages:
+                path = path.partition('?')[0]
             self.asked.append(path)
             if path not in pages:
                 raise urllib.error.URLError('Not Found')
@@ -8048,9 +8053,9 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
         for series, year, slug, page_title, fits in cases:
             with self.subTest(series=series, page=page_title, slug=slug):
                 self.assertIs(is_episodes_list_of_another_series(
-                    {'source': 'fernsehserien.de', 'slug': slug, 'series_title': page_title}, series, year), not fits)
+                    {'source': 'fernsehserien.de', 'slug': slug, 'series_title': page_title}, (series,), year), not fits)
         self.assertFalse(is_episodes_list_of_another_series(
-            {'source': 'tmdb', 'slug': 'heimatfilme', 'series_title': 'Heimatfilme'}, 'Die Quizshow', 2000),
+            {'source': 'tmdb', 'slug': 'heimatfilme', 'series_title': 'Heimatfilme'}, ('Die Quizshow',), 2000),
             'a list of TMDB is found by its ID, in whatever language its title is')
 
     def test_missing_replaces_the_list_however_fresh(self):
@@ -8078,6 +8083,77 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
             now = f.read()
         self.assertNotIn('# series_title: Heimatfilme', now)
         self.assertIn('2001-02-03\tFolge 1', now)
+
+    TMDB = ('# source: tmdb\n# updated: 2020-01-02\nseason\tepisode\tdate\ttitle\toriginal_title\n'
+            '26\t1\t2025-01-06\tEpisode 1\t\n26\t2\t2025-01-13\tEpisode 2\t\n')
+
+    def _pages(self) -> dict[str, str]:
+        return self._guide('die-quizshow', '22952', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')
+
+    def _tmdb_list(self) -> None:
+        with open(self.tsv, 'w') as f:
+            f.write(self.TMDB)
+
+    def _missing(self, original_title: str = 'Die Quizshow') -> None:
+        """`--missing` of the show, whose title in Plex is English."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        series = {'type': 'Series', 'type_str': 'Series', 'id': 4317, 'title': 'The Quiz Show (Germany)', 'year': 2000,
+                  'originalTitle': original_title, 'library': 'lib5', 'file': self.dir}
+        on_disk: dict[str, dict[str, dict[str, dict[str, list[str]]]]] = {'Series:4317': {'S01': {'E01': {}}}}
+        with mock.patch.object(media, 'OBJ_BY_ID', {'Series:4317': series}), \
+             mock.patch.object(media, 'OBJ_BY_LIBRARY', {'lib5': {'Series': ['Series:4317']}}), \
+             mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', on_disk):
+            cmd_missing('Series:4317', 'fernsehserien.de')
+
+    def test_a_show_is_found_by_its_original_title(self):
+        """TMDB's list goes whole, its file stays; a second run asks and changes nothing."""
+        self._tmdb_list()
+        with self._site(self._pages()) as out:
+            self._missing()
+        self.assertIn('(source: fernsehserien.de)', out.getvalue())
+        self.assertNotIn('WARNING', out.getvalue())
+        with open(self.tsv + '.2020-01-02') as f:
+            self.assertEqual(f.read(), self.TMDB)
+        with open(self.tsv) as f:
+            now = f.read()
+        self.assertIn('# source: fernsehserien.de\n', now)
+        self.assertEqual([line for line in now.splitlines() if line[:1].isdigit()],
+                         ['1\t1\t2001-02-03\tFolge 1\t\t2001-02-03\tARD\t\t'])
+        self.asked.clear()
+        listed = sorted(os.listdir(self.dir))
+        with self._site(self._pages()) as out:
+            self._missing()
+        self.assertEqual(self.asked, [])
+        self.assertNotIn('WARNING', out.getvalue())
+        self.assertEqual(sorted(os.listdir(self.dir)), listed)
+        with open(self.tsv) as f:
+            self.assertEqual(f.read(), now)
+
+    def test_the_search_is_asked_for_the_original_title(self):
+        """No address fits either title, the site's search does."""
+        pages = {'suche?q=Die%20Quizshow': self._hits('quizshow-die'),
+                 **self._guide('quizshow-die', '7', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')}
+        with self._site(pages):
+            self._missing()
+        with open(self.tsv) as f:
+            self.assertIn('# slug: quizshow-die\n', f.read())
+
+    def test_a_page_of_neither_title_is_refused(self):
+        pages = {'suche': self._hits('heimatfilme'),
+                 **self._guide('heimatfilme', '35037', 'Heimatfilme Staffel 1 Episodenguide', 'Der Berg')}
+        with self._site(pages) as out:
+            self._missing()
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertIn("has no page of 'The Quiz Show (Germany)' or 'Die Quizshow'; refused", out.getvalue())
+
+    def test_the_old_list_stays_while_the_site_gives_none(self):
+        self._tmdb_list()
+        with self._site({}):
+            self._missing()
+        self.assertEqual(os.listdir(self.dir), ['episodes.tsv'])
+        with open(self.tsv) as f:
+            self.assertEqual(f.read(), self.TMDB)
 
 
 class TestSortNewDatePrecedence(unittest.TestCase):

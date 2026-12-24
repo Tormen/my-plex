@@ -6465,8 +6465,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  The file episodes.tsv in the series directory caches scraped data.")
             print("  Auto-updated when older than 24 hours, or when the source is another one.")
             print("  With -O / --offline it is read as it is: nothing is fetched or written.")
+            print("  A list of another source is replaced whole, no row of it taken over; the")
+            print("  file it was stays beside the new one as episodes.tsv.<its date>.")
             print()
-            print("  fernsehserien.de is searched by the series' title. A page of another")
+            print("  fernsehserien.de is searched by the series' title, then by its original")
+            print("  title ('Daily News' in Plex is 'Tagesschau' there). A page of neither")
             print("  title, or of another year (more than one off), is refused, and a list")
             print("  that came from such a page is replaced however fresh it is: a WARNING")
             print("  names it, and the old file stays beside it as episodes.tsv.<its date>.")
@@ -17282,7 +17285,7 @@ def cmd_mismatched_resolve(scope: str | list[str] | None = None, auto: bool = Fa
             print(f"  >>> Re-scraping episodes for new match…")
             scrape_episodes(chosen.get('title') or title, wrapper, force=True,
                             external_ids=new_ext_ids, library_name=lib_name,
-                            year=chosen.get('year'))
+                            year=chosen.get('year'), original_title=chosen['original_title'])
         except Exception as e:  # the scrapers parse third-party HTML and JSON: a page that changed shape raises anything
             print(f"  ⚠ re-scrape failed (non-fatal): {e}")
 
@@ -24577,7 +24580,8 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
         _meta, tsv_episodes = read_episodes_tsv(tsv_path)
         if _meta:
             tsv_meta = _meta
-            if is_episodes_list_of_another_series(_meta, series_title, series_dict.get('year')):
+            if is_episodes_list_of_another_series(
+                    _meta, series_titles(series_title, series_dict.get('originalTitle')), series_dict.get('year')):
                 tsv_episodes = None     # scrape_episodes sets it aside and says so
         if tsv_episodes:
             existing_count += 1
@@ -24597,7 +24601,8 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
                 _meta, new_episodes = scrape_episodes(series_title, series_dir, source=source,
                                                        force=True, external_ids=external_ids,
                                                        library_name=library_name,
-                                                       year=series_dict.get('year'))
+                                                       year=series_dict.get('year'),
+                                                       original_title=series_dict.get('originalTitle'))
                 if new_episodes:
                     tsv_episodes = new_episodes
                     if _meta:
@@ -36171,7 +36176,8 @@ def _emit_problem_categories_markdown() -> None:
 
 def scrape_episodes(series_title: str, series_dir: str, source: str | None = None, force: bool = False,
                     external_ids: dict[str, str] | None = None, library_name: str | None = None,
-                    year: int | None = None) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
+                    year: int | None = None, original_title: str | None = None
+                    ) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
     """Main scraper dispatcher. Updates episodes.tsv for a series.
 
     1. Read existing episodes.tsv for metadata (slug, series_id, source)
@@ -36181,6 +36187,8 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
 
     A list on disk that belongs to another series is not used, however fresh: it is set
     aside under its backup name, a warning names it, and none of its rows is kept.
+    A list that came from another source is replaced whole: each source numbers and
+    titles episodes its own way, so rows of two never stand in one list.
 
     With --offline the list on disk is the answer, whatever its age and even with
     force: no request is made and nothing is written.
@@ -36192,10 +36200,14 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
         force: force update even if TSV is fresh
         external_ids: dict with external IDs from cache, e.g. {'tvdb': '79168', 'tmdb': '1668', 'imdb': 'tt0108778'}
         library_name: Plex library name (for log prefix)
+        year: the series' first year
+        original_title: Plex original title; the one a German show has on
+            fernsehserien.de when Plex's title is in another language
 
     Returns: (metadata, episodes) or (None, None) on failure
     """
     tsv_path = get_episodes_tsv_path(series_dir)
+    titles = series_titles(series_title, original_title)
 
     # Read existing TSV
     metadata, existing_episodes = read_episodes_tsv(tsv_path)
@@ -36215,7 +36227,7 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
               " another series: not used" + (f", kept as {kept}" if kept else ''), file=sys.stderr)
         return {key: value for key, value in foreign.items() if key == 'specials_pattern'}, []
 
-    if is_episodes_list_of_another_series(metadata, series_title, year):
+    if is_episodes_list_of_another_series(metadata, titles, year):
         metadata, existing_episodes = set_foreign_list_aside(metadata)
     elif not force and not is_episodes_tsv_stale(tsv_path):
         return metadata, existing_episodes      # no update needed
@@ -36227,15 +36239,15 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
 
     match source:
         case 'fernsehserien.de':
-            result = _scrape_fernsehserien_de(series_title, metadata, existing_episodes, year=year)
-            if result is None and is_episodes_list_of_another_series(metadata, series_title, year):
+            result = _scrape_fernsehserien_de(titles, metadata, _rows_from(source, metadata, existing_episodes), year=year)
+            if result is None and is_episodes_list_of_another_series(metadata, titles, year):
                 # the list's header named no series; the page it came from does
                 metadata, existing_episodes = set_foreign_list_aside(metadata)
-                result = _scrape_fernsehserien_de(series_title, metadata, existing_episodes, year=year)
+                result = _scrape_fernsehserien_de(titles, metadata, _rows_from(source, metadata, existing_episodes), year=year)
         case 'tvdb':
-            result = _scrape_tvdb(series_title, metadata, existing_episodes, external_ids)
+            result = _scrape_tvdb(series_title, metadata, _rows_from(source, metadata, existing_episodes), external_ids)
         case 'tmdb':
-            result = _scrape_tmdb(series_title, metadata, existing_episodes, external_ids)
+            result = _scrape_tmdb(series_title, metadata, _rows_from(source, metadata, existing_episodes), external_ids)
         case _:
             if VRB: print(f"  WARNING: Unknown scraper source '{source}' for '{series_title}'", file=sys.stderr)
             return metadata, existing_episodes
@@ -36255,9 +36267,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
             if VRB: print(f"    Fallback: trying {fb_source} for '{series_title}'...")
             match fb_source:
                 case 'tvdb':
-                    result = _scrape_tvdb(series_title, metadata, existing_episodes, external_ids)
+                    result = _scrape_tvdb(series_title, metadata, _rows_from(fb_source, metadata, existing_episodes), external_ids)
                 case 'tmdb':
-                    result = _scrape_tmdb(series_title, metadata, existing_episodes, external_ids)
+                    result = _scrape_tmdb(series_title, metadata, _rows_from(fb_source, metadata, existing_episodes), external_ids)
                 case _:     # the list above holds no other
                     pass
             if result is not None and result[1]:
@@ -36273,7 +36285,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     # Preserve old 'updated' date for backup filename
     metadata['_prev_updated'] = metadata.get('updated', '')
 
-    # Merge metadata
+    # Merge metadata; the name the old list gave is that of its own source
+    if metadata.get('source') != source:
+        metadata.pop('series_title', None)
     metadata.update(new_metadata)
     metadata['source'] = source
 
@@ -36640,8 +36654,13 @@ def _fernsehserien_own_slugs(series_title: str, year: int | None) -> list[str]:
     return list(dict.fromkeys(slugs))
 
 
-def _is_fernsehserien_page_of(series_title: str, year: int | None, slug: str, page_title: str) -> bool:
-    """Whether the page at SLUG, titled PAGE_TITLE, is about this series.
+def series_titles(title: str, original_title: str | None) -> tuple[str, ...]:
+    """The titles a series is known by, Plex's own first, each once."""
+    return tuple(dict.fromkeys(t for t in (title, original_title) if t))
+
+
+def _is_fernsehserien_page_titled(series_title: str, year: int | None, slug: str, page_title: str) -> bool:
+    """Whether the page at SLUG, titled PAGE_TITLE, is about the series of this title.
 
     The names must be the same, letter case and punctuation aside.  At the
     series' own address the page may add to the name (a season's name, say) or
@@ -36663,14 +36682,24 @@ def _is_fernsehserien_page_of(series_title: str, year: int | None, slug: str, pa
         found.startswith(wanted + '-') or bool(re.fullmatch(re.escape(found) + r'-\d{4}', wanted)))
 
 
-def is_episodes_list_of_another_series(metadata: Mapping[str, str], series_title: str, year: int | None) -> bool:
+def _is_fernsehserien_page_of(titles: tuple[str, ...], year: int | None, slug: str, page_title: str) -> bool:
+    """Whether the page is about the series known by TITLES: it fits one of them."""
+    return any(_is_fernsehserien_page_titled(title, year, slug, page_title) for title in titles)
+
+
+def _rows_from(source: str, metadata: Mapping[str, str], episodes: list[EpisodeTsvRow]) -> list[EpisodeTsvRow]:
+    """The rows of an episodes.tsv when they came from SOURCE, by its header; else none."""
+    return episodes if (metadata.get('source') or 'fernsehserien.de') == source else []
+
+
+def is_episodes_list_of_another_series(metadata: Mapping[str, str], titles: tuple[str, ...], year: int | None) -> bool:
     """Whether an episodes.tsv, by its header, holds another series' episodes.
 
     Only fernsehserien.de is searched by title, so only its lists can.  One
     whose header names no series cannot be told, and counts as the series' own."""
     listed = metadata.get('series_title')
     return bool(listed and metadata.get('source', 'fernsehserien.de') == 'fernsehserien.de'
-                and not _is_fernsehserien_page_of(series_title, year, metadata.get('slug', ''), listed))
+                and not _is_fernsehserien_page_of(titles, year, metadata.get('slug', ''), listed))
 
 
 def _fernsehserien_html(path: str) -> str:
@@ -36683,14 +36712,15 @@ def _fernsehserien_html(path: str) -> str:
         return ''
 
 
-def _find_fernsehserien_pages(series_title: str, year: int | None = None) -> Iterator[tuple[str, str | None]]:
+def _find_fernsehserien_pages(titles: tuple[str, ...], year: int | None = None) -> Iterator[tuple[str, str | None]]:
     """The pages that may be the series', each as (slug, series_id), the likeliest first:
-    its own addresses (those with an episode guide before those with broadcast
-    dates only), then what the site's search names.  Each is fetched only when
-    asked for.  Any of them can be another series': the caller checks its title."""
+    the addresses its titles give (those with an episode guide before those with
+    broadcast dates only), then what the site's search for each title names.  Each is
+    fetched only when asked for.  Any of them can be another series': the caller checks
+    its title."""
     import urllib.parse
     dates_only: list[str] = []
-    for slug in _fernsehserien_own_slugs(series_title, year):
+    for slug in dict.fromkeys(slug for title in titles for slug in _fernsehserien_own_slugs(title, year)):
         html = _fernsehserien_html(slug)
         if '/episodenguide' in html:
             yield slug, _extract_fernsehserien_series_id(html)
@@ -36699,19 +36729,21 @@ def _find_fernsehserien_pages(series_title: str, year: int | None = None) -> Ite
     for slug in dates_only:
         yield slug, None
 
-    html = _fernsehserien_html(f"suche?q={urllib.parse.quote(series_title)}")
-    hits = re.findall(r'<a href="/([^"/]+)"[^>]*class="[^"]*"[^>]*>.*?</a>', html, re.DOTALL)
-    for slug in list(dict.fromkeys(hits))[:FERNSEHSERIEN_SEARCH_HITS]:
-        html = _fernsehserien_html(slug)
-        if '/episodenguide' in html or '/sendetermine' in html:
-            yield slug, _extract_fernsehserien_series_id(html)
+    for title in titles:
+        html = _fernsehserien_html(f"suche?q={urllib.parse.quote(title)}")
+        hits = re.findall(r'<a href="/([^"/]+)"[^>]*class="[^"]*"[^>]*>.*?</a>', html, re.DOTALL)
+        for slug in list(dict.fromkeys(hits))[:FERNSEHSERIEN_SEARCH_HITS]:
+            html = _fernsehserien_html(slug)
+            if '/episodenguide' in html or '/sendetermine' in html:
+                yield slug, _extract_fernsehserien_series_id(html)
 
 
-def _scrape_fernsehserien_de(series_title: str, metadata: dict[str, str], existing_episodes: list[EpisodeTsvRow],
+def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], existing_episodes: list[EpisodeTsvRow],
                              year: int | None = None) -> tuple[dict[str, str], list[EpisodeTsvRow]] | None:
     """Scrape fernsehserien.de for episode data: from the page METADATA names
     (its slug), else from the first page found that is the series' and has
-    episodes.  A page whose title is another series' is refused.
+    episodes.  TITLES are those the series is known by; a page that fits none of
+    them is another series', and refused.
 
     When the page refused is the one the list on disk came from, its title is
     set as METADATA's series_title and nothing else is tried: the list's rows
@@ -36719,6 +36751,7 @@ def _scrape_fernsehserien_de(series_title: str, metadata: dict[str, str], existi
 
     Returns: (metadata_updates, episodes_list) or None on failure
     """
+    named = "' or '".join(titles)
     known_slug = metadata.get('slug')
     known_page: list[tuple[str, str | None]] = []
     if known_slug:
@@ -36726,17 +36759,17 @@ def _scrape_fernsehserien_de(series_title: str, metadata: dict[str, str], existi
         series_id = metadata.get('series_id') or _extract_fernsehserien_series_id(_fernsehserien_html(known_slug))
         known_page.append((known_slug, series_id))
     elif VRB:
-        print(f"  Looking for '{series_title}' on fernsehserien.de...")
+        print(f"  Looking for '{named}' on fernsehserien.de...")
 
     tried: set[str] = set()
     refused: list[str] = []
     without_episodes: tuple[dict[str, str], list[EpisodeTsvRow]] | None = None
-    for slug, series_id in itertools.chain(known_page, _find_fernsehserien_pages(series_title, year)):
+    for slug, series_id in itertools.chain(known_page, _find_fernsehserien_pages(titles, year)):
         if slug in tried:
             continue
         tried.add(slug)
         try:
-            result = _scrape_fernsehserien_page(series_title, slug, series_id, existing_episodes, year)
+            result = _scrape_fernsehserien_page(titles, slug, series_id, existing_episodes, year)
         except _PageOfAnotherSeries as other:
             if slug == known_slug and metadata.get('source', 'fernsehserien.de') == 'fernsehserien.de':
                 metadata['series_title'] = str(other)
@@ -36749,14 +36782,14 @@ def _scrape_fernsehserien_de(series_title: str, metadata: dict[str, str], existi
 
     if without_episodes is None:
         if refused:
-            print(f"  WARNING: fernsehserien.de has no page of '{series_title}';"
+            print(f"  WARNING: fernsehserien.de has no page of '{named}';"
                   f" refused, of another series: {', '.join(refused)}", file=sys.stderr)
         elif VRB:
-            print(f"  WARNING: Could not find '{series_title}' on fernsehserien.de", file=sys.stderr)
+            print(f"  WARNING: Could not find '{named}' on fernsehserien.de", file=sys.stderr)
     return without_episodes
 
 
-def _scrape_fernsehserien_page(series_title: str, slug: str, series_id: str | None,
+def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: str | None,
                                existing_episodes: list[EpisodeTsvRow], year: int | None
                                ) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
     """The episodes of the series at SLUG, merged into EXISTING_EPISODES.
@@ -36782,7 +36815,7 @@ def _scrape_fernsehserien_page(series_title: str, slug: str, series_id: str | No
         if '–' in page_title:       # "<name> ... – fernsehserien.de"
             page_title = page_title.rpartition('–')[0]
         name = _fernsehserien_series_name(page_title)
-        if not _is_fernsehserien_page_of(series_title, year, slug, name):
+        if not _is_fernsehserien_page_of(titles, year, slug, name):
             raise _PageOfAnotherSeries(name)
         new_metadata['series_title'] = name
 
@@ -36973,7 +37006,7 @@ def _scrape_fernsehserien_page(series_title: str, slug: str, series_id: str | No
         new_metadata['latest_season'] = str(max_s)
 
     w_prefix = _get_worker_prefix()
-    print(f"  {w_prefix}>> fernsehserien.de: {len(episodes)} episodes in {max_s} seasons for '{series_title}'")
+    print(f"  {w_prefix}>> fernsehserien.de: {len(episodes)} episodes in {max_s} seasons for '{titles[0]}'")
 
     return new_metadata, episodes
 
@@ -37167,6 +37200,8 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     source = _determine_episode_source(series_dict, source_override)
     external_ids = series_dict.get('external_ids') or {}
     year = series_dict.get('year')
+    original_title = series_dict.get('originalTitle')
+    titles = series_titles(series_title, original_title)
 
     print(f" >>> MISSING EPISODES: {series_title}")
     print(f"  >> Show:      {series_key} — {series_title}")
@@ -37185,23 +37220,31 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
         old_source = existing_meta.get('source', '')
         if (old_source and old_source != source) or is_episodes_tsv_stale(tsv_path):
             print(f"  >> Not refreshed (--offline): the list is of {existing_meta.get('updated') or '?'}, from {old_source or '?'}")
-        if existing_meta and is_episodes_list_of_another_series(existing_meta, series_title, year):
+        if existing_meta and is_episodes_list_of_another_series(existing_meta, titles, year):
             print(f"  WARNING: the list belongs to another series, '{existing_meta['series_title']}':"
                   " a run without -O replaces it", file=sys.stderr)
     elif existing_meta is not None:
         old_source = existing_meta.get('source', '')
         if old_source and old_source != source:
             print(f"  >> Re-scraping: source changed ({old_source} → {source})...")
-            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True, external_ids=external_ids, year=year)
-        elif is_episodes_list_of_another_series(existing_meta, series_title, year):
+            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True,
+                                                     external_ids=external_ids, year=year,
+                                                     original_title=original_title)
+        elif is_episodes_list_of_another_series(existing_meta, titles, year):
             print("  >> Replacing episodes.tsv (it belongs to another series)...")
-            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, external_ids=external_ids, year=year)
+            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source,
+                                                     external_ids=external_ids, year=year,
+                                                     original_title=original_title)
         elif is_episodes_tsv_stale(tsv_path):
             print(f"  >> Updating episodes.tsv (stale)...")
-            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, external_ids=external_ids, year=year)
+            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source,
+                                                     external_ids=external_ids, year=year,
+                                                     original_title=original_title)
     else:
         print(f"  >> No episodes.tsv found — scraping {source}...")
-        metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True, external_ids=external_ids, year=year)
+        metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True,
+                                                     external_ids=external_ids, year=year,
+                                                     original_title=original_title)
 
     if not all_episodes:
         print(f"  >> No episode data available for '{series_title}'.")
@@ -43107,6 +43150,7 @@ def _load_sort_new_episodes(
     source: str,
     external_ids: dict[str, str],
     year: int | None,
+    original_title: str | None,
     unsorted: list[tuple[str, str, str | None, str]],
 ) -> tuple[dict[str, str] | None, list[EpisodeTsvRow] | None]:
     """Load episodes.tsv for --sort-new, honouring --force-tsv, 24h staleness,
@@ -43116,18 +43160,19 @@ def _load_sort_new_episodes(
     if OFFLINE:
         return metadata, all_episodes
 
-    if metadata is not None and (FORCE_TSV or is_episodes_list_of_another_series(metadata, series_title, year)
+    titles = series_titles(series_title, original_title)
+    if metadata is not None and (FORCE_TSV or is_episodes_list_of_another_series(metadata, titles, year)
                                  or is_episodes_tsv_stale(tsv_path)):
         return scrape_episodes(
             series_title, series_dir, source=source, force=FORCE_TSV,
-            external_ids=external_ids, year=year,
+            external_ids=external_ids, year=year, original_title=original_title,
         )
 
     if not all_episodes:
         print("    No episodes.tsv — attempting to scrape...")
         return scrape_episodes(
             series_title, series_dir, source=source, force=True,
-            external_ids=external_ids, year=year,
+            external_ids=external_ids, year=year, original_title=original_title,
         )
 
     date_lookup = _build_sort_new_date_lookup(all_episodes)
@@ -43135,7 +43180,7 @@ def _load_sort_new_episodes(
         print("    Refreshing episodes.tsv (unsorted dated file(s) not in cached TSV)...")
         return scrape_episodes(
             series_title, series_dir, source=source, force=True,
-            external_ids=external_ids, year=year,
+            external_ids=external_ids, year=year, original_title=original_title,
         )
 
     return metadata, all_episodes
@@ -43389,7 +43434,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
         tsv_path = get_episodes_tsv_path(series_dir_local if use_local else series_dir_server)
         metadata, all_episodes = _load_sort_new_episodes(
             series_title, series_dir, tsv_path, source, external_ids,
-            series_dict.get('year'), unsorted,
+            series_dict.get('year'), series_dict.get('originalTitle'), unsorted,
         )
 
         # Print episode data summary

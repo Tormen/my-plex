@@ -87,8 +87,11 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Multi-source episode data** with automatic fallback chain:
   - **TVDB** (API, most complete for TV, free key)
   - **TMDB** (API, good fallback, free key)
-  - **fernsehserien.de** (web scraping, German TV, no key needed) -- searched by title: a page of
-    another title or year is refused, and a list that came from one is replaced, its file kept beside
+  - **fernsehserien.de** (web scraping, German TV, no key needed) -- searched by Plex's title, then by
+    its original title: a page of neither, or of another year, is refused, and a list that came from one
+    is replaced, its file kept beside
+  - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
+    as `episodes.tsv.<date>`
   - Automatic fallback: if primary source returns 0 episodes, tries next source
 - **Auto-detection** of episode source from library agent + language
 - **Sort new recordings** (`--sort`; legacy synonym `--sort-new`; or `--unsorted --fix`) — organizes unsorted recordings across **all libraries** (series-type AND movie-type)
