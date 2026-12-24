@@ -1416,6 +1416,36 @@ class TestHelpFlags(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f"exit {r.returncode}\n{r.stderr[-400:]}")
                 self.assertIn('usage:', r.stdout, f"{flag} printed no usage")
 
+    def test_a_config_the_tool_refuses_never_costs_the_help(self):
+        """A deployment gate reads `--help` for the word `--run-tests` before
+        it installs a new version.  One that refused a config still in the
+        placeholders' old form there was held back, so the job that converts
+        the config, waiting for that version, never ran.  A run that only
+        prints says what is wrong and prints; every other run is refused."""
+        with open(self.conf) as f:
+            good = f.read()
+        for line, reason in (
+                ("DISK_PLEX_MAP = {'YEAR': {'scope': 'Movie', 'merge': 'fallback', 'values': {'*': "
+                 "{'plex2disk': '[{YEAR}]', 'disk2plex': [r'\\[(?P<YEAR>\\d{4})\\]']}}}}",
+                 '{YEAR} is the old form -- write {{YEAR}}'),
+                ("FORMAT = 'x {KEY}'", 'FORMAT: {KEY} is the old form -- write {{KEY}}'),
+                ("MAX_PARALLEL_WORKERS = 0", 'MAX_PARALLEL_WORKERS must be >= 1'),
+                ("DISK_MAP = {}", 'Legacy config key(s) found')):
+            with open(self.conf, 'w') as f:
+                f.write(good + line + '\n')
+            for argv in (('--help',), ('--help', 'config')):
+                with self.subTest(line=line, argv=argv):
+                    r, _ = self._run(*argv)
+                    self.assertEqual(r.returncode, 0, f"exit {r.returncode}\n{r.stderr[-600:]}")
+                    self.assertIn('--run-tests' if argv == ('--help',) else 'config', r.stdout)
+                    self.assertIn('Warning: ', r.stderr)
+                    self.assertIn(reason, r.stderr)
+            with self.subTest(line=line, argv='a run that does something'):
+                r, _ = self._run('--list-libraries')
+                self.assertEqual(r.returncode, 1, r.stdout[-400:])
+                self.assertIn(reason, r.stderr)
+                self.assertNotIn('Warning: ', r.stderr)
+
 
 class TestPlexUpdatedAtTracking(unittest.TestCase):
     """Tests for plexUpdatedAt field in EMPTY_LIBRARY_STATS."""

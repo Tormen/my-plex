@@ -47978,8 +47978,8 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
 
 
 def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
-    """Stop the run when a config file still sets a key that is no longer
-    recognised (a hard cutover): one migration hint per key, and EVERY file
+    """Stop the run -- or, in one that only prints, warn -- when a config
+    file still sets a key that is no longer recognised (a hard cutover): one migration hint per key, and EVERY file
     that sets it -- with layered configs that may be the site config or a
     named one as well as the user's own, and deleting it from one file only
     would be refused again.  LOADED_CONFIG is load_config_file()'s return."""
@@ -48008,8 +48008,10 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
              + "".join(f"\n      set in {_config_file_label(p)}"
                        for p in CONFIG_RECORD['set_by'][k])
              for k in legacy_set]
-    err("00228", "Legacy config key(s) found:\n" + "\n".join(lines) +
+    msg = ("Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
+    if _config_must_stop(msg):
+        err("00228", msg)
 
 
 def main():
@@ -48217,10 +48219,10 @@ def main():
     # Validate DISK_PLEX_MAP.  Empty config validates trivially.
     _dpm_errors = validate_disk_plex_map(globals().get('DISK_PLEX_MAP', {}))
     if _dpm_errors:
-        print("ERROR: invalid DISK_PLEX_MAP configuration:", file=sys.stderr)
-        for _e in _dpm_errors:
-            print(f"  {_e}", file=sys.stderr)
-        sys.exit(1)
+        _dpm_msg = '\n  '.join(["invalid DISK_PLEX_MAP configuration:", *_dpm_errors])
+        if _config_must_stop(_dpm_msg):
+            print(f"ERROR: {_dpm_msg}", file=sys.stderr)
+            sys.exit(1)
 
     refuse_legacy_keys(loaded_config)
 
@@ -49288,11 +49290,9 @@ def main():
     validation_errors.extend(config_text_problems(
         'RENUMBER_NAME_PATTERN', RENUMBER_NAME_PATTERN, EPISODE_NAME_PLACEHOLDERS))
 
-    if validation_errors:
-        print(f"\n⚠  Configuration Validation Errors:", file=sys.stderr)
-        for error in validation_errors:
-            print(f"  - {error}", file=sys.stderr)
-
+    validation_msg = '\n  - '.join(["Configuration Validation Errors:", *validation_errors])
+    if validation_errors and _config_must_stop(validation_msg):
+        print(f"\n⚠  {validation_msg}", file=sys.stderr)
         print(f"\nPlease check your configuration file or command-line arguments.", file=sys.stderr)
         sys.exit(1)
 

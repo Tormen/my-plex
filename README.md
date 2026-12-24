@@ -714,8 +714,9 @@ your config sets wins over the copy -- and the keys of
 config only: my-plex refuses them in the other. As root, a config file --
 site or named -- is read only when root owns it, and every directory above
 it, and neither group nor others can write them: a config is Python, and
-root would run another user's code. A config file that cannot be read or fails to run stops the run;
-`--help` and a bare `my-plex` only warn.
+root would run another user's code. A config file that cannot be read, fails
+to run, or sets a key or a value my-plex refuses stops the run; `--help` and
+a bare `my-plex` only warn.
 
 `$MY_PLEX_CONFIG` (a config for ONE run: a test, a CI job, a one-off), else
 `--config FILE` / `-C FILE`, names a file that is read **alone** -- by that
