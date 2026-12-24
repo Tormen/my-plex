@@ -94,6 +94,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     is replaced, its file kept beside
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
     as `episodes.tsv.<date>`
+  - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL
   - Automatic fallback: if primary source returns 0 episodes, tries next source
 - **Auto-detection** of episode source from library agent + language
 - **Sort new recordings** (`--sort`; legacy synonym `--sort-new`; or `--unsorted --fix`) — organizes unsorted recordings across **all libraries** (series-type AND movie-type)

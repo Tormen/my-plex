@@ -31,7 +31,7 @@ import time
 import importlib.machinery
 import importlib.util
 from collections.abc import Callable, Generator, Iterable, Mapping
-from typing import Any, Final, NoReturn, TYPE_CHECKING, cast
+from typing import Any, ClassVar, Final, NoReturn, TYPE_CHECKING, cast
 
 # The tool's names the tests call directly.  Only the tool loads this suite
 # (--run-tests, --unittest), after its own import, so this binds the very
@@ -5921,6 +5921,91 @@ class TestCacheUpdateLog(unittest.TestCase):
 #### EPISODE TSV / --missing / --sort-new TESTS
 ###########################################################################################
 
+class TestEpisodesTsvReplaced(unittest.TestCase):
+    """A refresh replaces episodes.tsv in one rename and keeps its mode and ACL,
+    on this machine and over ssh: a list of mode 660 with an ACL came back as
+    644 without one, and its group could no longer write it."""
+
+    EPS: ClassVar[list[dict[str, Any]]] = [{'season': 1, 'episode': 1, 'date': '2025-01-01', 'title': 'Müller'}]
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix="my-plex tsv it's-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.tsv = os.path.join(self.dir, 'episodes.tsv')
+
+    def _old_list(self) -> None:
+        with open(self.tsv, 'w') as f:
+            f.write('the old list\n')
+        os.chmod(self.tsv, 0o660)
+        if sys.platform == 'darwin':
+            subprocess.run(['/bin/chmod', '+a', 'group:everyone allow read,write,append', self.tsv], check=True)
+
+    @staticmethod
+    def _rights(path: str) -> tuple[int, list[str]]:
+        """PATH's mode and its ACL lines."""
+        acl: list[str] = []
+        if sys.platform == 'darwin':
+            acl = subprocess.run(['/bin/ls', '-le', path], capture_output=True, text=True, check=True).stdout.splitlines()[1:]
+        return os.stat(path).st_mode & 0o7777, acl
+
+    def _write(self, host: str = '', **metadata: str) -> str:
+        """Write EPS as the list, HOST's shell being this machine's; what was said on stderr."""
+        from unittest import mock
+        err = io.StringIO()
+        with mock.patch.multiple(self.mp, PLEX_DB_REMOTE_HOST=host, get_server_path=str), \
+             mock.patch.object(self.mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
+             contextlib.redirect_stderr(err):
+            self.mp.write_episodes_tsv(self.tsv, {'source': 'tmdb', 'slug': 'x', **metadata}, self.EPS)
+        return err.getvalue()
+
+    def test_a_refresh_keeps_mode_and_acl(self):
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                self._old_list()
+                before = self._rights(self.tsv)
+                if sys.platform == 'darwin':
+                    self.assertEqual(len(before[1]), 1, 'the control: the old list has an ACL')
+                self.assertEqual(self._write(host, _prev_updated='2025-01-02'), '')
+                self.assertEqual(self._rights(self.tsv), before)
+                with open(self.tsv, encoding='utf-8') as f:
+                    self.assertIn('\tMüller\t', f.read())
+                with open(self.tsv + '.2025-01-02') as f:
+                    self.assertEqual(f.read(), 'the old list\n')
+                self.assertEqual(sorted(os.listdir(self.dir)), ['episodes.tsv', 'episodes.tsv.2025-01-02'])
+
+    def test_the_list_after_one_set_aside_takes_its_mode_and_acl(self):
+        self._old_list()
+        before = self._rights(self.tsv)
+        kept = self.tsv + '.2020-01-02'
+        os.replace(self.tsv, kept)
+        self.assertEqual(self._write(_set_aside=kept), '')
+        self.assertEqual(self._rights(self.tsv), before)
+        with open(kept) as f:
+            self.assertEqual(f.read(), 'the old list\n')
+
+    def test_a_first_list_has_the_mode_of_any_new_file(self):
+        plain = os.path.join(self.dir, 'plain')
+        open(plain, 'w').close()
+        self.assertEqual(self._write(), '')
+        self.assertEqual(self._rights(self.tsv), self._rights(plain))
+
+    def test_half_a_list_replaces_nothing(self):
+        """A connection lost midway ends the content early, with no error."""
+        self._old_list()
+        run: Callable[..., Any] = subprocess.run
+        def _cut(*a: Any, **k: Any) -> Any:
+            return run(*a, **{**k, 'input': k['input'][:20]})
+        from unittest import mock
+        with mock.patch('subprocess.run', side_effect=_cut):
+            said = self._write('fixture-server', _prev_updated='2025-01-02')
+        self.assertIn('WARNING: Failed to write', said)
+        self.assertIn('incomplete', said)
+        self.assertEqual(os.listdir(self.dir), ['episodes.tsv'])
+        with open(self.tsv) as f:
+            self.assertEqual(f.read(), 'the old list\n')
+
+
 class TestEpisodesTSV(unittest.TestCase):
     """Test episodes.tsv read/write and format detection."""
 
@@ -5932,9 +6017,13 @@ class TestEpisodesTSV(unittest.TestCase):
         self._saved_remote = g.get('PLEX_DB_REMOTE_HOST')
         g['PLEX_DB_REMOTE_HOST'] = ''
         # Calls are RECORDED as well as refused: code under test may swallow the
-        # exception, the record it cannot.
+        # exception, the record it cannot.  This machine's own shell, which
+        # replaces a local list, is let through.
         self._subprocess_calls: list[object] = []
-        def _no_ssh(*a: object, **k: object) -> NoReturn:
+        run: Callable[..., Any] = subprocess.run
+        def _no_ssh(*a: Any, **k: Any) -> Any:
+            if a and a[0][:2] == ['/bin/sh', '-c']:
+                return run(*a, **k)
             self._subprocess_calls.append(a[0] if a else k)
             raise AssertionError(f"episodes.tsv test ran a subprocess: {a[0] if a else k}")
         self._patch = mock.patch('subprocess.run', side_effect=_no_ssh)
@@ -6347,13 +6436,17 @@ class TestMissingOffline(unittest.TestCase):
     def _world(self, offline: bool = True, host: str = 'plex-server') -> Generator[tuple[Any, Any], None, None]:
         """The series in the cache with episodes 1 and 2, a Plex server on HOST
         ('': this machine), and a web that knows a fourth episode; yields the two mocks that
-        record a request to the web and a started program."""
+        record a request to the web and a started program: each fails, but for this
+        machine's own shell, which replaces a local list."""
         from unittest import mock
+        real_run: Callable[..., Any] = subprocess.run
+        def own_shell(*a: Any, **k: Any) -> Any:
+            return real_run(*a, **k) if a and a[0][:2] == ['/bin/sh', '-c'] else mock.DEFAULT
         fresh = [{'season': 1, 'episode': n, 'date': f'2015-01-{n:02d}', 'title': f'Neu {n}', 'original_title': ''}
                  for n in (1, 2, 3, 4)]
         on_disk: dict[str, dict[str, dict[str, dict[str, list[str]]]]] = {'Series:3295': {'S01': {'E01': {}, 'E02': {}}}}
         web = mock.MagicMock(return_value=({'slug': 'tagesschau'}, fresh))
-        run = mock.MagicMock(return_value=subprocess.CompletedProcess([], 1, '', ''))
+        run = mock.MagicMock(side_effect=own_shell, return_value=subprocess.CompletedProcess([], 1, '', ''))
         media = self.mp.PLEX_Media
         series = {'type': 'Series', 'type_str': 'Series', 'id': 3295, 'title': 'Tagesschau',
                   'library': 'lib5', 'file': self.dir}
@@ -8011,7 +8104,9 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
         for force in (False, True):
             with self.subTest(force=force), self._site(pages) as out:
                 before = self._list_on_disk()
+                os.chmod(self.tsv, 0o660)
                 self.assertEqual(self._titles(force=force), ['Folge 1'])
+                self.assertEqual(os.stat(self.tsv).st_mode & 0o7777, 0o660)
                 kept = self.tsv + '.2020-01-02'
                 with open(kept) as f:
                     self.assertEqual(f.read(), before)
@@ -26777,7 +26872,7 @@ _UNITTEST_SCOPES = {
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,
                    TestVersionStringCollision, TestDuplicatesScope],
-    'episodes':   [TestEpisodesTSV, TestDateExtraction, TestSpecialDetection,
+    'episodes':   [TestEpisodesTSV, TestEpisodesTsvReplaced, TestDateExtraction, TestSpecialDetection,
                    TestMissingEpisodes, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,

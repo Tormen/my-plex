@@ -6486,6 +6486,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  With -O / --offline it is read as it is: nothing is fetched or written.")
             print("  A list of another source is replaced whole, no row of it taken over; the")
             print("  file it was stays beside the new one as episodes.tsv.<its date>.")
+            print("  A new list keeps the old one's mode and ACL.")
             print()
             print("  fernsehserien.de is searched by the series' title, then by its original")
             print("  title ('Daily News' in Plex is 'Tagesschau' there). A page of neither")
@@ -35721,6 +35722,41 @@ def _episodes_tsv_backup_suffix(updated: str) -> str:
     return f'.{updated}' if updated else '.prev'
 
 
+# Replaces a list in one rename: $1 the list, $2 its backup, $3 the file it takes
+# its mode and ACL from when there is no $1 ('' = none), $4 the new content's
+# bytes, the content on stdin.  /bin/cp by its path: it copies a Mac's ACL, a GNU
+# cp found first in PATH does not.  The size check: a connection lost midway ends
+# stdin as a finished one does, and half a list must not replace a whole one.
+_REPLACE_EPISODES_TSV_SH: Final = '''
+list=$1 backup=$2 model=$3 size=$4 new=$1.$$.tmp
+trap 'rm -f "$new"' EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -f "$list" ] || model=$list
+[ ! -f "$model" ] || /bin/cp -p "$model" "$new" || exit
+cat > "$new" || exit
+[ "$(wc -c < "$new")" -eq "$size" ] || { echo "incomplete: not $size bytes" >&2; exit 1; }
+[ ! -f "$list" ] || /bin/cp -p "$list" "$backup" || exit
+mv -f "$new" "$list"
+'''
+
+
+def _replace_episodes_tsv(path: str, backup_suffix: str, set_aside: str, content: str, host: str) -> str:
+    """Put CONTENT at PATH on HOST ('' = this machine): the file there is kept as
+    PATH + BACKUP_SUFFIX, and the new one has its mode and ACL -- SET_ASIDE's when
+    that is where the old list went.  Returns why it failed, '' when it did not;
+    after a failure the old list is still in place."""
+    data = content.encode('utf-8')
+    command = ['/bin/sh', '-c', _REPLACE_EPISODES_TSV_SH, 'sh', path, path + backup_suffix, set_aside, str(len(data))]
+    try:
+        result = subprocess.run([*_ssh_args(host), shlex.join(command)] if host else command,
+                                input=data, capture_output=True)
+    except OSError as e:
+        return str(e)
+    if result.returncode == 0:
+        return ''
+    return result.stderr.decode('utf-8', 'replace').strip() or f'exit {result.returncode}'
+
+
 def _set_episodes_tsv_aside(tsv_path: str, updated: str) -> str | None:
     """Rename the episodes.tsv to its backup name, over SSH as write_episodes_tsv
     does, and return that path; None, with a warning, when it could not be."""
@@ -35751,7 +35787,8 @@ def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequen
     """Write standardized episodes.tsv via SSH to the Plex server, or locally
     when no PLEX_DB_REMOTE_HOST is configured.
 
-    If the file already exists, it is renamed to episodes.tsv.<updated-date> first.
+    A file already there stays beside the new one as episodes.tsv.<updated-date>,
+    and the new one has its mode and ACL.
 
     Args:
         tsv_path: Local file path (translated to server path for SSH)
@@ -35760,7 +35797,6 @@ def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequen
                   original_title, date_local, sender_local, date_original, sender_original
     """
     from datetime import datetime
-    import subprocess
 
     # Update timestamp
     metadata['updated'] = datetime.now().strftime('%Y-%m-%d')
@@ -35796,39 +35832,20 @@ def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequen
     # Translate local path to server path
     server_path = get_server_path(os.path.dirname(tsv_path))
     server_tsv = os.path.join(server_path, EPISODES_TSV_FILENAME)
-    escaped_tsv = shlex.quote(server_tsv)
 
-    # Backup existing TSV via SSH (rename to episodes.tsv.<updated-date>)
-    # Read the old 'updated' date from the existing file header
+    # The backup is named by the date the old list's header gave
     backup_suffix = _episodes_tsv_backup_suffix(metadata.get('_prev_updated', ''))
-    escaped_backup = shlex.quote(server_tsv + backup_suffix)
+    set_aside = metadata.get('_set_aside', '')
 
-    # No Plex server over SSH: the library is local, write it here -- with the
-    # same backup of the previous file the SSH path makes.
-    if not PLEX_DB_REMOTE_HOST:
-        try:
-            if os.path.exists(tsv_path):
-                os.replace(tsv_path, tsv_path + backup_suffix)
-            with open(tsv_path, 'w', encoding='utf-8') as f:
-                f.write(content)
-        except OSError as e:
-            print(f"  WARNING: Failed to write {tsv_path}: {e}", file=sys.stderr)
-        return
-
-    # SSH: if file exists, rename it; then write new content via cat
-    rename_cmd = f'[ -f {escaped_tsv} ] && mv {escaped_tsv} {escaped_backup}; cat > {escaped_tsv}'
-    result = subprocess.run(
-        [*_ssh_args(PLEX_DB_REMOTE_HOST), rename_cmd],
-        input=content, capture_output=True, text=True
-    )
-    if result.returncode != 0:
-        print(f"  WARNING: Failed to write {server_tsv} via SSH: {result.stderr.strip()}", file=sys.stderr)
-        # Fallback: try local write
-        try:
-            with open(tsv_path, 'w', encoding='utf-8') as f:
-                f.write(content)
-        except OSError as e2:
-            print(f"  WARNING: Local fallback also failed: {e2}", file=sys.stderr)
+    if PLEX_DB_REMOTE_HOST:
+        failure = _replace_episodes_tsv(server_tsv, backup_suffix, set_aside, content, PLEX_DB_REMOTE_HOST)
+        if not failure:
+            return
+        print(f"  WARNING: Failed to write {server_tsv} via SSH: {failure}", file=sys.stderr)
+    # The library is on this machine, or may be mounted here
+    failure = _replace_episodes_tsv(tsv_path, backup_suffix, set_aside, content, '')
+    if failure:
+        print(f"  WARNING: Failed to write {tsv_path}: {failure}", file=sys.stderr)
 
 
 def is_episodes_tsv_stale(tsv_path: str, max_age: int = EPISODES_TSV_MAX_AGE) -> bool:
@@ -36477,12 +36494,14 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
 
     def set_foreign_list_aside(foreign: dict[str, str]) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
         """Rename the list, say so, and return what still holds of it: how the
-        folder's files name specials, and no row."""
+        folder's files name specials, the renamed file, whose mode and ACL the
+        next list takes, and no row."""
         kept = _set_episodes_tsv_aside(tsv_path, foreign.get('updated', ''))
         print(f"  WARNING: the episode list of '{series_title}' belongs to"
               f" '{_fernsehserien_series_name(foreign['series_title'])}' (fernsehserien.de/{foreign.get('slug', '?')}),"
               " another series: not used" + (f", kept as {kept}" if kept else ''), file=sys.stderr)
-        return {key: value for key, value in foreign.items() if key == 'specials_pattern'}, []
+        still = {key: value for key, value in foreign.items() if key == 'specials_pattern'}
+        return still | ({'_set_aside': kept} if kept else {}), []
 
     if is_episodes_list_of_another_series(metadata, titles, year):
         metadata, existing_episodes = set_foreign_list_aside(metadata)
