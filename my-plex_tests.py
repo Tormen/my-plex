@@ -5984,6 +5984,51 @@ class TestEpisodesTsvReplaced(unittest.TestCase):
         with open(kept) as f:
             self.assertEqual(f.read(), 'the old list\n')
 
+    def _kept(self) -> dict[str, str]:
+        """The backups in the folder: what follows the list's name, and the content."""
+        kept: dict[str, str] = {}
+        for name in os.listdir(self.dir):
+            if name != 'episodes.tsv':
+                with open(os.path.join(self.dir, name), encoding='utf-8') as f:
+                    kept[name.removeprefix('episodes.tsv')] = f.read()
+        return kept
+
+    def test_a_second_list_of_a_date_keeps_the_first_ones_backup(self):
+        """The backup is named by the replaced list's date: a second refresh of a
+        day renamed its list over the backup the first one had made."""
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                for name in os.listdir(self.dir):
+                    os.remove(os.path.join(self.dir, name))
+                self._old_list()
+                self.assertEqual(self._write(host, _prev_updated='2025-01-02'), '')
+                with open(self.tsv, encoding='utf-8') as f:
+                    second = f.read()
+                kept = {'.2025-01-02': 'the old list\n', '.2025-01-02.2': second}
+                self.assertEqual(self._write(host, _prev_updated='2025-01-02'), '')
+                self.assertEqual(self._kept(), kept)
+                self.assertEqual(self._write(host, _prev_updated='2025-01-02'), '')
+                self.assertEqual(self._kept(), kept, 'a list kept already is kept once')
+
+    def test_a_list_set_aside_keeps_the_backup_of_its_date(self):
+        from unittest import mock
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host), mock.patch.multiple(self.mp, PLEX_DB_REMOTE_HOST=host, get_server_path=str), \
+                 mock.patch.object(self.mp, '_ssh_args', return_value=['/bin/sh', '-c']):
+                with open(self.tsv + '.2025-01-02', 'w') as f:
+                    f.write('an older list\n')
+                self._old_list()
+                self.assertEqual(self.mp._set_episodes_tsv_aside(self.tsv, '2025-01-02'), self.tsv + '.2025-01-02.2')
+                self.assertEqual(self._kept(), {'.2025-01-02': 'an older list\n', '.2025-01-02.2': 'the old list\n'})
+                self.assertFalse(os.path.exists(self.tsv))
+
+    def test_a_list_that_cannot_be_set_aside_is_said(self):
+        errors = io.StringIO()
+        from unittest import mock
+        with mock.patch.object(self.mp, 'PLEX_DB_REMOTE_HOST', ''), contextlib.redirect_stderr(errors):
+            self.assertIsNone(self.mp._set_episodes_tsv_aside(self.tsv, '2025-01-02'))
+        self.assertIn(f'WARNING: Failed to rename {self.tsv}: ', errors.getvalue())
+
     def test_a_first_list_has_the_mode_of_any_new_file(self):
         plain = os.path.join(self.dir, 'plain')
         open(plain, 'w').close()

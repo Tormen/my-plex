@@ -94,7 +94,8 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     is replaced, its file kept beside
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
     as `episodes.tsv.<date>`
-  - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL
+  - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL; a further
+    list of the same date is kept as `episodes.tsv.<date>.2`, `.3`, ...
   - Automatic fallback: if primary source returns 0 episodes, tries next source
   - A source that does not answer a request leaves the list as it was, with a warning: it is never replaced
     by half a list, nor by another source's

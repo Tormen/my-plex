@@ -6485,7 +6485,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Auto-updated when older than 24 hours, or when the source is another one.")
             print("  With -O / --offline it is read as it is: nothing is fetched or written.")
             print("  A list of another source is replaced whole, no row of it taken over; the")
-            print("  file it was stays beside the new one as episodes.tsv.<its date>.")
+            print("  file it was stays beside the new one as episodes.tsv.<its date>, a further")
+            print("  one of that date as episodes.tsv.<its date>.2, .3, ...")
             print("  A new list keeps the old one's mode and ACL.")
             print()
             print("  A list is replaced by a complete one or not at all: when the source does")
@@ -35733,73 +35734,86 @@ def _episodes_tsv_backup_suffix(updated: str) -> str:
     return f'.{updated}' if updated else '.prev'
 
 
-# Replaces a list in one rename: $1 the list, $2 its backup, $3 the file it takes
+# Sets $kept to the name the list $1 is kept under: its backup name $2, or, where
+# that is another list's of the same date, the first free one of $2.2, $2.3, ...
+# A backup that holds this very list already is as good as a free name.
+_KEPT_EPISODES_TSV_SH: Final = '''
+kept=$2 n=2
+while [ -e "$kept" ] && ! cmp -s "$1" "$kept"; do kept=$2.$n; n=$((n + 1)); done
+'''
+
+# Renames a list to that name, and prints it.
+_SET_EPISODES_TSV_ASIDE_SH: Final = _KEPT_EPISODES_TSV_SH + '''
+mv -f "$1" "$kept" && printf '%s\\n' "$kept"
+'''
+
+# Replaces a list in one rename: $1 the list, $2 its backup name, $3 the file it takes
 # its mode and ACL from when there is no $1 ('' = none), $4 the new content's
 # bytes, the content on stdin.  /bin/cp by its path: it copies a Mac's ACL, a GNU
 # cp found first in PATH does not.  The size check: a connection lost midway ends
 # stdin as a finished one does, and half a list must not replace a whole one.
-_REPLACE_EPISODES_TSV_SH: Final = '''
-list=$1 backup=$2 model=$3 size=$4 new=$1.$$.tmp
+_REPLACE_EPISODES_TSV_SH: Final = _KEPT_EPISODES_TSV_SH + '''
+list=$1 model=$3 size=$4 new=$1.$$.tmp
 trap 'rm -f "$new"' EXIT
 trap 'exit 1' HUP INT TERM
 [ ! -f "$list" ] || model=$list
 [ ! -f "$model" ] || /bin/cp -p "$model" "$new" || exit
 cat > "$new" || exit
 [ "$(wc -c < "$new")" -eq "$size" ] || { echo "incomplete: not $size bytes" >&2; exit 1; }
-[ ! -f "$list" ] || /bin/cp -p "$list" "$backup" || exit
+[ ! -f "$list" ] || /bin/cp -p "$list" "$kept" || exit
 mv -f "$new" "$list"
 '''
 
 
-def _replace_episodes_tsv(path: str, backup_suffix: str, set_aside: str, content: str, host: str) -> str:
-    """Put CONTENT at PATH on HOST ('' = this machine): the file there is kept as
-    PATH + BACKUP_SUFFIX, and the new one has its mode and ACL -- SET_ASIDE's when
-    that is where the old list went.  Returns why it failed, '' when it did not;
-    after a failure the old list is still in place."""
-    data = content.encode('utf-8')
-    command = ['/bin/sh', '-c', _REPLACE_EPISODES_TSV_SH, 'sh', path, path + backup_suffix, set_aside, str(len(data))]
+def _run_episodes_tsv_sh(script: str, *args: str, host: str, data: bytes = b'',
+                         timeout: int | None = None) -> tuple[str, str]:
+    """Run SCRIPT with ARGS on HOST ('' = this machine), DATA on its stdin.
+    Returns (what it printed, why it failed: '' when it did not)."""
+    command = ['/bin/sh', '-c', script, 'sh', *args]
     try:
         result = subprocess.run([*_ssh_args(host), shlex.join(command)] if host else command,
-                                input=data, capture_output=True)
-    except OSError as e:
-        return str(e)
-    if result.returncode == 0:
-        return ''
-    return result.stderr.decode('utf-8', 'replace').strip() or f'exit {result.returncode}'
+                                input=data, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return '', str(e)
+    failure = '' if result.returncode == 0 else (
+        result.stderr.decode('utf-8', 'replace').strip() or f'exit {result.returncode}')
+    return result.stdout.decode('utf-8', 'replace').rstrip('\n'), failure
+
+
+def _replace_episodes_tsv(path: str, backup_suffix: str, set_aside: str, content: str, host: str) -> str:
+    """Put CONTENT at PATH on HOST ('' = this machine): the file there is kept as
+    PATH + BACKUP_SUFFIX (+ .2, .3, ... beside another list of that name), and the
+    new one has its mode and ACL -- SET_ASIDE's when that is where the old list
+    went.  Returns why it failed, '' when it did not; after a failure the old list
+    is still in place."""
+    data = content.encode('utf-8')
+    return _run_episodes_tsv_sh(_REPLACE_EPISODES_TSV_SH, path, path + backup_suffix, set_aside, str(len(data)),
+                                host=host, data=data)[1]
 
 
 def _set_episodes_tsv_aside(tsv_path: str, updated: str) -> str | None:
-    """Rename the episodes.tsv to its backup name, over SSH as write_episodes_tsv
-    does, and return that path; None, with a warning, when it could not be."""
-    suffix = _episodes_tsv_backup_suffix(updated)
-    if not PLEX_DB_REMOTE_HOST:
-        try:
-            os.replace(tsv_path, tsv_path + suffix)
-        except OSError as e:
-            print(f"  WARNING: Failed to rename {tsv_path}: {e}", file=sys.stderr)
-            return None
-        return tsv_path + suffix
-    server_tsv = os.path.join(get_server_path(os.path.dirname(tsv_path)), EPISODES_TSV_FILENAME)
-    try:
-        result = subprocess.run(
-            [*_ssh_args(PLEX_DB_REMOTE_HOST), f'mv {shlex.quote(server_tsv)} {shlex.quote(server_tsv + suffix)}'],
-            capture_output=True, text=True, timeout=30
-        )
-        failure = '' if result.returncode == 0 else (result.stderr.strip() or f'exit {result.returncode}')
-    except (OSError, subprocess.SubprocessError) as e:
-        failure = str(e)
+    """Rename the episodes.tsv to a backup name no other list has, over SSH as
+    write_episodes_tsv does, and return that path; None, with a warning, when it
+    could not be."""
+    path, via = tsv_path, ''
+    if PLEX_DB_REMOTE_HOST:
+        path = os.path.join(get_server_path(os.path.dirname(tsv_path)), EPISODES_TSV_FILENAME)
+        via = ' via SSH'
+    kept, failure = _run_episodes_tsv_sh(_SET_EPISODES_TSV_ASIDE_SH, path, path + _episodes_tsv_backup_suffix(updated),
+                                         host=PLEX_DB_REMOTE_HOST, timeout=30)
     if failure:
-        print(f"  WARNING: Failed to rename {server_tsv} via SSH: {failure}", file=sys.stderr)
+        print(f"  WARNING: Failed to rename {path}{via}: {failure}", file=sys.stderr)
         return None
-    return server_tsv + suffix
+    return kept
 
 
 def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequence[Mapping[str, Any]]) -> None:
     """Write standardized episodes.tsv via SSH to the Plex server, or locally
     when no PLEX_DB_REMOTE_HOST is configured.
 
-    A file already there stays beside the new one as episodes.tsv.<updated-date>,
-    and the new one has its mode and ACL.
+    A file already there stays beside the new one as episodes.tsv.<updated-date>
+    (.2, .3, ... behind it for a further list of that date), and the new one has
+    its mode and ACL.
 
     Args:
         tsv_path: Local file path (translated to server path for SSH)
