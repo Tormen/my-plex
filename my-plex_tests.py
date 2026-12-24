@@ -7920,6 +7920,24 @@ print(json.dumps({{'episodes': len(episodes), 'max_season': max_s}}))
             return f.read()
 
 
+def _web_answering(answers: Mapping[str, str | Exception]) -> Callable[..., io.BytesIO]:
+    """A stand-in for urllib.request.urlopen: a web that holds ANSWERS by their
+    address, or by the address without its query; an exception is raised, any other
+    address is "404 Not Found"."""
+    import email.message
+    import urllib.error
+
+    def urlopen(req: Any, timeout: int = 10) -> io.BytesIO:
+        url = str(req.full_url)
+        answer = answers.get(url, answers.get(url.partition('?')[0]))
+        if answer is None:
+            raise urllib.error.HTTPError(url, 404, 'Not Found', email.message.Message(), None)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer.encode('utf-8'))
+    return urlopen
+
+
 class TestFernsehserienSeasonless(unittest.TestCase):
     """Seasonless fernsehserien.de shows (/episodenguide/0/<id>) and 'Folge N'
     rows that omit itemprop=episodeNumber."""
@@ -7945,7 +7963,6 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         """An existing TSV with slug only (no series_id) must discover
         series_id and extract episodes lacking itemprop=episodeNumber via href."""
         from unittest import mock
-        import urllib.error
 
         series_html = (
             '<html><a href="/test-show/episodenguide/0/23209">bisher 79 Folgen</a></html>'
@@ -7975,24 +7992,12 @@ class TestFernsehserienSeasonless(unittest.TestCase):
             '</div></html>'
         )
 
-        class _Resp:
-            def __init__(self, body: str) -> None:
-                self._body = body.encode('utf-8')
-            def read(self) -> bytes:
-                return self._body
-
-        def fake_urlopen(req: Any, timeout: int = 10) -> _Resp:
-            url: str = getattr(req, 'full_url', str(req))
-            if url == 'https://www.fernsehserien.de/test-show':
-                return _Resp(series_html)
-            if url == 'https://www.fernsehserien.de/test-show/episodenguide/0/23209':
-                return _Resp(page1_html)
-            raise urllib.error.URLError('Not Found')
-
+        web = _web_answering({'https://www.fernsehserien.de/test-show': series_html,
+                              'https://www.fernsehserien.de/test-show/episodenguide/0/23209': page1_html})
         existing: list[EpisodeTsvRow] = [
             {'season': 0, 'episode': 75, 'date': '2026-04-18', 'title': 'Folge 75'}
         ]
-        with mock.patch('urllib.request.urlopen', side_effect=fake_urlopen), \
+        with mock.patch('urllib.request.urlopen', side_effect=web), \
              mock.patch('time.sleep'), \
              contextlib.redirect_stdout(io.StringIO()):
             res = _scrape_fernsehserien_de(('Test Show',), {'slug': 'test-show'}, existing)
@@ -8004,6 +8009,186 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         self.assertEqual(by_key[(0, 77)]['date'], '2026-09-05')
         self.assertEqual(by_key[(0, 78)]['date'], '2026-09-23')
         self.assertEqual(by_key[(0, 79)]['date'], '2026-09-26')
+
+
+class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
+    """A page the source did not answer with was read as "no more episodes": the
+    refresh of a quiz show's list wrote the season without the rest of its pages,
+    and as a refresh starts at the last season but one, nothing asked for them
+    again.  A list on disk is replaced by a complete one or not at all."""
+
+    SITE = 'https://www.fernsehserien.de/'
+    TMDB = 'https://api.themoviedb.org/3/tv/9'
+    TVDB = 'https://api4.thetvdb.com/v4/series/7/episodes/default'
+    HEAD = ('# source: {}\n{}# updated: 2020-01-02\nseason\tepisode\tdate\ttitle\toriginal_title\n')
+    SLUG = '# slug: tagesschau\n# series_id: 5\n# series_title: Tagesschau\n'
+
+    def setUp(self) -> None:
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix='my-plex-failed-request-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.tsv = os.path.join(self.dir, 'episodes.tsv')
+
+    @staticmethod
+    def _failures() -> dict[str, Exception]:
+        """What a request ends with when the source does not answer it."""
+        import email.message
+        import http.client
+        import urllib.error
+        return {**{f'HTTP {code}': urllib.error.HTTPError('u', code, 'refused', email.message.Message(), None)
+                   for code in (403, 429, 503)},
+                'no connection': urllib.error.URLError('nodename nor servname provided'),
+                'timeout': TimeoutError('timed out'),
+                'cut short': http.client.IncompleteRead(b'<html>')}
+
+    def _guide(self) -> dict[str, str | Exception]:
+        """The site's guide: three seasons of two pages, one episode on each."""
+        pages: dict[str, str | Exception] = {
+            self.SITE + 'tagesschau': '<a href="/tagesschau/episodenguide/staffel-1/5">Staffel 1</a>'}
+        for season, page in itertools.product((1, 2, 3), (1, 2)):
+            address = f'tagesschau/episodenguide/staffel-{season}/5' if page == 1 else f'tagesschau/episodenguide/{season}/5/2'
+            pages[self.SITE + address] = (
+                f'<title>Tagesschau Staffel {season} Episodenguide – fernsehserien.de</title>'
+                f'<div itemprop="episode"><div itemprop="episodeNumber" content="{page}"></div>'
+                f'<span itemprop="name">Neu {season}.{page}</span>'
+                f'<ea-angabe data-sort="0-200{season}-01-0{page}"><ea-angabe-titel>P</ea-angabe-titel>'
+                '<ea-angabe-datum>x</ea-angabe-datum><ea-angabe-sender>ARD</ea-angabe-sender></ea-angabe></div>'
+                + (f'<a href="/tagesschau/episodenguide/{season}/5/2">2</a>' if page == 1 else ''))
+        return pages
+
+    def _tmdb(self) -> dict[str, str | Exception]:
+        """TMDB's three seasons, of one episode each."""
+        return {self.TMDB: json.dumps({'number_of_seasons': 3, 'name': 'Tagesschau'}),
+                **{f'{self.TMDB}/season/{n}': json.dumps({'episodes': [{'episode_number': 1, 'name': f'TMDB {n}'}]})
+                   for n in (1, 2, 3)}}
+
+    def _tvdb(self) -> dict[str, str | Exception]:
+        """TVDB's two pages of one episode each, and the empty one behind them."""
+        return {f'{self.TVDB}?page={n}': json.dumps({'data': {'series': {'name': 'Tagesschau'}, 'episodes': [
+                    {'seasonNumber': 1, 'number': n + 1, 'name': f'TVDB {n + 1}'}] if n < 2 else []}})
+                for n in (0, 1, 2)}
+
+    def _list_on_disk(self, source: str = 'fernsehserien.de', names: str = SLUG,
+                      episodes: Iterable[str] = ('1.1', '1.2', '2.1', '2.2', '3.1')) -> bytes:
+        """A list nine days old."""
+        with open(self.tsv, 'w') as f:
+            f.write(self.HEAD.format(source, names))
+            for season, episode in (e.split('.') for e in episodes):
+                f.write(f'{season}\t{episode}\t200{season}-01-0{episode}\tAlt {season}.{episode}\t\n')
+        old = time.time() - 9 * 86400
+        os.utime(self.tsv, (old, old))
+        with open(self.tsv, 'rb') as f:
+            return f.read()
+
+    @contextlib.contextmanager
+    def _web(self, answers: Mapping[str, str | Exception], force_tsv: bool = False) -> Generator[Any, None, None]:
+        """The web holds ANSWERS, the library lies on this machine, the series is in
+        the cache; yields the stand-in for urlopen, which records the requests."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        series = {'type': 'Series', 'type_str': 'Series', 'id': 3295, 'title': 'Tagesschau', 'library': 'lib5',
+                  'file': self.dir, 'external_ids': {'tmdb': '9', 'tvdb': '7'}}
+        versions: dict[str, list[str]] = {}
+        with mock.patch('urllib.request.urlopen', side_effect=_web_answering(answers)) as urlopen, \
+             mock.patch('time.sleep'), mock.patch.object(self.mp, '_tvdb_login', return_value='token'), \
+             mock.patch.multiple(self.mp, PLEX_DB_REMOTE_HOST='', OFFLINE=False, FORCE_TSV=force_tsv,
+                                 TMDB_API_KEY='k', TVDB_API_KEY='k'), \
+             mock.patch.object(media, 'OBJ_BY_ID', {'Series:3295': series}), \
+             mock.patch.object(media, 'OBJ_BY_LIBRARY', {'lib5': {'Series': ['Series:3295']}}), \
+             mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', {'Series:3295': {'S01': {'E01': versions}}}):
+            yield urlopen
+
+    def _missing(self, source: str) -> tuple[str, str]:
+        """What `my-plex --missing` of the series writes to stdout and to stderr."""
+        out, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            cmd_missing('Series:3295', source)
+        return out.getvalue(), errors.getvalue()
+
+    def _titles(self) -> list[str]:
+        """The titles in the list on disk."""
+        _meta, episodes = read_episodes_tsv(self.tsv)
+        return [str(episode.get('title')) for episode in episodes or []]
+
+    def _assert_kept(self, before: bytes, errors: str, address: str) -> None:
+        """The list is the only file and what it was, and one warning names ADDRESS."""
+        self.assertEqual(os.listdir(self.dir), ['episodes.tsv'])
+        with open(self.tsv, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(errors.count('WARNING'), 1, errors)
+        self.assertRegex(errors, r"WARNING: the episode list of 'Tagesschau' is not refreshed,"
+                                 r" the one of 2020-01-02 is kept: \S+ did not answer " + re.escape(address) + r' \(.+\)')
+
+    def test_a_season_page_that_fails_leaves_the_list_as_it_was(self) -> None:
+        """--missing with the second page of the last season but one failing: the
+        list is untouched and still old, so the next run gets the episode."""
+        refused = self.SITE + 'tagesschau/episodenguide/2/5/2'
+        for name, failure in self._failures().items():
+            with self.subTest(name):
+                before = self._list_on_disk(episodes=('1.1', '1.2', '2.1', '3.1'))
+                with self._web({**self._guide(), refused: failure}):
+                    out, errors = self._missing('fernsehserien.de')
+                self._assert_kept(before, errors, refused)
+                self.assertIn('Alt 1.2', out)
+                self.assertNotIn('Neu', out, 'a page of the failed refresh is in the answer')
+        with self._web(self._guide()):
+            _out, errors = self._missing('fernsehserien.de')
+        self.assertEqual(errors, '')
+        self.assertEqual(self._titles(), ['Alt 1.1', 'Alt 1.2', 'Alt 2.1', 'Neu 2.2', 'Alt 3.1', 'Neu 3.2'])
+
+    def test_an_outage_never_replaces_the_list_by_another_sources(self) -> None:
+        """TMDB answers all the while; a list that names its page, and one that does not."""
+        for names, asked in ((self.SLUG, 'tagesschau/episodenguide/staffel-2/5'), ('', 'tagesschau')):
+            with self.subTest(asked):
+                before = self._list_on_disk(names=names)
+                with self._web({**self._tmdb(), self.SITE + asked: TimeoutError('timed out')}) as urlopen:
+                    _out, errors = self._missing('fernsehserien.de')
+                self._assert_kept(before, errors, self.SITE + asked)
+                self.assertEqual(urlopen.call_count, 1)
+
+    def test_an_outage_without_a_list_asks_the_next_source(self) -> None:
+        with self._web({**self._tmdb(), self.SITE + 'tagesschau': TimeoutError('timed out')}):
+            _out, errors = self._missing('fernsehserien.de')
+        self.assertIn('is not refreshed, there is none yet: fernsehserien.de did not answer', errors)
+        self.assertEqual(self._titles(), ['TMDB 1', 'TMDB 2', 'TMDB 3'])
+
+    def test_a_failed_page_of_tmdb_or_tvdb_leaves_the_list_as_it_was(self) -> None:
+        for source, answers, address in (('tmdb', self._tmdb(), self.TMDB), ('tmdb', self._tmdb(), f'{self.TMDB}/season/2'),
+                                         ('tvdb', self._tvdb(), f'{self.TVDB}?page=0'), ('tvdb', self._tvdb(), f'{self.TVDB}?page=1')):
+            for name, failure in self._failures().items():
+                with self.subTest(address, failure=name):
+                    before = self._list_on_disk(source, '')
+                    with self._web({**answers, address: failure}):
+                        _out, errors = self._missing(source)
+                    self._assert_kept(before, errors, address)
+
+    def test_a_season_number_tmdb_skips_is_no_failure(self) -> None:
+        answers = self._tmdb()
+        del answers[f'{self.TMDB}/season/2']
+        with self._web(answers):
+            _out, errors = self._missing('tmdb')
+        self.assertEqual((errors, self._titles()), ('', ['TMDB 1', 'TMDB 3']))
+
+    def test_force_tsv_fills_a_hole_an_earlier_refresh_left(self) -> None:
+        """Episode 1.2 is missing from a list whose last season is 3: --force-tsv
+        reads every season again, a refresh only the last two."""
+        for force_tsv in (False, True):
+            with self.subTest(force_tsv=force_tsv):
+                self._list_on_disk(episodes=('1.1', '2.1', '2.2', '3.1', '3.2'))
+                with self._web(self._guide(), force_tsv), contextlib.redirect_stdout(io.StringIO()):
+                    scrape_episodes('Tagesschau', self.dir, source='fernsehserien.de', force=True)
+                self.assertEqual('Neu 1.2' in self._titles(), force_tsv)
+
+    def test_update_cache_records_the_failed_request(self) -> None:
+        """--update-cache, no list yet and no source that answers: episodes.err holds
+        what failed, not the advice to match the series anew."""
+        down = TimeoutError('timed out')
+        with self._web({self.SITE + 'tagesschau': down, self.TMDB: down, f'{self.TVDB}?page=0': down}), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.mp._ensure_tsv_and_normalize_episodes({'3295': {}}, 'lib5')
+        self.assertEqual(os.listdir(self.dir), ['episodes.err'])
+        with open(os.path.join(self.dir, 'episodes.err')) as f:
+            self.assertRegex(f.read(), r'scrape_failed[^$]*did not answer https://\S+ \(timed out\)')
 
 
 class TestFernsehserienOtherSeries(unittest.TestCase):
@@ -8054,16 +8239,13 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
         'suche?q=...' for that alone), and the
         library lies on this machine; yields what is written to stdout and stderr."""
         from unittest import mock
-        import urllib.error
+        site = 'https://www.fernsehserien.de/'
+        web = _web_answering({site + path: page for path, page in pages.items()})
 
         def urlopen(req: Any, timeout: int = 10) -> io.BytesIO:
-            path = str(req.full_url).removeprefix('https://www.fernsehserien.de/')
-            if path not in pages:
-                path = path.partition('?')[0]
-            self.asked.append(path)
-            if path not in pages:
-                raise urllib.error.URLError('Not Found')
-            return io.BytesIO(pages[path].encode('utf-8'))
+            path = str(req.full_url).removeprefix(site)
+            self.asked.append(path if path in pages else path.partition('?')[0])
+            return web(req, timeout)
 
         out = io.StringIO()
         with mock.patch('urllib.request.urlopen', side_effect=urlopen), mock.patch('time.sleep'), \
@@ -26878,6 +27060,7 @@ _UNITTEST_SCOPES = {
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,
                    TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless, TestFernsehserienOtherSeries,
+                   TestEpisodesListOutlivesAFailedRequest,
                    TestEpisodeNumberingIssues, TestObjByShowScraped,
                    TestS0XE0XPadding, TestMultiEpisodeSiblings,
                    TestAbsEpIdx, TestInfoScrapedData],

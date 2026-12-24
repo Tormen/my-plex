@@ -96,6 +96,8 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     as `episodes.tsv.<date>`
   - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL
   - Automatic fallback: if primary source returns 0 episodes, tries next source
+  - A source that does not answer a request leaves the list as it was, with a warning: it is never replaced
+    by half a list, nor by another source's
 - **Auto-detection** of episode source from library agent + language
 - **Sort new recordings** (`--sort`; legacy synonym `--sort-new`; or `--unsorted --fix`) — organizes unsorted recordings across **all libraries** (series-type AND movie-type)
   - **`--sort --redo` / `--sort-new --redo` (v2.67+)** — strip existing `SxxEyy` markers (regex configurable via `SORT_NEW_SXXEYY_REGEX`) from filenames in scope and re-sort from scratch. A file whose name another one has in the series root stays where it is and is named; an empty `touch` placeholder is replaced. Use after a `--mismatched --resolve` re-binds a series to a new metadata source.

@@ -6488,6 +6488,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  file it was stays beside the new one as episodes.tsv.<its date>.")
             print("  A new list keeps the old one's mode and ACL.")
             print()
+            print("  A list is replaced by a complete one or not at all: when the source does")
+            print("  not answer one of the requests, a WARNING names it, the list stays as it")
+            print("  was, whatever other source would answer, and the next run asks again.")
+            print()
             print("  fernsehserien.de is searched by the series' title, then by its original")
             print("  title ('Daily News' in Plex is 'Tagesschau' there). A page of neither")
             print("  title, or of another year (more than one off), is refused, and a list")
@@ -8032,6 +8036,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("Use --force-tsv when:")
             print("  - A source has updated its data (new episodes, corrections)")
             print("  - TSV files are corrupt or outdated")
+            print("  - An episode of an earlier season is missing from the list: a refresh of")
+            print("    fernsehserien.de reads the last two seasons again, --force-tsv all")
             print("  - You changed MISSING_EPISODES_SOURCE in config")
             print()
             print("Combine with --update-cache or --sort-new.")
@@ -24838,7 +24844,12 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
                                                        library_name=library_name,
                                                        year=series_dict.get('year'),
                                                        original_title=series_dict.get('originalTitle'))
-                if new_episodes:
+                request_failed = (_meta or {}).get('_request_failed')     # scrape_episodes said so
+                if request_failed:
+                    if not tsv_episodes:
+                        failed_shows.append((series_title, 'scrape_failed', request_failed, library_name))
+                        write_episodes_err(series_dir, 'scrape_failed', source, request_failed)
+                elif new_episodes:
                     tsv_episodes = new_episodes
                     if _meta:
                         tsv_meta = _meta
@@ -36448,6 +36459,37 @@ def _emit_problem_categories_markdown() -> None:
 # Episode scraper interface
 # ---------------------------------------------------------------------------
 
+class EpisodeSourceFailed(Exception):
+    """An episode source did not answer a request; says which one, and why."""
+
+
+def _page_from_source(source: str, url: str, headers: dict[str, str], timeout: int) -> str:
+    """What SOURCE answers at URL; '' when it answers that there is no such page.
+
+    Raises EpisodeSourceFailed for everything else (no answer, a refusal, an
+    answer cut short): what the page holds is then unknown, not nothing."""
+    import urllib.request, urllib.error
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+            return resp.read().decode('utf-8')
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code in (404, 410):
+            return ''
+        raise EpisodeSourceFailed(f"{source} did not answer {url} ({e or type(e).__name__})") from e
+
+
+def _json_from_source(source: str, url: str, headers: dict[str, str]) -> dict[str, Any] | None:
+    """The JSON object SOURCE answers at URL with; None when it has none there.
+    Raises EpisodeSourceFailed as _page_from_source() does."""
+    page = _page_from_source(source, url, headers, timeout=30)
+    if not page:
+        return None
+    try:
+        return json.loads(page)
+    except ValueError as e:
+        raise EpisodeSourceFailed(f"{source} answered {url} with no JSON ({e})") from e
+
+
 def scrape_episodes(series_title: str, series_dir: str, source: str | None = None, force: bool = False,
                     external_ids: dict[str, str] | None = None, library_name: str | None = None,
                     year: int | None = None, original_title: str | None = None
@@ -36463,6 +36505,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     aside under its backup name, a warning names it, and none of its rows is kept.
     A list that came from another source is replaced whole: each source numbers and
     titles episodes its own way, so rows of two never stand in one list.
+    A list with episodes stays as it is when a source does not answer one of the
+    requests: a warning says so, and the metadata returned holds the reason as
+    '_request_failed'.  Without such a list the next source is asked.
 
     With --offline the list on disk is the answer, whatever its age and even with
     force: no request is made and nothing is written.
@@ -36484,10 +36529,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     titles = series_titles(series_title, original_title)
 
     # Read existing TSV
-    metadata, existing_episodes = read_episodes_tsv(tsv_path)
-    if metadata is None or existing_episodes is None:     # both None, or neither
-        metadata = {}
-        existing_episodes = []
+    metadata_on_disk, episodes_on_disk = read_episodes_tsv(tsv_path)
+    metadata: dict[str, str] = metadata_on_disk or {}
+    existing_episodes: list[EpisodeTsvRow] = episodes_on_disk or []
 
     if OFFLINE:
         return metadata, existing_episodes
@@ -36513,46 +36557,52 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     if not source:
         source = metadata.get('source', 'fernsehserien.de')
 
-    match source:
-        case 'fernsehserien.de':
-            result = _scrape_fernsehserien_de(titles, metadata, _rows_from(source, metadata, existing_episodes), year=year)
-            if result is None and is_episodes_list_of_another_series(metadata, titles, year):
-                # the list's header named no series; the page it came from does
-                metadata, existing_episodes = set_foreign_list_aside(metadata)
-                result = _scrape_fernsehserien_de(titles, metadata, _rows_from(source, metadata, existing_episodes), year=year)
-        case 'tvdb':
-            result = _scrape_tvdb(series_title, metadata, _rows_from(source, metadata, existing_episodes), external_ids)
-        case 'tmdb':
-            result = _scrape_tmdb(series_title, metadata, _rows_from(source, metadata, existing_episodes), external_ids)
-        case _:
-            if VRB: print(f"  WARNING: Unknown scraper source '{source}' for '{series_title}'", file=sys.stderr)
-            return metadata, existing_episodes
+    if source not in ('fernsehserien.de', 'tvdb', 'tmdb'):
+        if VRB: print(f"  WARNING: Unknown scraper source '{source}' for '{series_title}'", file=sys.stderr)
+        return metadata, existing_episodes
 
-    # Fallback chain: if primary source failed or returned 0 episodes, try alternatives
+    def ask(asked: str) -> tuple[dict[str, str], list[EpisodeTsvRow]] | None:
+        """What this source has for the series; None when it has nothing."""
+        nonlocal metadata, existing_episodes
+        rows = _rows_from(asked, metadata, existing_episodes)
+        match asked:
+            case 'tvdb':
+                return _scrape_tvdb(series_title, metadata, rows, external_ids)
+            case 'tmdb':
+                return _scrape_tmdb(series_title, metadata, rows, external_ids)
+            case _:
+                pass
+        found = _scrape_fernsehserien_de(titles, metadata, rows, year=year)
+        if found is None and is_episodes_list_of_another_series(metadata, titles, year):
+            # the list's header named no series; the page it came from does
+            metadata, existing_episodes = set_foreign_list_aside(metadata)
+            found = _scrape_fernsehserien_de(titles, metadata, [], year=year)
+        return found
+
+    # Fallback chain: a source without an episode of it is followed by those that know its ID
+    # (fernsehserien.de has no ID-based lookup, so it is never one of them)
     original_source = source
-    result_empty = result is not None and not result[1]
-    if (result is None or result_empty) and external_ids:
-        fallback_sources: list[str] = []
-        if source != 'tmdb' and external_ids.get('tmdb'):
-            fallback_sources.append('tmdb')
-        if source != 'tvdb' and external_ids.get('tvdb'):
-            fallback_sources.append('tvdb')
-        # fernsehserien.de has no ID-based lookup, so not a useful fallback
-
-        for fb_source in fallback_sources:
-            if VRB: print(f"    Fallback: trying {fb_source} for '{series_title}'...")
-            match fb_source:
-                case 'tvdb':
-                    result = _scrape_tvdb(series_title, metadata, _rows_from(fb_source, metadata, existing_episodes), external_ids)
-                case 'tmdb':
-                    result = _scrape_tmdb(series_title, metadata, _rows_from(fb_source, metadata, existing_episodes), external_ids)
-                case _:     # the list above holds no other
-                    pass
-            if result is not None and result[1]:
-                source = fb_source
-                metadata['_fallback_from'] = original_source  # record original source that failed
+    fallback_sources = [other for other in ('tmdb', 'tvdb') if other != source and (external_ids or {}).get(other)]
+    result: tuple[dict[str, str], list[EpisodeTsvRow]] | None = None
+    request_failed = ''
+    for asked in [original_source, *fallback_sources]:
+        if VRB and asked != original_source: print(f"    Fallback: trying {asked} for '{series_title}'...")
+        try:
+            result = ask(asked)
+        except EpisodeSourceFailed as failure:
+            result, request_failed = None, str(failure)
+            kept = f"the one of {metadata.get('updated') or '?'} is kept" if existing_episodes else 'there is none yet'
+            print(f"  WARNING: the episode list of '{series_title}' is not refreshed, {kept}: {failure}", file=sys.stderr)
+            if existing_episodes:
                 break
+        if result is not None and result[1]:
+            source = asked
+            if asked != original_source:
+                metadata['_fallback_from'] = original_source  # record original source that failed
+            break
 
+    if result is None and request_failed:
+        return metadata | {'_request_failed': request_failed}, existing_episodes
     if result is None:
         return metadata, existing_episodes
 
@@ -36628,10 +36678,9 @@ def _scrape_tvdb(series_title: str, metadata: dict[str, str], existing_episodes:
         existing_episodes: existing episode list from TSV
         external_ids: dict with 'tvdb' key for TVDB series ID
 
-    Returns: (metadata_updates, episodes_list) or None on failure
+    Returns: (metadata_updates, episodes_list), or None when TVDB has none.
+    Raises EpisodeSourceFailed when it does not answer.
     """
-    import urllib.request, json
-
     global TVDB_API_KEY
 
     if not TVDB_API_KEY:
@@ -36666,16 +36715,7 @@ def _scrape_tvdb(series_title: str, metadata: dict[str, str], existing_episodes:
     page = 0
     while True:
         url = f'https://api4.thetvdb.com/v4/series/{tvdb_id}/episodes/default?page={page}'
-        req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-        except (OSError, ValueError, http.client.HTTPException) as e:
-            if VRB: print(f"  WARNING: TVDB API request failed (page {page}): {e}", file=sys.stderr)
-            if page == 0:
-                return None  # First page failed — fatal
-            break  # Subsequent pages — use what we have
+        data = _json_from_source('TVDB', url, {'Authorization': f'Bearer {token}'}) or {}
 
         episodes_data = data.get('data', {}).get('episodes', [])
         if not episodes_data:
@@ -36745,9 +36785,10 @@ def _scrape_tmdb(series_title: str, metadata: dict[str, str], existing_episodes:
         existing_episodes: existing episode list from TSV
         external_ids: dict with 'tmdb' key for TMDB series ID
 
-    Returns: (metadata_updates, episodes_list) or None on failure
+    Returns: (metadata_updates, episodes_list), or None when TMDB has none.
+    Raises EpisodeSourceFailed when it does not answer.
     """
-    import urllib.request, json
+    import urllib.error
 
     global TMDB_API_KEY
 
@@ -36780,25 +36821,18 @@ def _scrape_tmdb(series_title: str, metadata: dict[str, str], existing_episodes:
     }
 
     # Step 1: Get series details to find number of seasons
-    import urllib.error
-    url = f'https://api.themoviedb.org/3/tv/{tmdb_id}'
-    req = urllib.request.Request(url, headers=headers)
-
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            series_data = json.loads(resp.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
+        series_data = _json_from_source('TMDB', f'https://api.themoviedb.org/3/tv/{tmdb_id}', headers)
+    except EpisodeSourceFailed as failure:
+        if isinstance(failure.__cause__, urllib.error.HTTPError) and failure.__cause__.code == 401:
             err("00165", f"TMDB authentication failed for '{series_title}' (tmdb:{tmdb_id}).\n"
                 "  Possible reasons:\n"
                 "  - TMDB_API_KEY is invalid or expired\n"
                 "  - TMDB_API_KEY should be the 'API Read Access Token' (long string), not the short 'API Key'\n"
                 "  Fix: Update TMDB_API_KEY in ~/.my-plex.conf")
-        elif VRB:
-            print(f"  WARNING: TMDB series request failed for '{series_title}' (tmdb:{tmdb_id}): {e}", file=sys.stderr)
-        return None
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        if VRB: print(f"  WARNING: TMDB series request failed for '{series_title}' (tmdb:{tmdb_id}): {e}", file=sys.stderr)
+        raise
+    if series_data is None:
+        if VRB: print(f"  WARNING: TMDB has no series tmdb:{tmdb_id} ('{series_title}')", file=sys.stderr)
         return None
 
     num_seasons = series_data.get('number_of_seasons', 0)
@@ -36815,14 +36849,7 @@ def _scrape_tmdb(series_title: str, metadata: dict[str, str], existing_episodes:
     all_episodes: list[EpisodeTsvRow] = []
     for season_num in range(1, num_seasons + 1):
         url = f'https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_num}'
-        req = urllib.request.Request(url, headers=headers)
-
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                season_data = json.loads(resp.read().decode('utf-8'))
-        except (OSError, ValueError, http.client.HTTPException) as e:
-            if VRB: print(f"  WARNING: TMDB season {season_num} request failed: {e}", file=sys.stderr)
-            continue
+        season_data = _json_from_source('TMDB', url, headers) or {}     # a number the series skips has no page
 
         for ep in season_data.get('episodes', []):
             ep_num = ep.get('episode_number')
@@ -36979,13 +37006,10 @@ def is_episodes_list_of_another_series(metadata: Mapping[str, str], titles: tupl
 
 
 def _fernsehserien_html(path: str) -> str:
-    """The page at PATH of the site; '' when it does not answer with one."""
-    import urllib.request
-    req = urllib.request.Request(f"https://www.fernsehserien.de/{path}", headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        return urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-    except (OSError, ValueError, http.client.HTTPException):
-        return ''
+    """The page at PATH of the site; '' when it has none there.
+    Raises EpisodeSourceFailed when it does not answer."""
+    return _page_from_source('fernsehserien.de', f"https://www.fernsehserien.de/{path}",
+                             {"User-Agent": "Mozilla/5.0"}, timeout=10)
 
 
 def _find_fernsehserien_pages(titles: tuple[str, ...], year: int | None = None) -> Iterator[tuple[str, str | None]]:
@@ -37025,7 +37049,8 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
     set as METADATA's series_title and nothing else is tried: the list's rows
     are that series' too, and the caller sets the list aside.
 
-    Returns: (metadata_updates, episodes_list) or None on failure
+    Returns: (metadata_updates, episodes_list), or None when it has no page of the series.
+    Raises EpisodeSourceFailed when the site does not answer.
     """
     named = "' or '".join(titles)
     known_slug = metadata.get('slug')
@@ -37074,10 +37099,12 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
     1. episodenguide/staffel-N (or /0/ for seasonless shows) pages (structured, needs series_id)
     2. sendetermine pages (broadcast dates with episode links, works without series_id)
 
-    Raises _PageOfAnotherSeries at the first title that is not the series'.
-    """
-    import urllib.request
+    With --force-tsv every season is read again, else those from the last but one on.
 
+    Raises _PageOfAnotherSeries at the first title that is not the series', and
+    EpisodeSourceFailed at the first page the site does not answer with:
+    EXISTING_EPISODES are as they were in both cases.
+    """
     new_metadata: dict[str, str] = {'slug': slug}
     if series_id:
         new_metadata['series_id'] = series_id
@@ -37099,7 +37126,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
     existing_by_key: dict[tuple[int, int], EpisodeTsvRow] = {}
     for ep in existing_episodes:
         key = (ep['season'], ep['episode'])
-        existing_by_key[key] = ep
+        existing_by_key[key] = ep.copy()
 
     new_count = 0
 
@@ -37110,7 +37137,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         # Start from season 0 (or last known - 1 for updates) and keep going until
         # two consecutive empty pages (some shows skip season numbers).
         max_existing = max((ep['season'] for ep in existing_episodes), default=0)
-        start_season = max(0, max_existing - 1) if existing_episodes else 0
+        start_season = 0 if FORCE_TSV else max(0, max_existing - 1)
         consecutive_empty = 0
 
         s = start_season
@@ -37121,13 +37148,10 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
             while True:
                 if page == 1:
                     season_seg = '0' if s == 0 else f'staffel-{s}'
-                    url = f"https://www.fernsehserien.de/{slug}/episodenguide/{season_seg}/{series_id}"
+                    html = _fernsehserien_html(f"{slug}/episodenguide/{season_seg}/{series_id}")
                 else:
-                    url = f"https://www.fernsehserien.de/{slug}/episodenguide/{s}/{series_id}/{page}"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                try:
-                    html = urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-                except (OSError, ValueError, http.client.HTTPException):
+                    html = _fernsehserien_html(f"{slug}/episodenguide/{s}/{series_id}/{page}")
+                if not html:
                     break  # no more pages for this season
 
                 note_series_title(html)
@@ -37225,12 +37249,8 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         # Strategy 2: sendetermine pages (broadcast schedule)
         # Also used as fallback when Strategy 1 returned 0 episodes (e.g. 404 on staffel URLs)
         for offset in [0, -1, -2, -3]:
-            url = f"https://www.fernsehserien.de/{slug}/sendetermine/{offset}"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            try:
-                html = urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-            except (OSError, ValueError, http.client.HTTPException) as e:
-                print(f"  fetch offset {offset} failed: {e}")
+            html = _fernsehserien_html(f"{slug}/sendetermine/{offset}")
+            if not html:
                 break
 
             note_series_title(html)
@@ -37254,22 +37274,16 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
             time.sleep(0.3)
 
         # Try to get season info from episodenguide main page
-        url = f"https://www.fernsehserien.de/{slug}/episodenguide"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            html = urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-            title_pairs = re.findall(
-                r'href="/' + re.escape(slug) + r'/folgen/(\d+)-[^"]*"\s*title="(\d+)\.(\d+)',
-                html
-            )
-            for global_ep, season, _season_ep in title_pairs:
-                ep = int(global_ep)
-                key = (0, ep)
-                if key in existing_by_key:
-                    if existing_by_key[key]['season'] == 0:
-                        existing_by_key[key]['season'] = int(season)
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
+        title_pairs = re.findall(
+            r'href="/' + re.escape(slug) + r'/folgen/(\d+)-[^"]*"\s*title="(\d+)\.(\d+)',
+            _fernsehserien_html(f"{slug}/episodenguide")
+        )
+        for global_ep, season, _season_ep in title_pairs:
+            ep = int(global_ep)
+            key = (0, ep)
+            if key in existing_by_key:
+                if existing_by_key[key]['season'] == 0:
+                    existing_by_key[key]['season'] = int(season)
 
         # Derive missing seasons from known season start dates
         _derive_missing_seasons(existing_by_key)
