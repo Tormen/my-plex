@@ -6927,6 +6927,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                   A dated marker writes the DB: with one pending")
             print("                   and PLEX_DB_PATH empty, the run stops after the")
             print("                   plan, before Plex is changed.")
+            print("                   The item's cache entry is set with it; no")
+            print("                   --update-cache is needed.")
             print("    AUDIO_LANG   → NO-OP (v2.69).  AUDIO_LANG is a DERIVED")
             print("                   attribute, not a push target.  Plex re-")
             print("                   detects audio language from the container")
@@ -7659,7 +7661,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --unsorted --fix            read    yes      -         -")
             print("  --update-cache               rw     yes     yes        -")
             print("  --scan                        -      -       -        yes")
-            print("  --disk2plex                 read     -       -        yes")
+            print("  --disk2plex                  rw      -       -        yes")
             print("  --rm                          -      -       -        yes")
             print("  --add-label, --remove-label   -      -       -        yes")
             print("  --watched, --unwatched        -      -       -        yes")
@@ -39030,8 +39032,9 @@ def _watched_date(change: Disk2PlexChange) -> object:
 
 
 def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> bool:
-    """Push WATCHED (and optional WATCHED_DATE from extras) to Plex: a disk
-    value that is false or None marks the item unwatched, in the cache too."""
+    """Push WATCHED (and optional WATCHED_DATE from extras) to Plex, and set
+    the item's cache record to match: a disk value that is false or None marks
+    it unwatched.  The caller saves the cache."""
     title = obj.get('title', '?')
     item_id = obj.get('item_id')
     if obj['type'] == 'Collection' or obj['type'] == 'Folder' or not item_id:
@@ -39058,6 +39061,8 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
             print(f"  Marked unwatched: {title}")
             return True
         media.markWatched()
+        obj['viewCount'] = max(obj.get('viewCount') or 0, 1)
+        obj['lastViewedAt'] = int(time.time())
         # v2.69: Plex's public API has no endpoint for arbitrary
         # last_viewed_at — `media.markWatched()` always timestamps with
         # NOW.  When the disk regex captured a WATCHED_DATE
@@ -39079,6 +39084,7 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
                 )
                 if query_plex_database_write(sql):
                     date_pushed = True
+                    obj['lastViewedAt'] = unix_ts
             except ValueError:
                 pass
         if wd and not date_pushed:
@@ -39376,7 +39382,6 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     # ---------- Phase 2: dispatch to push handlers ----------
     ensure_plex_api()
     pushed = 0
-    unwatched = 0
     skipped = 0
     errors = 0
     # Ctrl-C ends the loop between two changes: the pushed ones are recorded
@@ -39408,9 +39413,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                     # Record the source marker in sidecar so future --plex2disk
                     # --replace calls can canonicalise.
                     src = change.get('source_path')
-                    if not change['disk_val']:
-                        unwatched += 1
-                    elif src:
+                    if change['disk_val'] and src:
                         sc = sidecar.setdefault(src, {})
                         sc.setdefault('markers', {})[plex_var] = str(change['disk_val'])
                 else:
@@ -39419,7 +39422,6 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         # Still held: a Ctrl-C now does not cut the save short.
         if pushed:
             save_disk_map_sidecar(sidecar)
-        if unwatched:
             finalize_disk_plex_map_uniform_fields(DISK_PLEX_MAP)
             if not READ_ONLY_MODE:
                 update_and_save_cache(CACHE)

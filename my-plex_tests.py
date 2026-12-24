@@ -12703,6 +12703,52 @@ class TestSyncCommands(unittest.TestCase):
         self.assertEqual((sweep.call_count, save_cache.call_count), (1, 1))
         self.assertEqual([c.args[0] for c in save_sidecar.mock_calls], [{}])
 
+    def test_disk2plex_watched_push_is_in_the_cache_at_once(self):
+        """`some.movie.2001 [vu@2026-04-29].mkv`, unwatched in Plex: --disk2plex
+        --yes marked it watched there, and cache.pkl still said viewCount 0."""
+        import time
+        from datetime import datetime
+        from unittest import mock
+        m = _main_module()
+        dated = {True: {'plex2disk': '[vu@{WATCHED_DATE}]',
+                        'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']}}
+        on_the_day = int(datetime(2026, 4, 29).timestamp())
+        # the marker, whether the database takes the date, lastViewedAt expected (None: now, as Plex stamps it)
+        for marker, date_written, expected in (('[vu@2026-04-29]', True, on_the_day),
+                                               ('[vu@2026-04-29]', False, None), ('[vu]', True, None)):
+            with self.subTest(marker=marker, date_written=date_written), tempfile.TemporaryDirectory() as d:
+                path = f'/x/Some Movie (2001)/some.movie.2001 {marker}.mkv'
+                record: dict[str, Any] = {
+                    'type': 'Movie', 'type_str': 'Movie', 'title': 'Some Movie', 'item_id': 7, 'library': 'library1',
+                    'file': path, 'files': {}, 'viewCount': 0, 'lastViewedAt': None}
+                records = {'Movie:7': record}
+                cache_file = os.path.join(d, 'cache.pkl')
+                media, write = mock.Mock(), mock.Mock(return_value=date_written)
+                plex = mock.Mock(fetchItem=mock.Mock(return_value=media))
+                out, started = io.StringIO(), int(time.time())
+                with mock.patch.multiple(
+                        m, DISK_PLEX_MAP={'WATCHED': {'scope': ['file'], 'values': dated}}, DPM_LIBRARY_SUPPRESS={},
+                        OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH='/srv/x.db',
+                        CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
+                        load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
+                        ensure_plex_api=mock.Mock(return_value=plex), query_plex_database_write=write), \
+                        mock.patch.multiple(m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_SERIES={},
+                                            OBJ_BY_SERIES_EPISODES={}), \
+                        contextlib.redirect_stdout(out):
+                    m.cmd_disk2plex(None, yes=True)
+                    self.assertEqual(media.mock_calls, [mock.call.markWatched()], out.getvalue())
+                    self.assertTrue(os.path.exists(cache_file), "the push did not save the cache")
+                    with open(cache_file, 'rb') as f:
+                        saved = pickle.load(f)['obj_by_id']['Movie:7']
+                    self.assertEqual(saved['viewCount'], 1)
+                    if expected is None:
+                        self.assertTrue(started <= saved['lastViewedAt'] <= time.time(), saved['lastViewedAt'])
+                    else:
+                        self.assertEqual(saved['lastViewedAt'], expected)
+                    m.cmd_disk2plex(None, yes=True)
+                self.assertEqual(len(media.mock_calls), 1, "the second run pushed it again")
+                self.assertIn('Nothing to push', out.getvalue())
+
     def test_sync_with_force_names_the_two_commands_that_take_it(self):
         for argv in (['--sync'], ['--sync', 'library1'], ['--plex-disk-sync']):
             with self.subTest(argv=argv):
@@ -21391,12 +21437,16 @@ class TestPlexDbPathRequired(unittest.TestCase):
         def _write_succeeds(sql: str) -> bool:
             return True
 
+        def _save_cache(cache: object) -> None:
+            return None
+
         e = io.StringIO()
         with mock.patch.multiple(
                 mod, PLEX_DB_PATH=db_path, DISK_PLEX_MAP={'WATCHED': {}},
                 _ensure_disk_plex_map_uniforms_computed=lambda: None,
                 load_disk_map_sidecar=_no_sidecar,
                 save_disk_map_sidecar=_save_sidecar,
+                update_and_save_cache=_save_cache,
                 _get_disk_map_scope=_one_movie,
                 resolve_disk_map_variables=_unwatched,
                 _scope_paths_for_obj=_movie_paths,
