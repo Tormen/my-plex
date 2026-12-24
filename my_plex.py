@@ -42215,7 +42215,9 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
     """Drain any pending move-state files left from prior runs.
 
     For files at status 'moved' we attempt restore (looks up the new
-    ratingKey via the cache's obj_by_filepath index).  An episode is found by
+    item via the cache's obj_by_filepath index).  The state is the file's:
+    each episode of a double file gets it, in the library it moved to.
+    Returns how many items got theirs, and how many failed.  An episode is found by
     its new path only and stays pending until the cache has it: its folder, its
     title and its year are those of other episodes too.  For 'snapshotted'
     only (item never actually moved) we discard the snapshot — there's
@@ -42254,42 +42256,41 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
         new_fp = st.get('new_filepath')
         if not new_fp:
             continue
-        new_rk: int | None = None
+        new_keys: list[str] = []        # the cache keys of the items the state goes to
         by_path_only = st.get('type') == 'Episode'
         try:
             # Strategy 1: exact filepath lookup.
             _fp_entry = PLEX_Media.OBJ_BY_FILEPATH.get(new_fp) if hasattr(PLEX_Media, 'OBJ_BY_FILEPATH') else None
             _keys = _fp_entry if isinstance(_fp_entry, list) else ([_fp_entry] if _fp_entry else [])
-            for _ck in _keys:
-                _obj = PLEX_Media.OBJ_BY_ID.get(_ck) if hasattr(PLEX_Media, 'OBJ_BY_ID') else None
-                if isinstance(_obj, dict) and _obj.get('id'):
-                    new_rk = int(_obj['id'])
-                    break
+            _at_path = {_ck: _o for _ck in _keys if (_o := PLEX_Media.OBJ_BY_ID.get(_ck)) and _o.get('id')}
+            # The file can be in two libraries, each with a state of its own.
+            new_keys = [_ck for _ck, _o in _at_path.items()
+                        if _o.get('library') == st.get('dest_library')] or list(_at_path)
             # Strategy 2: filepath prefix scan (covers wrong new_filepath
             # computation in older sort-new code paths).
-            if not new_rk and not by_path_only:
+            if not new_keys and not by_path_only:
                 _wrapper = new_fp if new_fp.endswith('/') else (new_fp.rsplit('/', 1)[0] + '/')
                 for _fp, _ks in PLEX_Media.OBJ_BY_FILEPATH.items():
                     if _fp.startswith(_wrapper):
                         for _ck in _ks:
                             _o = PLEX_Media.OBJ_BY_ID.get(_ck)
                             if _o is not None and _o.get('id') and _o.get('library') == (st.get('dest_library') or ''):
-                                new_rk = int(_o['id'])
+                                new_keys = [_ck]
                                 break
-                        if new_rk: break
+                        if new_keys: break
             # Strategy 3: GUID + dest_library (Plex may have merged the
             # moved file as a new VERSION of a same-GUID existing item).
-            if not new_rk and not by_path_only:
+            if not new_keys and not by_path_only:
                 _snapshot: dict[str, Any] = st.get('snapshot') or {}
                 _g = _snapshot.get('guid') or st.get('guid') or ''
                 _dest = st.get('dest_library') or ''
                 if _g and _dest:
                     for _ck, _o in PLEX_Media.OBJ_BY_ID.items():
                         if _o.get('guid') == _g and _o.get('library') == _dest and _o.get('id'):
-                            new_rk = int(_o['id'])
+                            new_keys = [_ck]
                             break
             # Strategy 4: title + year + dest_library.
-            if not new_rk and not by_path_only:
+            if not new_keys and not by_path_only:
                 _t = st.get('title') or ''
                 _y = str(st.get('year') or '')
                 _dest = st.get('dest_library') or ''
@@ -42298,23 +42299,30 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                         if (_o.get('title') == _t
                             and str(_o.get('year') or '') == _y
                             and _o.get('library') == _dest and _o.get('id')):
-                            new_rk = int(_o['id'])
+                            new_keys = [_ck]
                             break
         except (ValueError, TypeError) as _e:
             if DBG: print(f"{DBGPFX}_replay_pending_move_state lookup: {_e}")
-        if not new_rk:
+        if not new_keys:
             if not quiet:
                 print(f"  ⏸ pending {fn}: new ratingKey not yet in cache (try after --update-cache)")
             continue
-        if not quiet:
-            print(f"  ↺ replaying {fn}: restoring state on new rk={new_rk}")
-        errs = _restore_plex_item_state(plex, new_rk, st.get('snapshot') or {}, st.get('dest_library') or '')
+        errs: list[str] = []
+        for _ck in new_keys:
+            new_rk = int(PLEX_Media.OBJ_BY_ID[_ck]['id'])
+            if not quiet:
+                print(f"  ↺ replaying {fn}: restoring state on new rk={new_rk}")
+            item_errs = _restore_plex_item_state(plex, new_rk, st.get('snapshot') or {}, st.get('dest_library') or '')
+            errs += item_errs
+            if item_errs:
+                n_failed += 1
+            else:
+                n_restored += 1
         if errs:
             st['status'] = 'failed'
             st['restore_errors'] = errs
             st['restored_at'] = _dtm.now().isoformat(timespec='seconds')
             _move_state_write(st)
-            n_failed += 1
             if not quiet:
                 for e in errs: print(f"      ! {e}")
         else:
@@ -42324,9 +42332,7 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
             # silently failing the CACHE INTEGRITY rule.
             try:
                 _snap: dict[str, Any] = st.get('snapshot') or {}
-                _fp_entry = PLEX_Media.OBJ_BY_FILEPATH.get(new_fp) if hasattr(PLEX_Media, 'OBJ_BY_FILEPATH') else None
-                _keys = _fp_entry if isinstance(_fp_entry, list) else ([_fp_entry] if _fp_entry else [])
-                for _ck in _keys:
+                for _ck in new_keys:
                     _o = media_record(_ck)
                     if _o is not None:
                         if _snap.get('collections'):
@@ -42359,7 +42365,6 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                 pass
             try: os.remove(path)
             except OSError: pass
-            n_restored += 1
     # Auto-cleanup: any source-library Plex Collection that's now empty
     # (because we just moved its last member out) is deleted.  We only
     # delete collections that live-Plex confirms are empty.

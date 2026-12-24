@@ -13883,6 +13883,37 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
                     counts = self.m._replay_pending_move_state(plex=mock.Mock(), quiet=True)
                     self.assertEqual((on, counts, os.listdir(state_dir)), (restored_on, (len(restored_on), 0), left))
 
+    def test_each_episode_of_a_double_file_gets_the_file_s_state(self):
+        """A watched file renamed to S09E69-E70 became two episodes in Plex: only
+        the first was watched again, and Plex offered the second as unseen."""
+        from unittest import mock
+        path, state = '/m/library1/Tagesschau/s09/S09E69-E70.mkv', {'viewCount': 1, 'lastViewedAt': 1780954399}
+        refused = ['view state: not written']
+        # the library of each of the file's items, the item Plex refuses, who is asked, the counts, who has it in the cache
+        for libraries, refuses, asked, counts, watched in (
+                (('library1', 'library1'), None, [69, 70], (2, 0), [69, 70]),
+                (('library2', 'library1'), None, [70], (1, 0), [70]),       # the other library's item is not of this move
+                (('library2', 'library2'), None, [69, 70], (2, 0), [69, 70]),
+                (('library1', 'library1'), 70, [69, 70], (1, 1), [])):
+            records: dict[str, dict[str, Any]] = {
+                f'Episode:{rk}': {'type': 'Episode', 'id': rk, 'library': library, 'viewCount': 0}
+                for rk, library in zip((69, 70), libraries)}
+            on: list[int] = []
+
+            def restore(_plex: object, rk: int, _snapshot: object, _library: str,
+                        on: list[int] = on, refuses: int | None = refuses) -> list[str]:
+                on.append(rk)
+                return refused if rk == refuses else []
+            with self.subTest(libraries=libraries, refuses=refuses), tempfile.TemporaryDirectory() as state_dir, \
+                    mock.patch.multiple(self.m, _MOVE_STATE_DIR=state_dir, update_and_save_cache=mock.Mock(),
+                                        _restore_plex_item_state=restore), \
+                    mock.patch.multiple(self.m.PLEX_Media, OBJ_BY_FILEPATH={path: list(records)}, OBJ_BY_ID=records):
+                self.m._move_state_write({'status': 'moved', 'old_rk': 99, 'new_filepath': path, 'type': 'Episode',
+                                          'dest_library': 'library1', 'snapshot': state})
+                result = self.m._replay_pending_move_state(plex=mock.Mock(), quiet=True)
+                self.assertEqual((on, result, [record['id'] for record in records.values() if record['viewCount']],
+                                  len(os.listdir(state_dir))), (asked, counts, watched, 1 if refuses else 0))
+
     def test_the_cache_has_a_restored_item_s_watch_date_at_once(self):
         from unittest import mock
         path, state = '/m/library1/show/s16/S16E15.mp4', {'viewCount': 2, 'lastViewedAt': 1415100000}
