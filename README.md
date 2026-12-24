@@ -120,7 +120,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 ### Disk Map (Metadata Markers)
 - **Bidirectional sync** between Plex metadata and filesystem markers
   - `--plex2disk` — sync Plex metadata → disk (add `[marker]` tags to filenames/directories). A non-dry run that renamed something triggers a Plex scan of each affected library and refreshes the cache; a library whose scan cannot be triggered is owed one, as with `--sort-new` (the same WARNING and `~/.my-plex/owed-scans`; the next non-dry `--sort-new` triggers it). `--force` makes Plex decide: a marker Plex has no value for is removed, one you wrote yourself too
-  - `--disk2plex` — sync disk markers → Plex (push the watched status back; the item's cache entry is set with it). A dated watched marker (`[vu@YYYY-MM-DD]`) writes its date into the Plex database, so with one pending and `PLEX_DB_PATH` empty the run stops after the plan, before Plex is changed. `--force` makes the disk decide: a movie or episode watched in Plex, with no marker where `--plex2disk` would write one, is marked unwatched
+  - `--disk2plex` — sync disk markers → Plex (push the watched status back; the cache is set with it). A marked season or series folder is pushed as its episodes: those Plex has not watched yet get the folder's date, those it has keep their own. A dated watched marker (`[vu@YYYY-MM-DD]`) writes its date into the Plex database, so with one pending and `PLEX_DB_PATH` empty the run stops after the plan, before Plex is changed. `--force` makes the disk decide: a movie or episode watched in Plex, with no marker where `--plex2disk` would write one, is marked unwatched
   - `--plex-disk-sync` / `--sync` — bidirectional: disk→plex first, then plex→disk
   - **Invariant (v2.69):** sync touches FILENAMES / PATHNAMES only — never the bytes of your media files. Container audio-track tags, codecs, container format are explicitly OUT of scope. For file mutation, use the explicit commands: `--no-audio-language --resolve` (rewrites container audio-track tags via mp4box / mkvpropedit), `--remux` (repackage container, no re-encode), `--reencode` (re-encode streams).
   - `--remux` — stream-copy outdated-container files (e.g. `.avi`) to `.mkv`, attaching the resolved audio language as track metadata. Default: PREVIEW only; `--yes` commits. Combine with `--no-audio-language` to bulk-fix files where Plex has no audio language yet (e.g. German DVR recordings with `[TVOON]` filename hints).
@@ -970,6 +970,15 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-24 09:45  #FROM:the Plex database (`metadata_item_views`, `metadata_item_settings`; Plex Media Server v1.43.6.11212-fa660d0cd), read only
+
+- A mark is a row of `metadata_item_views` with `view_type` 1, a play one with `view_type` 0.
+- Marking a series watched marks every episode of it: 278 episodes in 12 seasons hold a mark and the same `last_viewed_at` of one second, where marks made one by one ran at 22 to 39 a second (that the group was ONE request is inferred: the server's logs no longer reach back to it).
+- It does so to the episodes already watched too: their `view_count` went up by 1 and their `last_viewed_at`, months of different dates, became that one second.
+- The season's and series' own rows kept their `last_viewed_at` and `view_count`, so a date written into a folder's own row reaches none of its episodes.
+
+So `--disk2plex` pushes a season or series as its episodes, only those Plex has not watched yet.
 
 ### 2026-12-21 13:30  #FROM:Little Snitch's alert for a `--reencode` launchd job (a screenshot), and `my-little-snitch` 1.13's `list` and `log` of the same night
 

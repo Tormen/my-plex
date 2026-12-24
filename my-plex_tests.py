@@ -13182,6 +13182,152 @@ class TestSyncCommands(unittest.TestCase):
                 self.assertEqual(len(media.mock_calls), 1, "the second run pushed it again")
                 self.assertIn('Nothing to push', out.getvalue())
 
+    MARKED_DAY, EARLIER_DAY = '2026-04-29', '2025-01-02'
+
+    @contextlib.contextmanager
+    def _plex_with_one_series(self, *, series_mark: str = '', season_mark: str = '',
+                              watched_in_plex: tuple[int, ...] = (), failing: tuple[int, ...] = (),
+                              scope: tuple[str, ...] = ('file', 'season_dir', 'series_dir')) -> Any:
+        """A series 10 of two episodes, 12 and 13, in season 11, unwatched in
+        the cache, and a Plex that has it.  The marks go into the names of the
+        series' folder and the season's; WATCHED_IN_PLEX were watched there on
+        EARLIER_DAY; marking one of FAILING fails.
+        Yields run(target) -> its output, what the API was told, what Plex
+        holds {id: [viewCount, day]} and what the saved cache holds."""
+        import time
+        import types
+        from datetime import datetime
+        from unittest import mock
+        m = _main_module()
+        dated = {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]',
+                        'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']}}
+        series_dir = f'/x/Some Series{series_mark}'
+        folder = f'{series_dir}/S01{season_mark}'
+        common: dict[str, Any] = {'library': 'library1', 'viewCount': 0, 'lastViewedAt': None}
+        records: dict[str, dict[str, Any]] = {
+            'Series:10': {**common, 'type': 'Series', 'type_str': 'Series', 'title': 'Some Series', 'item_id': 10,
+                          'file': series_dir, 'files': {}, 'series_key': 'Series:10'},
+            'Season:11': {**common, 'type': 'Season', 'type_str': 'Season', 'title': 'Season 1', 'item_id': 11,
+                          'file': folder, 'files': {}, 'series_key': 'Series:10', 'season': 'Season 1',
+                          'S_str': 'S01'}}
+        for number, item_id in ((1, 12), (2, 13)):
+            path = f'{folder}/some.series.s01e0{number}.mkv'
+            records[f'Episode:{item_id}'] = {
+                **common, 'type': 'Episode', 'type_str': 'Episode', 'title': f'E{number}', 'item_id': item_id,
+                'file': path, 'files': {'v': {'filepath': path}}, 'series_key': 'Series:10', 'S_str': 'S01',
+                'E_str': f'E0{number}'}
+        plex_has: dict[int, list[Any]] = {
+            i: [1, datetime.fromisoformat(self.EARLIER_DAY)] if i in watched_in_plex else [0, None] for i in (12, 13)}
+        told: list[str] = []
+
+        def mark(item_id: int, views: int) -> None:
+            if item_id in failing:
+                raise m.requests.exceptions.ConnectionError('no route to host')
+            told.append(f"{'watched' if views else 'unwatched'} {item_id}")
+            for i in (item_id,) if item_id in plex_has else tuple(plex_has):   # a folder: every episode
+                plex_has[i] = [plex_has[i][0] + 1, datetime.now()] if views else [0, None]
+
+        def fetch(item_id: int) -> Any:
+            item = types.SimpleNamespace(ratingKey=item_id, markWatched=lambda: mark(item_id, 1),
+                                         markUnwatched=lambda: mark(item_id, 0))
+            if item_id in plex_has:
+                item.viewCount, item.lastViewedAt = plex_has[item_id]
+            else:
+                item.episodes = lambda: [fetch(i) for i in plex_has]
+            return item
+
+        def write(query: str) -> bool:
+            stamp, item_id = re.search(r'last_viewed_at = (\d+) .* WHERE id = (\d+)\)', query).groups()  # type: ignore[union-attr]
+            if int(item_id) in plex_has:
+                plex_has[int(item_id)][1] = datetime.fromtimestamp(int(stamp))
+            return True
+
+        def day(stamp: Any) -> 'str | None':
+            return time.strftime('%Y-%m-%d', time.localtime(stamp)) if stamp else None
+
+        with tempfile.TemporaryDirectory() as d:
+            cache_file = os.path.join(d, 'cache.pkl')
+
+            def run(target: 'str | None') -> str:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    m.cmd_disk2plex(target, yes=True)
+                return out.getvalue()
+
+            def in_plex() -> 'dict[int, tuple[int, str | None]]':
+                return {i: (views, seen and seen.strftime('%Y-%m-%d')) for i, (views, seen) in plex_has.items()}
+
+            def in_cache() -> 'dict[int, tuple[int, str | None]]':
+                with open(cache_file, 'rb') as f:
+                    saved = pickle.load(f)['obj_by_id']
+                self.assertEqual([(saved[k]['viewCount'], saved[k]['lastViewedAt']) for k in ('Series:10', 'Season:11')],
+                                 [(0, None)] * 2, "a folder's own record is written as --update-cache writes it")
+                return {i: (saved[f'Episode:{i}']['viewCount'], day(saved[f'Episode:{i}']['lastViewedAt']))
+                        for i in plex_has}
+
+            with mock.patch.multiple(
+                    m, DISK_PLEX_MAP={'WATCHED': {'scope': list(scope), 'values': dated}}, DPM_LIBRARY_SUPPRESS={},
+                    OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH='/srv/x.db',
+                    CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
+                    load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
+                    ensure_plex_api=mock.Mock(return_value=types.SimpleNamespace(fetchItem=fetch)),
+                    query_plex_database_write=write), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_SERIES={'Series:10': {'S01': 'Season:11'}},
+                        OBJ_BY_LIBRARY={'library1': {'Series': ['Series:10'], 'Season': ['Season:11'],
+                                                     'Episode': ['Episode:12', 'Episode:13']}},
+                        OBJ_BY_SERIES_EPISODES={'Series:10': {'S01': {
+                            'E01': {'v': ['Episode:12']}, 'E02': {'v': ['Episode:13']}}}}):
+                yield types.SimpleNamespace(run=run, told=told, in_plex=in_plex, in_cache=in_cache)
+
+    def test_disk2plex_of_a_marked_series_marks_its_episodes(self):
+        """`my-plex --disk2plex type:series --yes`, one series in the folder
+        `Some Series [vu@2026-04-29]`, its episodes unwatched in Plex: the
+        cache left them unwatched, and the next run pushed the folder again."""
+        with self._plex_with_one_series(series_mark=f' [vu@{self.MARKED_DAY}]') as plex:
+            out = plex.run('type:series')
+            both = {12: (1, self.MARKED_DAY), 13: (1, self.MARKED_DAY)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (both, both), out)
+            self.assertIn('Some Series (2 of 2 episode(s) marked)', out)
+            told = list(plex.told)
+            self.assertIn('Nothing to push', plex.run('type:series'))
+            self.assertEqual(plex.told, told)
+
+    def test_disk2plex_of_a_marked_folder_keeps_the_dates_plex_has(self):
+        """Marking the folder itself restamped an episode watched long ago."""
+        mark = f' [vu@{self.MARKED_DAY}]'
+        for target, series_mark, season_mark in (('type:series', mark, ''), ('type:season', '', mark)):
+            with self.subTest(target), self._plex_with_one_series(
+                    watched_in_plex=(12,), series_mark=series_mark, season_mark=season_mark) as plex:
+                out = plex.run(target)
+                expected = {12: (1, self.EARLIER_DAY), 13: (1, self.MARKED_DAY)}
+                self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+                self.assertEqual(plex.told, ['watched 13'])
+
+    def test_disk2plex_pushes_a_season_before_its_series(self):
+        """The series is first in the scope: the season's own date wins, and
+        no episode is marked twice."""
+        with self._plex_with_one_series(series_mark=' [vu@2026-05-05]', season_mark=f' [vu@{self.MARKED_DAY}]') as plex:
+            out = plex.run('se')    # in the titles of the two folders, in no episode's
+            both = {12: (1, self.MARKED_DAY), 13: (1, self.MARKED_DAY)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (both, both), out)
+            self.assertEqual(sorted(plex.told), ['watched 12', 'watched 13'], out)
+        with self._plex_with_one_series(series_mark=f' [vu@{self.MARKED_DAY}]') as plex:
+            out = plex.run('Series:10')     # its episodes too, each by its folder's name
+            self.assertEqual(sorted(plex.told), ['watched 12', 'watched 13'], out)
+
+    def test_disk2plex_of_a_marked_series_with_a_failing_episode_is_an_error(self):
+        """What was marked before the failure is in the saved cache; the next
+        run takes up the rest."""
+        with self._plex_with_one_series(series_mark=f' [vu@{self.MARKED_DAY}]', failing=(13,)) as plex:
+            out = plex.run('type:series')
+            self.assertIn('ERROR pushing watched for Some Series: no route to host', out)
+            self.assertIn('pushed 0, skipped 0, errors 1', out)
+            expected = {12: (1, self.MARKED_DAY), 13: (0, None)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected))
+            self.assertNotIn('Nothing to push', plex.run('type:series'))
+            self.assertEqual(plex.told, ['watched 12'], "marked once")
+
     def test_sync_with_force_names_the_two_commands_that_take_it(self):
         for argv in (['--sync'], ['--sync', 'library1'], ['--plex-disk-sync']):
             with self.subTest(argv=argv):

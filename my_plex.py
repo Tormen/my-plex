@@ -6955,7 +6955,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                   A dated marker writes the DB: with one pending")
             print("                   and PLEX_DB_PATH empty, the run stops after the")
             print("                   plan, before Plex is changed.")
-            print("                   The item's cache entry is set with it; no")
+            print("                   A season or series is pushed as its episodes:")
+            print("                   those Plex has not watched yet get the folder's")
+            print("                   date, those it has keep their own.")
+            print("                   The cache entries are set with it; no")
             print("                   --update-cache is needed.")
             print("    AUDIO_LANG   → NO-OP (v2.69).  AUDIO_LANG is a DERIVED")
             print("                   attribute, not a push target.  Plex re-")
@@ -39378,10 +39381,51 @@ def _watched_date(change: Disk2PlexChange) -> object:
     return (change.get('extras') or {}).get('WATCHED_DATE')
 
 
-def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> bool:
+def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
+                          watched: bool, date: object) -> bool:
+    """Mark one movie or episode (VIDEO, a plexapi object, ITEM_ID its id)
+    watched or unwatched in Plex, watched on DATE ('YYYY-MM-DD'; None: now),
+    and set its cache RECORD to match.  False: marked, but as watched now,
+    because DATE could not be written."""
+    from datetime import datetime
+    if not watched:
+        video.markUnwatched()
+        if record is not None:
+            record['viewCount'] = 0
+            record['lastViewedAt'] = None
+        return True
+    video.markWatched()
+    if record is not None:
+        record['viewCount'] = max(record.get('viewCount') or 0, 1)
+        record['lastViewedAt'] = int(time.time())
+    if not date:
+        return True
+    # Plex's API has no call for a date of our own: markWatched() stamps NOW.
+    # So the date goes into metadata_item_settings itself, whose rows are
+    # keyed by guid, not by item id (a re-import keeps the watch state).
+    try:
+        unix_ts = int(datetime.strptime(str(date), '%Y-%m-%d').timestamp())
+    except ValueError:
+        return False
+    if not query_plex_database_write(
+            "UPDATE metadata_item_settings "
+            f"SET last_viewed_at = {unix_ts} "
+            f"WHERE guid = (SELECT guid FROM metadata_items WHERE id = {int(item_id)})"):
+        return False
+    if record is not None:
+        record['lastViewedAt'] = unix_ts
+    return True
+
+
+def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> bool | None:
     """Push WATCHED (and optional WATCHED_DATE from extras) to Plex, and set
-    the item's cache record to match: a disk value that is false or None marks
-    it unwatched.  The caller saves the cache."""
+    the cache to match: a disk value that is false or None marks unwatched.
+    The caller saves the cache.
+
+    A season or series is pushed as its episodes, only those Plex has the
+    other way round: marking the folder itself makes Plex mark every episode
+    of it, now, and the dates of those already watched are lost.
+    None: stopped by Ctrl-C between two of its episodes."""
     title = obj.get('title', '?')
     item_id = obj.get('item_id')
     if obj['type'] == 'Collection' or obj['type'] == 'Folder' or not item_id:
@@ -39397,51 +39441,44 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
         else:
             print(f"    Would mark watched: {title}")
         return True
-    from datetime import datetime
+    dated = True
+    counted = ''
     try:
-        plex = ensure_plex_api()
-        media = plex.fetchItem(int(item_id))
-        if not watched:
-            media.markUnwatched()
-            obj['viewCount'] = 0
-            obj['lastViewedAt'] = None
-            print(f"  Marked unwatched: {title}")
-            return True
-        media.markWatched()
-        obj['viewCount'] = max(obj.get('viewCount') or 0, 1)
-        obj['lastViewedAt'] = int(time.time())
-        # v2.69: Plex's public API has no endpoint for arbitrary
-        # last_viewed_at — `media.markWatched()` always timestamps with
-        # NOW.  When the disk regex captured a WATCHED_DATE
-        # (`[vu@YYYY-MM-DD]`) we round-trip it via a narrow direct UPDATE
-        # to metadata_item_settings.last_viewed_at, joined by GUID since
-        # mis is keyed by GUID not metadata_item id.  Without this, the
-        # historical watch-date is lost on every disk→plex sync.
-        date_pushed = False
-        if wd:
-            try:
-                dt = datetime.strptime(str(wd), '%Y-%m-%d')
-                unix_ts = int(dt.timestamp())
-                # GUID-join is required: metadata_item_settings stores per-
-                # GUID rows (so a re-import keeps watch state).
-                sql = (
-                    "UPDATE metadata_item_settings "
-                    f"SET last_viewed_at = {unix_ts} "
-                    f"WHERE guid = (SELECT guid FROM metadata_items WHERE id = {int(item_id)})"
-                )
-                if query_plex_database_write(sql):
-                    date_pushed = True
-                    obj['lastViewedAt'] = unix_ts
-            except ValueError:
-                pass
-        if wd and not date_pushed:
-            print(f"  Pushed watched ({wd}, date-update FAILED — Plex API timestamped NOW): {title}")
+        media = ensure_plex_api().fetchItem(int(item_id))
+        if obj['type'] in ('Season', 'Series'):
+            episodes: list[Any] = media.episodes()
+            n_marked = 0
+            for episode in episodes:
+                if stop_requested():
+                    print(f"  SKIP: {title}: stopped, {n_marked} episode(s) marked")
+                    return None
+                record = media_record(f"Episode:{episode.ratingKey}")
+                if bool(episode.viewCount) != watched:
+                    dated = _mark_watched_in_plex(
+                        episode, int(episode.ratingKey), record, watched, wd) and dated
+                    n_marked += 1
+                elif record is not None and not watched:
+                    record['viewCount'] = 0
+                    record['lastViewedAt'] = None
+                elif record is not None and not record.get('viewCount'):
+                    # Watched in Plex since the cache was written.  A record
+                    # that says watched stays: its date may be one this run
+                    # wrote into the database behind the API's back.
+                    record['viewCount'] = episode.viewCount
+                    record['lastViewedAt'] = _plex_dt_to_epoch(episode.lastViewedAt)
+            counted = f" ({n_marked} of {len(episodes)} episode(s) marked)"
         else:
-            print(f"  Pushed watched ({wd or 'no date'}): {title}")
-        return True
+            dated = _mark_watched_in_plex(media, int(item_id), obj, watched, wd)
     except PLEX_ERRORS as ex:
         print(f"  ERROR pushing watched for {title}: {ex}", file=sys.stderr)
         return False
+    if not watched:
+        print(f"  Marked unwatched: {title}{counted}")
+    elif not dated:
+        print(f"  Pushed watched ({wd}, date-update FAILED — Plex API timestamped NOW): {title}{counted}")
+    else:
+        print(f"  Pushed watched ({wd or 'no date'}): {title}{counted}")
+    return True
 
 
 def _push_audio_lang_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> None:
@@ -39734,7 +39771,11 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     # Ctrl-C ends the loop between two changes: the pushed ones are recorded
     # in the sidecar below, then the run stops as interrupted.
     with ctrl_c_stops_between_items():
-        for cache_key, changes in pending_by_item.items():
+        # An episode before its season, a season before its series: what each
+        # one's own marker says is in Plex when its folder is pushed, and the
+        # folder's push marks the episodes left.
+        for cache_key, changes in sorted(pending_by_item.items(), key=lambda item: (
+                item[0].startswith('Series:'), item[0].startswith('Season:'))):
             obj = next((o for k, o in items if k == cache_key), None)
             if obj is None:
                 continue
@@ -39766,8 +39807,9 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                 else:
                     errors += 1
 
-        # Still held: a Ctrl-C now does not cut the save short.
-        if pushed:
+        # Still held: a Ctrl-C now does not cut the save short.  A folder's
+        # push that failed or was stopped has marked some of its episodes.
+        if pushed or errors or stop_requested():
             save_disk_map_sidecar(sidecar)
             finalize_disk_plex_map_uniform_fields(DISK_PLEX_MAP)
             if not READ_ONLY_MODE:
