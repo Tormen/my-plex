@@ -55,6 +55,7 @@ from my_plex import (
     parse_ondisk_labels, collect_ondisk_labels_for_obj,
     build_ondisk_labels_index, _format_episode_range, _season_token_match,
     NamingFieldMissing, apply_naming_modifier, render_naming_template,
+    fill_placeholders, placeholder_problems, EPISODE_NAME_PLACEHOLDERS,
     apply_naming_transforms, split_name_for_naming, assemble_naming_name,
     validate_naming_rules, derive_naming_paths, build_naming_plan,
     _naming_sanitize, connect_to_plex, PLEX_Media,
@@ -1120,6 +1121,10 @@ class TestResolveNoAudioLanguage(unittest.TestCase):
         self.assertIn('Movie:1', out)
         self.assertNotIn('Movie:2', out)
         self.assertNotIn('All media', out)
+
+    def test_format_fills_its_placeholders(self):
+        out = self._run_scoped('Movie:1', '--no-audio-language', '--format', '{{KEY}}|{{TITLE}}|{{TYPE_STR}}')
+        self.assertRegex(out, r'(?m)^Movie:1\|Some Movie\|Movie$')
 
     def test_a_key_scopes_the_resolve(self):
         # The same scope reaches --resolve: it offers that one item alone
@@ -6728,11 +6733,11 @@ class TestRename(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn('RENAME EPISODES', result.stdout)
         self.assertIn('EPISODE_NAME_PATTERN', result.stdout)
-        self.assertIn('{S0XE0X}', result.stdout)
-        self.assertIn('{TITLE}', result.stdout)
-        self.assertIn('{SERIES}', result.stdout)
-        self.assertIn('{WATCHED}', result.stdout)
-        self.assertIn('{WATCHEDDATE}', result.stdout)
+        self.assertIn('{{S0XE0X}}', result.stdout)
+        self.assertIn('{{TITLE}}', result.stdout)
+        self.assertIn('{{SERIES}}', result.stdout)
+        self.assertIn('{{WATCHED}}', result.stdout)
+        self.assertIn('{{WATCHEDDATE}}', result.stdout)
         self.assertIn('--dry-run', result.stdout)
 
     def test_rename_without_target_errors(self):
@@ -10632,7 +10637,7 @@ class TestDiskMap(unittest.TestCase):
             },
             'WATCHED': {
                 'scope': ['file', 'movie_dir'], 'merge': 'newer',
-                'values': {True: {'plex2disk': '[vu@{WATCHED_DATE}]',
+                'values': {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]',
                                    'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]']}},
             },
         }
@@ -10686,7 +10691,7 @@ class TestDiskMap(unittest.TestCase):
 
     def test_compute_dpm_scalar_wildcard(self):
         cfg = {'AUDIO_LANG': {'scope': 'file',
-                              'values': {'*': {'plex2disk': '[{AUDIO_LANG}]'}}}}
+                              'values': {'*': {'plex2disk': '[{{AUDIO_LANG}}]'}}}}
         out = compute_markers_dpm(cfg, {'AUDIO_LANG': 'es'}, 'file')
         self.assertEqual(out, {'AUDIO_LANG': '[es]'})
 
@@ -10698,7 +10703,7 @@ class TestDiskMap(unittest.TestCase):
 
     def test_compute_dpm_boolean_specific(self):
         cfg = {'WATCHED': {'scope': 'file',
-                           'values': {True: {'plex2disk': '[vu@{WATCHED_DATE}]'}}}}
+                           'values': {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]'}}}}
         out = compute_markers_dpm(cfg, {'WATCHED': True, 'WATCHED_DATE': '2026-01-15'}, 'file')
         self.assertEqual(out, {'WATCHED': '[vu@2026-01-15]'})
 
@@ -12574,7 +12579,7 @@ class TestSyncDispatchAndDoubleMarkerFix(unittest.TestCase):
     # Background: while testing S26 sync we saw 163 files end up with
     # `[vu@D] [True]`.  The `[True]` came from `apply_markers` accepting
     # a raw 'True' string from the merge step (when DPM template
-    # `[vu@{WATCHED_DATE}]` couldn't be filled and upstream fallback
+    # `[vu@{{WATCHED_DATE}}]` couldn't be filled and upstream fallback
     # used the value-key as a scalar).  apply_markers must reject any
     # value that isn't a real marker string — never write `[True]`.
     # ------------------------------------------------------------------
@@ -12672,7 +12677,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00238; Plex says unwatched, whoever wrote the marker."""
+        00237; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -12719,7 +12724,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00238; the movie is watched in Plex and has no marker."""
+        00237; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -12733,7 +12738,7 @@ class TestSyncCommands(unittest.TestCase):
     def test_disk2plex_force_clears_nothing_the_disk_does_not_deny(self):
         """No marker means unwatched only where --plex2disk would write one."""
         both = ('Episode:12', 'Episode:13')
-        audio = {'*': {'plex2disk': '[{AUDIO_LANG}]', 'disk2plex': [r'\[(?P<AUDIO_LANG>[a-z]{2})\]']}}
+        audio = {'*': {'plex2disk': '[{{AUDIO_LANG}}]', 'disk2plex': [r'\[(?P<AUDIO_LANG>[a-z]{2})\]']}}
         cases: dict[str, dict[str, Any]] = {
             'its file is marked': {'watched': ('Movie:1',), 'renamed': {'Movie:1': self.MARKED_MOVIE}},
             'its series is marked': {'watched': both, 'scope': ('file', 'series_dir'),
@@ -12786,7 +12791,7 @@ class TestSyncCommands(unittest.TestCase):
         from datetime import datetime
         from unittest import mock
         m = _main_module()
-        dated = {True: {'plex2disk': '[vu@{WATCHED_DATE}]',
+        dated = {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]',
                         'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']}}
         on_the_day = int(datetime(2026, 4, 29).timestamp())
         # the marker, whether the database takes the date, lastViewedAt expected (None: now, as Plex stamps it)
@@ -12830,7 +12835,7 @@ class TestSyncCommands(unittest.TestCase):
             with self.subTest(argv=argv):
                 r = self._run_tool(*argv, '--dry-run', '--force')
                 self.assertEqual(r.returncode, 1)
-                self.assertRegex(r.stderr, 'ERROR 002(14|22)')
+                self.assertRegex(r.stderr, 'ERROR 002(13|21)')
                 self.assertIn('my-plex --plex2disk --force', r.stderr)
                 self.assertIn('my-plex --disk2plex --force', r.stderr)
                 r = self._run_tool(*argv, '--dry-run')
@@ -13489,7 +13494,7 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
                 'merge': 'newer',
                 'values': {
                     True: {
-                        'plex2disk': '[vu@{WATCHED_DATE}]',
+                        'plex2disk': '[vu@{{WATCHED_DATE}}]',
                         'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]',
                                       r'\[vu\]'],
                     },
@@ -13929,6 +13934,92 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
                               f"pattern must NOT match {name!r}")
 
 
+class TestPlaceholders(unittest.TestCase):
+    """{{NAME}} is the one form a config text and --format fill; every other
+    form is refused, the message naming what to write."""
+
+    KNOWN = frozenset({'TITLE', 'YEAR', 'IMDB_ID'})
+
+    def test_a_filled_value_is_not_searched_again(self):
+        values = {'TITLE': 'How {{YEAR}} and {YEAR} ended', 'YEAR': 2020}
+        self.assertEqual(fill_placeholders('{{TITLE}} ({{YEAR}})', values.__getitem__),
+                         'How {{YEAR}} and {YEAR} ended (2020)')
+
+    def test_braces_around_a_placeholder_are_plain_text(self):
+        text = '{{TITLE}} {imdb-{{IMDB_ID}}}'
+        self.assertEqual(placeholder_problems(text, self.KNOWN), [])
+        self.assertEqual(fill_placeholders(text, {'TITLE': 'A', 'IMDB_ID': 'tt1'}.__getitem__),
+                         'A {imdb-tt1}')
+
+    def test_every_other_form_is_refused_naming_the_right_one(self):
+        for raw in ('{TITLE}', '{{$TITLE}}', '{:TITLE:}', '{TITLE!r}', '{TITLE:>20}'):
+            with self.subTest(raw):
+                self.assertEqual(placeholder_problems(f'x {raw} y', self.KNOWN),
+                                 [f'{raw} is the old form -- write {{{{TITLE}}}}'])
+        for raw in ('{{title}}', '{{ TITLE }}'):
+            with self.subTest(raw):
+                self.assertEqual(placeholder_problems(raw, self.KNOWN),
+                                 [f'{raw} is no placeholder -- write {{{{TITLE}}}}'])
+
+    def test_an_unknown_name_and_an_unknown_modifier_are_refused(self):
+        self.assertEqual(placeholder_problems('{{NOPE}}', self.KNOWN),
+                         ['{{NOPE}} is no placeholder -- they are {{IMDB_ID}} {{TITLE}} {{YEAR}}'])
+        self.assertEqual(placeholder_problems('{{TITLE.lower}}', self.KNOWN),
+                         ["unknown modifier '.lower' in {{TITLE.lower}} (known: none)"])
+        self.assertEqual(placeholder_problems('{{TITLE.lower}}', self.KNOWN, ('lower',)), [])
+
+    def test_disk_plex_map_refuses_the_old_form(self):
+        cfg = {'YEAR': {'scope': 'Movie', 'merge': 'fallback', 'values': {
+            '*': {'plex2disk': '[{YEAR}]', 'disk2plex': [r'\[(?P<YEAR>\d{4})\]']}}}}
+        problems = [e for e in validate_disk_plex_map(cfg) if 'old form' in e]
+        self.assertEqual(len(problems), 1, validate_disk_plex_map(cfg))
+        self.assertIn('{YEAR} is the old form -- write {{YEAR}}', problems[0])
+
+    def test_a_config_text_in_the_old_form_stops_the_run(self):
+        """Each of the four settings, with the value an older config holds."""
+        conf = _fixture_server()[0]
+        for key, value, new in (
+                ('EPISODE_NAME_PATTERN', '{S0XE0X} - Folge', '{{S0XE0X}}'),
+                ('RENUMBER_NAME_PATTERN', '{S0XE0X} Folge', '{{S0XE0X}}'),
+                ('LIST_MEDIA_DEFAULT_TSV_FORMAT', 'x {KEY}', '{{KEY}}'),
+                ('FORMAT', 'x {KEY}', '{{KEY}}')):
+            with self.subTest(key), tempfile.TemporaryDirectory() as d:
+                mine = os.path.join(d, 'my-plex.conf')
+                with open(conf) as f, open(mine, 'w') as out:
+                    out.write(f"{f.read()}\n{key} = {value!r}\n")
+                os.chmod(mine, 0o400)
+                r = subprocess.run([MAIN_SCRIPT, '--config', mine, '--list-libraries'],
+                                   capture_output=True, text=True, timeout=60,
+                                   stdin=subprocess.DEVNULL)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                old = new[1:-1]
+                self.assertIn(f"{key}: {old} is the old form -- write {new}", r.stdout + r.stderr)
+
+    def test_format_refuses_the_old_form_and_names_the_new(self):
+        r, _calls = _run_on_fixture_server('--no-audio-language', '--format', '{KEY}')
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('FORMAT: {KEY} is the old form -- write {{KEY}}', r.stdout + r.stderr)
+
+    def test_every_episode_name_placeholder_is_filled(self):
+        """The check lets these names through, so --rename must know each."""
+        pattern = ' '.join(f'{{{{{name}}}}}' for name in sorted(EPISODE_NAME_PLACEHOLDERS))
+        self.assertEqual(placeholder_problems(pattern, EPISODE_NAME_PLACEHOLDERS), [])
+        with open(TOOL_SOURCE) as f:
+            source = f.read()
+        for marker in ('new_basename = fill_placeholders(pattern',
+                       'new_basename = fill_placeholders(RENUMBER_NAME_PATTERN'):
+            end = source.index(marker)
+            body = source[source.rindex('var: dict[str, object] = {}', 0, end):end]
+            filled = set(re.findall(r"var\['(\w+)'\]", body))
+            self.assertEqual(EPISODE_NAME_PLACEHOLDERS - filled, set(), marker)
+
+    def test_the_config_template_shows_the_new_form_only(self):
+        r = subprocess.run([MAIN_SCRIPT, '--create-config'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('{{TITLE.lower.nodiacritic.dots}}', r.stdout)
+        self.assertEqual(re.findall(r'(?<!\{)\{[A-Z][A-Z0-9_]*(?:\.\w+)*\}(?!\})', r.stdout), [])
+
+
 class TestNaming(unittest.TestCase):
     """--naming engine: template render, modifiers, transforms, name
     split/assembly, NAMING_RULES validation, dir-shape derivation, plan."""
@@ -13991,19 +14082,19 @@ class TestNaming(unittest.TestCase):
     def test_render_chain_left_to_right(self):
         variables = {'TITLE': 'Müller & Söhne'}
         self.assertEqual(
-            render_naming_template('{TITLE.lower.nodiacritic.dots}', variables),
+            render_naming_template('{{TITLE.lower.nodiacritic.dots}}', variables),
             'muller.&.sohne')
 
     def test_render_missing_or_empty_field_raises(self):
         with self.assertRaises(NamingFieldMissing):
-            render_naming_template('{NOPE}', {'TITLE': 'x'})
+            render_naming_template('{{NOPE}}', {'TITLE': 'x'})
         with self.assertRaises(NamingFieldMissing):
-            render_naming_template('{TITLE}', {'TITLE': ''})
+            render_naming_template('{{TITLE}}', {'TITLE': ''})
 
     def test_render_mixed_literal_and_tokens(self):
         variables = {'S': 1, 'E': 7, 'TITLE': 'Pilot'}
         self.assertEqual(
-            render_naming_template('S{S.pad2}E{E.pad2} - {TITLE}', variables),
+            render_naming_template('S{{S.pad2}}E{{E.pad2}} - {{TITLE}}', variables),
             'S01E07 - Pilot')
 
     # --- transforms ------------------------------------------------------
@@ -14053,8 +14144,8 @@ class TestNaming(unittest.TestCase):
     def test_validate_drops_noop_and_unknown_rules(self):
         usable, problems = validate_naming_rules({
             'MOVIE_FILE': {'preserve_ext': True},          # no-op
-            'BANANA_DIR': {'template': '{TITLE}'},         # unknown type
-            'MOVIE_DIR':  {'template': '{TITLE.lower}'},   # fine
+            'BANANA_DIR': {'template': '{{TITLE}}'},         # unknown type
+            'MOVIE_DIR':  {'template': '{{TITLE.lower}}'},   # fine
         })
         self.assertEqual(list(usable.keys()), ['MOVIE_DIR'])
         self.assertEqual(len(problems), 2)
@@ -14062,10 +14153,22 @@ class TestNaming(unittest.TestCase):
     def test_validate_rejects_bad_regex_and_unknown_modifier(self):
         usable, problems = validate_naming_rules({
             'MOVIE_FILE': {'transforms': [('([unclosed', 'x')]},
-            'MOVIE_DIR':  {'template': '{TITLE.banana}'},
+            'MOVIE_DIR':  {'template': '{{TITLE.banana}}'},
         })
         self.assertEqual(usable, {})
         self.assertEqual(len(problems), 2)
+
+    def test_validate_refuses_the_old_form_and_names_the_new(self):
+        """The rule an installed config held: '{TITLE...}' is no longer read --
+        it would otherwise be a file named literally so."""
+        usable, problems = validate_naming_rules({
+            'EPISODE_FILE': {'template': 'S{S.pad2}E{E.pad2} - {TITLE}'},
+        })
+        self.assertEqual(usable, {})
+        self.assertEqual(problems, [
+            f"NAMING_RULES['EPISODE_FILE']: {old} is the old form -- write {new} — rule skipped"
+            for old, new in (('{S.pad2}', '{{S.pad2}}'), ('{E.pad2}', '{{E.pad2}}'),
+                             ('{TITLE}', '{{TITLE}}'))])
 
     # --- dir-shape derivation -------------------------------------------
 
@@ -14101,7 +14204,7 @@ class TestNaming(unittest.TestCase):
 
     def test_plan_movie_file_rename_and_unchanged(self):
         movie = self._movie_obj()
-        rules = {'MOVIE_FILE': {'template': '{TITLE.lower.dots}.{YEAR}'}}
+        rules = {'MOVIE_FILE': {'template': '{{TITLE.lower.dots}}.{{YEAR}}'}}
         plan = self._plan([('Movie:1', movie)], rules)
         self.assertEqual(len(plan), 1)
         self.assertEqual(plan[0]['status'], 'rename')
@@ -14113,9 +14216,14 @@ class TestNaming(unittest.TestCase):
         plan2 = self._plan([('Movie:2', movie2)], rules)
         self.assertEqual(plan2[0]['status'], 'unchanged')
 
+    def test_plan_episode_file_gets_the_name_it_always_had(self):
+        rules = {'EPISODE_FILE': {'template': 'S{{S.pad2}}E{{E.pad2}} - {{TITLE}}'}}
+        plan = self._plan([('Episode:1', self._episode_obj())], rules)
+        self.assertEqual(os.path.basename(plan[0]['new_path']), 'S01E07 - Pilot.mkv')
+
     def test_plan_skips_item_with_missing_field(self):
         movie = self._movie_obj(originalTitle='')
-        rules = {'MOVIE_FILE': {'template': '{ORIGTITLE}'}}
+        rules = {'MOVIE_FILE': {'template': '{{ORIGTITLE}}'}}
         plan = self._plan([('Movie:1', movie)], rules)
         self.assertEqual(plan[0]['status'], 'skipped')
         self.assertIn('ORIGTITLE', plan[0]['reason'])
@@ -14127,7 +14235,7 @@ class TestNaming(unittest.TestCase):
         movie_b = self._movie_obj(
             title='Same Title',
             file='/roots/library1/w/b.mkv', files={'v': {'filepath': '/roots/library1/w/b.mkv'}})
-        rules = {'MOVIE_FILE': {'template': '{TITLE.lower.dots}'}}
+        rules = {'MOVIE_FILE': {'template': '{{TITLE.lower.dots}}'}}
         plan = self._plan([('Movie:1', movie_a), ('Movie:2', movie_b)], rules)
         self.assertEqual([entry['status'] for entry in plan], ['conflict', 'conflict'])
 
@@ -14141,8 +14249,8 @@ class TestNaming(unittest.TestCase):
 
     def test_plan_order_files_before_dirs(self):
         episode = self._episode_obj()
-        rules = {'EPISODE_FILE': {'template': 'S{S.pad2}E{E.pad2}'},
-                 'SEASON_DIR':   {'template': 's{S.pad2}'},
+        rules = {'EPISODE_FILE': {'template': 'S{{S.pad2}}E{{E.pad2}}'},
+                 'SEASON_DIR':   {'template': 's{{S.pad2}}'},
                  'SERIES_DIR':   {'transforms': [(r'$', '')]}}
         plan = self._plan([('Episode:1', episode)], rules)
         kinds = [entry['rule'] for entry in plan]
@@ -14153,7 +14261,7 @@ class TestNaming(unittest.TestCase):
         movie = self._movie_obj(file=old_path, files={'v': {'filepath': old_path}})
         sidecar = {old_path: {'markers': {'AUDIO_LANG': 'de'},
                               'clean_name': 'Old Name [keepme].mkv'}}
-        rules = {'MOVIE_FILE': {'template': '{TITLE.lower.dots}'}}
+        rules = {'MOVIE_FILE': {'template': '{{TITLE.lower.dots}}'}}
         plan = self._plan([('Movie:1', movie)], rules, sidecar=sidecar)
         self.assertEqual(os.path.basename(plan[0]['new_path']),
                          'test.movie [keepme] [de].mkv')
@@ -14165,7 +14273,7 @@ class TestNaming(unittest.TestCase):
     # --- idempotency -------------------------------------------------------
 
     def test_assemble_does_not_duplicate_template_emitted_brackets(self):
-        """A template may emit bracketed tokens (' [{YEAR}]'); re-running
+        """A template may emit bracketed tokens (' [{{YEAR}}]'); re-running
         --naming re-reads them as labels — they must not double up."""
         name = assemble_naming_name('series.name [2017]', ['2017', 'keepme'],
                                     None, '', is_dir=True)
@@ -14174,7 +14282,7 @@ class TestNaming(unittest.TestCase):
     def test_plan_is_idempotent_for_bracket_emitting_template(self):
         old_path = '/roots/library1/w/test.movie [2020] [keepme].mkv'
         movie = self._movie_obj(file=old_path, files={'v': {'filepath': old_path}})
-        rules = {'MOVIE_FILE': {'template': '{TITLE.lower.dots} [{YEAR}]'}}
+        rules = {'MOVIE_FILE': {'template': '{{TITLE.lower.dots}} [{{YEAR}}]'}}
         plan = self._plan([('Movie:1', movie)], rules)
         self.assertEqual(plan[0]['status'], 'unchanged',
                          f"second run must be a no-op, got {plan[0]}")
@@ -15251,7 +15359,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         old, new = '/m/library1/A/a.mkv', '/m/library1/A/A (2023).mkv'
         self._add('Movie:1', _make_movie(1, 'A', old, library='library1', year=2023), old)
         self._add('Movie:9', _make_movie(9, 'A', old, library='library9', year=2023), old)
-        with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE} ({YEAR})'}}), \
+        with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{{TITLE}} ({{YEAR}})'}}), \
              mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/m/library1']}}}), \
              mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
              mock.patch.object(mp, 'load_disk_map_sidecar', return_value={}), \
@@ -15293,7 +15401,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                                     ('MOVIE_DIR', 'film/a.mkv', 'Film/a.mkv')):
             with self.subTest(rule=rule), tempfile.TemporaryDirectory() as root:
                 self._movie(root, 1, 'Film', 'library1', before)
-                applied, said = self._naming_resolve(root, {rule: {'template': '{TITLE}'}})
+                applied, said = self._naming_resolve(root, {rule: {'template': '{{TITLE}}'}})
                 self.assertEqual(applied, 1, said)
                 self.assertEqual(self._tree(os.path.join(root, 'library1')), [after])
                 self.assertEqual(self._index(), {os.path.join(root, 'library1', after): ['Movie:1']})
@@ -15307,7 +15415,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 library = os.path.join(root, 'library1')
                 self._movie(root, 1, 'Film', 'library1', before)
                 self._write(os.path.join(library, os.path.dirname(there)), (os.path.basename(there),))
-                applied, said = self._naming_resolve(root, {rule: {'template': '{TITLE}'}})
+                applied, said = self._naming_resolve(root, {rule: {'template': '{{TITLE}}'}})
                 self.assertEqual(applied, 0, said)
                 self.assertEqual(self._tree(library), sorted((before, there)))
                 self.assertIn('already, both stay as they are', said)
@@ -15954,12 +16062,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00238."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00237."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00238', r.stderr)
+                self.assertNotIn('00237', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -15967,7 +16075,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00238', r.stderr)
+                    self.assertIn('ERROR 00237', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -24673,7 +24781,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00182', errs)
+        self.assertIn('ERROR 00181', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -26239,7 +26347,7 @@ _UNITTEST_SCOPES = {
     'compound':           [TestCompoundFilter],
     'sort':               [TestSortToken],
     'sync':               [TestSyncDispatchAndDoubleMarkerFix, TestSyncCommands],
-    'naming':             [TestNaming],
+    'naming':             [TestPlaceholders, TestNaming],
     'v269':               [TestV269RetroactiveCoverage],
     'version':            [TestVersionAndStamp, TestVersionNamesItsRelease, TestRunViaSymlink],
     'errcodes':           [TestErrCodes],

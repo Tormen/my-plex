@@ -12,7 +12,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **List libraries** (`--list`, `--libraries`) with supported/unsupported status
 - **List media** across all libraries with flexible filtering (by type, language, watch status, labels)
 - **Filter tokens** — intuitive shorthand: `watched:no rating>7 genre` (bare field names add display columns without filtering)
-- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00213) instead of being ignored.
+- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00211) instead of being ignored.
 - **Column hiding** — `-field` removes columns: `my-plex lib1 -file` hides FILEPATH
 - **A filter hides its own column** — `genre:comedy`, `rating>7` (any filter token) filter and hide the column they filter on, whose every cell would repeat the filter; `FILTER_HIDES_COLUMN = False` in `~/.my-plex.conf` shows it instead. `+field:value` always filters AND shows the column (`my-plex lib1 +genre:comedy`), `-field:value` always filters AND hides it, and a bare field (`genre`) still adds the column. DEFAULT_SCOPE's tokens hide nothing
 - **Sort** — `sort:<field>` orders the listing by that field and shows its column: `my-plex type:movie genre:romance genre:comedy unwatched sort:rating` lists by RATING, highest first. A number sorts highest first, text A-Z; `sort:<field>+` sorts lowest first (A-Z) and `sort:<field>-` highest first (Z-A). Rows without the value come last. Without `sort:`, a filter sets the order (`bitrate>` highest bitrate, `unwatched` highest rating, `year>` newest); with no filter, rows are ordered by filepath. `my-plex --help scope` lists the sortable fields.
@@ -73,7 +73,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - `--orphaned --resolve [--try] [--yes]` trashes files (`move_to_trash`) and rmdirs empty dirs, looping until idle so a dir emptied by sidecar trashing is caught in the next pass. JSON log at `~/.my-plex/logs/orphaned_<TS>.json`.
   - Scope-aware: `my-plex MOVIE_LIB --orphaned` narrows the walk to one library. See `my-plex --help orphaned`.
 - **Canonical naming** (`--naming`, v3) — template-driven renames from the `NAMING_RULES` CONF dict (opt-in; empty by default):
-  - Per object type (`MOVIE_FILE` / `MOVIE_DIR` / `EPISODE_FILE` / `SEASON_DIR` / `SERIES_DIR`) a rule defines a `template` of cache-field variables — `'{TITLE.lower.nodiacritic.dots} [{YEAR}]'` — plus optional sed-style `transforms` (regex/replacement pairs with backrefs).
+  - Per object type (`MOVIE_FILE` / `MOVIE_DIR` / `EPISODE_FILE` / `SEASON_DIR` / `SERIES_DIR`) a rule defines a `template` of cache-field variables — `'{{TITLE.lower.nodiacritic.dots}} [{{YEAR}}]'` — plus optional sed-style `transforms` (regex/replacement pairs with backrefs).
   - Modifiers chain with dots, applied left-to-right: `.lower` `.upper` `.dots` `.nodiacritic` `.nopunct` `.alnum` `.pad2`/`.pad3`.
   - Canonical name shape: `<templated base> [user label …] [DPM marker …]<.ext>` — user `[label]` tokens and sidecar-owned DPM markers are preserved (configurable via `preserve_labels` / `preserve_markers` / `preserve_ext`).
   - `--naming [SCOPE]` previews (read-only, KEY-first table); `--naming --resolve [--try] [--yes]` applies — conflicts abort before any rename, sibling files (`.nfo`, `.srt`, …) follow automatically, and the cache is updated in-process. JSON log at `~/.my-plex/logs/naming_<TS>.json`.
@@ -784,8 +784,10 @@ TMDB_API_KEY = 'your-tmdb-token'  # Free: https://www.themoviedb.org/settings/ap
 # Optional: Per-library episode source override
 MISSING_EPISODES_SOURCE = {'lib5': 'fernsehserien.de', 'lib6': 'tvdb'}
 
-# Optional: Episode renumbering filename pattern (for --renumber --fix)
-RENUMBER_NAME_PATTERN = '{S0XE0X} {TITLE}'
+# Optional: Episode renumbering filename pattern (for --renumber --fix).
+# {{NAME}} is filled in here, in every template and in --format; {NAME} and
+# an unknown name are refused, the message naming what to write
+RENUMBER_NAME_PATTERN = '{{S0XE0X}} {{TITLE}}'
 
 # Optional: Duplicate detection — ignore cross-library duplicates
 DUPLICATES_IGNORE_LIBRARY_COMBINATIONS = [['lib2', 'lib3', 'lib4']]
@@ -815,7 +817,7 @@ DISK_PLEX_MAP = {
         'merge': 'newer',  # most recent timestamp wins
         'values': {
             True: {
-                'plex2disk': '[vu@{WATCHED_DATE}]',
+                'plex2disk': '[vu@{{WATCHED_DATE}}]',
                 'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]',
                               r'\[vu\]'],
             },
