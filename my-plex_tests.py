@@ -6410,11 +6410,12 @@ class TestSortNew(unittest.TestCase):
 
     def test_sort_new_nxnn_pattern(self):
         """--sort-new must support NxNN format (e.g., 1x01, 12x05)."""
-        content = self._read_script()
-        sort_start = content.find('def cmd_sort_new(')
-        sort_end = content.find('\ndef ', sort_start + 1)
-        sort_body = content[sort_start:sort_end]
-        self.assertIn('nxnn_match', sort_body)
+        in_name = _main_module()._episode_in_name
+        for name, episode in (('Show.1x01.mkv', 'S01E01'), ('Show - 12x05 - Titel.mkv', 'S12E05')):
+            with self.subTest(name):
+                tag, span = in_name(name)
+                self.assertEqual((tag, str(span)), ('filename', episode))
+        self.assertIsNone(in_name('Show.1920x1080.mkv'))     # a picture's size
 
     def test_sort_new_absolute_numbering(self):
         """--sort-new must support absolute numbering (e.g., 101 → S01E01)."""
@@ -6445,6 +6446,234 @@ class TestSortNew(unittest.TestCase):
         sort_body = content[sort_start:sort_end]
         self.assertIn('bare_num_match', sort_body)
         self.assertIn('[leading-num]', sort_body)
+
+
+class TestAssignEpisodes(unittest.TestCase):
+    """The one rule for a broadcast's episode: --sort-new and --get-episode-infos
+    both ask assign_episodes, so both give the same number."""
+
+    @staticmethod
+    def rows() -> list[dict[str, Any]]:
+        """A complete list of seasons 15 to 27: two episodes on 2013-08-26, one
+        on 2017-01-23, season 26 up to E37, and ten specials."""
+        found: list[tuple[int, int, str, str]] = [
+            (15, 1, '2013-08-26', 'Folge 1095'), (15, 2, '2013-08-26', 'Folge 1096'),
+            (18, 41, '2017-01-23', 'Folge 1291'), (26, 37, '2025-01-06', 'Folge 1700')]
+        found += [(season, 3, f'{1998 + season}-09-07', '') for season in range(15, 28)]
+        found += [(0, n, f'2014-02-{n:02d}', '') for n in range(1, 11)]
+        return [{'season': s, 'episode': e, 'date': day, 'title': title, 'original_title': ''}
+                for s, e, day, title in sorted(found)]
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.held = [self._file('S26E551', '2020-01-20')]
+
+    def _file(self, episodes: str, day: str = '') -> Any:
+        return self.mp.HeldFile(f'/lib/{episodes}.mkv', tuple(self._span(episodes).numbers()), day, '')
+
+    def _span(self, text: str) -> Any:
+        span = self.mp._parse_episode_span(text)
+        self.assertIsNotNone(span, text)
+        return span
+
+    def _ask(self, *lines: str, rows: list[dict[str, Any]] | None = None, held: list[Any] | None = None) -> list[str]:
+        """The answers to request LINES ('key day reserved season confirmed', the
+        last ones may be left out), each as 'state episodes folge'."""
+        text = '\n'.join('\t'.join([*line.split(), '-', '-', '-', '-'][:5]) for line in lines)
+        reply = self.mp.assign_episodes(self.rows() if rows is None else rows, self.held if held is None else held,
+                                        self.mp._parse_episode_requests(text))
+        self.assertEqual([answer.key for answer in reply.answers], [line.split()[0] for line in lines])
+        for answer in reply.answers:
+            self.assertEqual(bool(answer.why), answer.state in ('ambiguous', 'unavailable'), answer)
+        return [' '.join(filter(None, (answer.state, ','.join(map(str, answer.spans)), answer.folge)))
+                for answer in reply.answers]
+
+    def test_the_list_s_own_number_a_double_and_the_next(self):
+        """2017-01-23 is S18E41, 2013-08-26 has S15E01-E02 (which of the two, or
+        both, only a person knows), 2020-01-27 no list knows."""
+        self.assertEqual(self._ask('a 2017-01-23', 'b 2013-08-26', 'c 2020-01-27'),
+                         ['list S18E41 1291', 'ambiguous S15E01-E02 1095+1096', 'next S26E552'])
+        self.assertEqual(self._ask('b 2013-08-26 - - S15E01-E02'), ['list S15E01-E02 1095+1096'])
+
+    def test_the_day_before_is_never_taken(self):
+        self.assertEqual(self._ask('a 2017-01-24', 'b 2017-01-22'), ['next S26E553', 'next S26E552'])
+
+    def test_numbers_are_given_by_day_then_key(self):
+        """Two on one day no list has: two numbers in a row, 310/2 before 310/10;
+        a second run that hands them in again changes none."""
+        asked = ('310/10 2020-01-27', '310/2 2020-01-27', '9 2020-01-26')
+        self.assertEqual(self._ask(*asked), ['next S26E554', 'next S26E553', 'next S26E552'])
+        again = [f'{line} {number}' for line, number in zip(asked, ('S26E554', 'S26E553', 'S26E552'), strict=True)]
+        self.assertEqual(self._ask(*reversed(again)), ['next S26E552', 'next S26E553', 'next S26E554'])
+
+    def test_a_reserved_number_is_nobody_else_s(self):
+        """E551 is held and E552 reserved: the others get E553 and E554, though
+        their days are earlier."""
+        self.assertEqual(self._ask('x 2020-02-03 S26E552', 'a 2020-01-27', 'b 2020-01-28'),
+                         ['next S26E552', 'next S26E553', 'next S26E554'])
+
+    def test_a_reserved_number_gives_way(self):
+        """To the list's own number for the day, and to a file that has it --
+        unless that file is of the same day, the broadcast itself."""
+        self.assertEqual(self._ask('a 2017-01-23 S26E552'), ['list S18E41 1291'])
+        self.assertEqual(self._ask('a 2020-01-27 S26E551'), ['next S26E552'])
+        self.assertEqual(self._ask('a 2020-01-20 S26E551'), ['next S26E551'])
+        self.assertEqual(self._ask('a 2020-01-27 S18E41'), ['next S26E552'])
+
+    def test_the_season_is_named_when_none_or_several_go_on(self):
+        several = [*self.held, self._file('S20E300', '2019-01-07')]
+        for held in ([], several):
+            with self.subTest(held=len(held)):
+                self.assertEqual(self._ask('a 2020-01-27', held=held), ['unavailable'])
+        self.assertEqual(self._ask('a 2020-01-27 - S20', held=several), ['next S20E301'])
+        self.assertEqual(self._ask('a 2020-01-27 - S20', held=[]), ['next S20E04'])
+
+    def test_neither_the_specials_nor_the_list_s_last_season_goes_on(self):
+        self.assertEqual(self._ask('a 2020-01-27 - S27', 'b 2020-01-27 - S0'), ['unavailable', 'unavailable'])
+        held = [*self.held, self._file('S00E80', '2020-05-01'), self._file('S27E99')]
+        self.assertEqual(self._ask('a 2020-01-27', held=held), ['next S26E552'])
+
+    def test_a_list_that_is_not_complete_proves_nothing(self):
+        """A day it does not name may be one it lacks: no number, until a person
+        says the list is complete."""
+        rows = self.rows()
+        lists = {'no list': [], 'specials only': [row for row in rows if not row['season']],
+                 'an episode without a day': [{**row, 'date': ''} if row['season'] == 20 else row for row in rows],
+                 'a season missing': [row for row in rows if row['season'] != 20]}
+        for name, guide in lists.items():
+            with self.subTest(name):
+                self.assertEqual(self._ask('a 2020-01-27 - S26', rows=guide), ['unavailable'])
+        self.assertEqual(self._ask('a 2020-01-27 - - guide-yes', rows=lists['a season missing']), ['next S26E552'])
+        self.assertEqual(self._ask('a 2017-01-23', rows=lists['a season missing']), ['list S18E41 1291'])
+
+    def test_a_broadcast_past_the_list_s_days_says_the_list_is_not_complete(self):
+        self.assertEqual(self._ask('a 2025-12-01', 'b 2020-01-27'), ['unavailable', 'unavailable'])
+        self.assertEqual(self._ask('b 2020-01-27', held=[*self.held, self._file('S27E40', '2025-12-01')]), ['unavailable'])
+
+    def test_a_broadcast_without_a_day_comes_last(self):
+        self.assertEqual(self._ask('a', 'b 2020-01-27'), ['next S26E553', 'next S26E552'])
+
+    def test_a_request_line_that_is_not_one_is_refused(self):
+        """A key twice would make two answers one; a day like 2020-02-30 would
+        be missed in every list and get a number."""
+        for text in ('a\t2020-01-27\t-\t-', 'a\t2020-02-30\t-\t-\t-', 'a\t27.01.2020\t-\t-\t-', '-\t-\t-\t-\t-',
+                     'a\t-\tS26\t-\t-', 'a\t-\t-\t26\t-', 'a\t-\t-\t-\tyes', 'a\t-\t-\t-\tS01E05-E02',
+                     'a\t-\t-\t-\t-\na\t-\t-\t-\t-'):
+            with self.subTest(text), contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
+                self.mp._parse_episode_requests(text)
+            self.assertIn(f"line {text.count(chr(10)) + 1} on stdin", said.getvalue())
+
+
+class TestGetEpisodeInfos(unittest.TestCase):
+    """`my-plex --get-episode-infos SERIES`, as another program runs it."""
+
+    ODD_NAME = 'Une "Serie" $(touch ran) | > AND (x): `y` \'z\' *'
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='my-plex-episodes-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.series = os.path.join(self.dir, 'series')
+        self.tsv = os.path.join(self.series, 'episodes.tsv')
+        os.makedirs(os.path.join(self.series, 's26'))
+        self._write('episodes.tsv', '# source: tmdb\n# updated: 2020-01-02\nseason\tepisode\tdate\ttitle\toriginal_title\n'
+                    + ''.join('{season}\t{episode}\t{date}\t{title}\t\n'.format(**row) for row in TestAssignEpisodes.rows()))
+        self._write('s26/s26e551.serie_20.01.20_20-15_ard_90.mkv', 'video')
+        self._write('s26/s26e900.serie.mkv', '')     # a placeholder: no number of its own
+        self._write('s26/s26e700.serie.txt', 'no video')
+        self.conf = _fixture_library(self.dir)
+        with open(self.conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = 'plex-server'\n")
+        self._in_cache(file=self.series, title=self.ODD_NAME, originalTitle='Émission Größe')
+
+    def _write(self, name: str, text: str) -> None:
+        with open(os.path.join(self.series, name), 'w') as f:
+            f.write(text)
+
+    def _in_cache(self, **changed: str) -> None:
+        cache_file = os.path.join(self.dir, 'cache.pkl')
+        with open(cache_file, 'rb') as f:
+            cache = pickle.load(f)
+        cache['obj_by_id']['Series:10'].update(changed)
+        with open(cache_file, 'wb') as f:
+            pickle.dump(cache, f)
+
+    def _state(self) -> dict[str, tuple[int, bytes]]:
+        """Every file of the series and the cache: its time and content"""
+        state: dict[str, tuple[int, bytes]] = {}
+        for folder, _, names in os.walk(self.series):
+            for path in (os.path.join(folder, name) for name in names):
+                with open(path, 'rb') as f:
+                    state[path] = os.stat(path).st_mtime_ns, f.read()
+        with open(os.path.join(self.dir, 'cache.pkl'), 'rb') as f:
+            state['cache'] = 0, f.read()
+        return state
+
+    def _run(self, name: str, requests: bytes = b'') -> 'subprocess.CompletedProcess[str]':
+        """The command as another program starts it.  It may start no ssh, reach
+        no web (its proxy is a port nobody listens on) and change no file."""
+        log, before = os.path.join(self.dir, 'ssh.log'), self._state()
+        env = dict(_fake_ssh_env(log=log), http_proxy='http://127.0.0.1:9', https_proxy='http://127.0.0.1:9')
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', self.conf, '--get-episode-infos', name],
+                           input=requests, capture_output=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
+        self.assertEqual(self._state(), before)
+        self.assertFalse(os.path.exists(log), 'ssh was started')
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'ran')), 'the name ran as a command')
+        return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode(), r.stderr.decode())
+
+    def test_the_whole_reply(self):
+        """Every line of it, for a name full of what a shell and the filter
+        language read as theirs."""
+        r = self._run(self.ODD_NAME, b'310/02\t2017-01-23\t-\t-\t-\n310/03\t2013-08-26\t-\t-\t-\n'
+                                     b'311/01\t2020-01-27\t-\t-\t-\n311/02\t2020-01-27\t-\t-\t-\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = TestAssignEpisodes.rows()
+        self.assertEqual(r.stdout.splitlines(), [
+            f'# guide \tcomplete\t{self.tsv}\t-',
+            *(f"{row['date']}\tS{row['season']:02d}E{row['episode']:02d}\t{row['title'] or '-'}\t-" for row in rows),
+            *(f'-\tS01E{n:02d}\tEpisode {n}\t/lib/library_fr/Une Serie/S01/une.serie.s01e{n:02d}.mkv' for n in (1, 2)),
+            f"2020-01-20\tS26E551\t-\t{self.series}/s26/s26e551.serie_20.01.20_20-15_ard_90.mkv",
+            '# result \t310/02\tlist\tS18E41\t1291',
+            '# result \t310/03\tambiguous\tS15E01-E02\t1095+1096',
+            '# result \t311/01\tnext\tS26E552\t-',
+            '# result \t311/02\tnext\tS26E553\t-',
+            f'# end \t{len(rows) + 3}\t{self.ODD_NAME}'])
+        self.assertIn('310/03: ambiguous: the list has S15E01-E02 on 2013-08-26', r.stderr)
+
+    def test_a_series_is_found_by_any_way_of_writing_its_title(self):
+        """And nothing asked is no error: the episodes alone."""
+        for name in ('emission groesse', 'Émission Größe [de] (2020)', 'Series:10'):
+            with self.subTest(name):
+                r = self._run(name)
+                self.assertEqual((r.returncode, r.stdout.splitlines()[-1].split('\t')[2]), (0, name), r.stderr)
+                self.assertNotIn('# result', r.stdout)
+
+    def test_a_failure_prints_no_reply(self):
+        """A program that reads the reply must never take half of one, or that
+        of another series, for the answer."""
+        def fails(code: str, name: str = 'Series:10', requests: bytes = b'a\t2020-01-27\t-\t-\t-\n') -> None:
+            with self.subTest(code):
+                r = self._run(name, requests)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stdout, '')
+                self.assertIn(f'ERROR {code}', r.stderr)
+        fails('00168', 'Une')
+        fails('00170', requests=b'a\t2020-01-27\n')
+        fails('00252', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        if os.geteuid():     # root reads any folder
+            os.chmod(os.path.join(self.series, 's26'), 0)
+            try:
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', self.conf, '--get-episode-infos', 'Series:10'],
+                                   input='', capture_output=True, text=True, timeout=E2E_TIMEOUT,
+                                   env=_fake_ssh_env(), cwd=self.dir)
+            finally:
+                os.chmod(os.path.join(self.series, 's26'), 0o755)
+            self.assertEqual((r.returncode != 0, r.stdout), (True, ''))
+            self.assertIn('ERROR 00173', r.stderr)
+        self._write('episodes.tsv', '# source: fernsehserien.de\n# slug: andere-serie\n# series_title: Andere Serie\n'
+                    'season\tepisode\tdate\ttitle\toriginal_title\n26\t1\t2020-01-27\tFolge 1\t\n')
+        fails('00172')
+        self._in_cache(file=os.path.join(self.dir, 'not mounted'))
+        fails('00171')
 
 
 class TestMissingOffline(unittest.TestCase):
@@ -8515,7 +8744,15 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
 
 class TestSortNewDatePrecedence(unittest.TestCase):
     """cmd_sort_new must resolve dated TVOON files against episodes.tsv before
-    applying non-dated numeric heuristics (1c/1d/1e) or standalone specials."""
+    applying non-dated numeric heuristics (1c/1d/1e) or standalone specials, and
+    give a file the number --get-episode-infos gives its broadcast."""
+
+    NEXT = 'Show_20.01.27_20-15_ard_90_TVOON_DE.mp4'
+    LISTED = 'Show_17.01.23_20-15_ard_90_TVOON_DE.mp4'
+    DOUBLE = 'Show_13.08.26_20-15_ard_90_TVOON_DE.mp4'
+    REPEAT = 'Show_17.01.24_02-15_ard_90_TVOON_DE.mp4'
+    TWIN = 'Show_20.01.20_23-15_ard_90_TVOON_DE.mp4'
+    NAMED = 'Show.S15E01-E02.mp4'
 
     def setUp(self):
         self.mp = _main_module()
@@ -8918,6 +9155,56 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         self.assertNotIn('owed a Plex scan', err2)
         with open(owed_file) as f:
             self.assertEqual(f.read(), '')
+
+    def _sort(self, files: list[str], dry_run: bool = True) -> str:
+        """--sort-new over FILES, not empty as the fixture's are, beside a held S26E551.
+        What the server would run runs here, in a shell: no ssh is started."""
+        from unittest import mock
+        self._setup_sort_new_fixture(TestAssignEpisodes.rows(), files)
+        self.folder: str = self.mp.PLEX_Media.OBJ_BY_ID['Series:3295']['file']
+        os.makedirs(os.path.join(self.folder, 's26'))
+        for name in ['s26/S26E551.show_20.01.20_20-15_ard_90.mkv', *(f's0x/{file}' for file in files)]:
+            with open(os.path.join(self.folder, name), 'w') as f:
+                f.write(name)
+        self.mp.OFFLINE = True
+        buf = io.StringIO()
+        with mock.patch.object(self.mp, '_sort_new_movies'), mock.patch.object(self.mp, '_write_resolve_log'), \
+             mock.patch.object(self.mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
+             contextlib.redirect_stdout(buf):
+            cmd_sort_new(mock.MagicMock(redo=False, yes=False, force=False), dry_run=dry_run, target='Series:3295')
+        return buf.getvalue()
+
+    def test_same_number_as_the_command(self):
+        out = self._sort([self.LISTED, self.NEXT, self.DOUBLE])
+        self.assertIn(f'[tsv] 2017-01-23 -> S18E41: {self.LISTED}', out)
+        self.assertIn(f'[next] 2020-01-27 -> S26E552: {self.NEXT}', out)
+        self.assertIn(f'[skip] {self.DOUBLE}\n           the list has S15E01-E02 on 2013-08-26\n', out)
+        reply = io.StringIO()
+        with contextlib.redirect_stdout(reply), contextlib.redirect_stderr(io.StringIO()):
+            self.mp.cmd_get_episode_infos('Series:3295', 'a\t2017-01-23\t-\t-\t-\nb\t2020-01-27\t-\t-\t-\nc\t2013-08-26\t-\t-\t-\n')
+        self.assertEqual([line.split('\t')[2:4] for line in reply.getvalue().splitlines() if line.startswith('# result')],
+                         [['list', 'S18E41'], ['next', 'S26E552'], ['ambiguous', 'S15E01-E02']])
+
+    def test_what_may_be_a_repeat_gets_no_number(self):
+        """The night after a listed day it took that day's number, unsaid; the
+        day of a file already there would now get a second number."""
+        out = self._sort([self.REPEAT, self.TWIN])
+        self.assertIn(f'[skip] {self.REPEAT}\n           2017-01-24 is not in the episode list;'
+                      ' it may repeat S18E41 of 2017-01-23', out)
+        self.assertIn(f'[skip] {self.TWIN}\n           2020-01-20 is not in the episode list;'
+                      ' it may repeat S26E551.show_20.01.20_20-15_ard_90.mkv', out)
+        self.assertNotIn('S26E552', out)
+
+    def test_the_files_get_their_names(self):
+        """A number in a name is nobody else's, and both of a double are kept."""
+        self._sort([self.NEXT, self.NAMED, 'Show.S26E552.mp4'], dry_run=False)
+        found: dict[str, str] = {}
+        for folder, _, names in os.walk(self.folder):
+            for path in (os.path.join(folder, name) for name in names if name.endswith('.mp4')):
+                with open(path) as f:     # each holds the name it came with
+                    found[os.path.relpath(path, self.folder).split(' ')[0]] = f.read()
+        self.assertEqual(found, {'s15/S15E01-E02': f's0x/{self.NAMED}', 's26/S26E552': 's0x/Show.S26E552.mp4',
+                                 's26/S26E553': f's0x/{self.NEXT}'})
 
 
 class TestUncataloguedFilepathInfo(unittest.TestCase):
@@ -13029,7 +13316,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00241; Plex says unwatched, whoever wrote the marker."""
+        00248; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -13076,7 +13363,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00241; the movie is watched in Plex and has no marker."""
+        00248; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -13333,7 +13620,7 @@ class TestSyncCommands(unittest.TestCase):
             with self.subTest(argv=argv):
                 r = self._run_tool(*argv, '--dry-run', '--force')
                 self.assertEqual(r.returncode, 1)
-                self.assertRegex(r.stderr, 'ERROR 002(16|25)')
+                self.assertIn('--force cannot be used with --sync / --plex-disk-sync', r.stderr)
                 self.assertIn('my-plex --plex2disk --force', r.stderr)
                 self.assertIn('my-plex --disk2plex --force', r.stderr)
                 r = self._run_tool(*argv, '--dry-run')
@@ -15913,8 +16200,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00243'), (('--naming', 'library_fr', '--rename-list', path), '00221'),
-                           (('--naming', '--revert', '--rename-list', path), '00221')):
+        for argv, code in ((('--rename-list', path), '00250'), (('--naming', 'library_fr', '--rename-list', path), '00228'),
+                           (('--naming', '--revert', '--rename-list', path), '00228')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -16966,12 +17253,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00241."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00248."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00241', r.stderr)
+                self.assertNotIn('00248', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -16979,7 +17266,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00241', r.stderr)
+                    self.assertIn('ERROR 00248', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -18785,8 +19072,8 @@ class TestReadingTheCacheTakesNoLock(unittest.TestCase):
     """A read-only command reads cache.pkl without the cache lock: every
     write of cache.pkl is a temp file and a rename, so a reader never sees a
     torn file.  The real case (2026-12-02): 'my-plex Episode:115860 --info' in
-    a session that cannot write ~/.my-plex stopped with ERROR 00227 (a bug
-    report, PermissionError on cache.lock) instead of showing the item."""
+    a session that cannot write ~/.my-plex stopped with a bug
+    report (PermissionError on cache.lock) instead of showing the item."""
 
     def _read_only_setup(self, d: str) -> tuple[str, dict[str, str]]:
         cache_dir = os.path.join(d, 'cache')
@@ -25431,8 +25718,8 @@ class TestReencodeResolve(unittest.TestCase):
         """The 2026-12-02 01:00 run on ada: the cache still had the episode
         under 's03 [reencode]/', which the run the night before had renamed
         to 's03/'; Plex's updated_at for the library was past the cache's
-        plexUpdatedAt.  Planned from that cache, the file failed with
-        ERROR 00171.  The refresh before the plan brings the current path."""
+        plexUpdatedAt.  Planned from that cache, the file failed as
+        "not there".  The refresh before the plan brings the current path."""
         m = self.m
         old = self.put('Show/s03 [reencode]/Show S03E01.mkv')
         self.cache('Episode:1', old)
@@ -25724,7 +26011,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00184', errs)
+        self.assertIn('ERROR 00190', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -27246,7 +27533,7 @@ _UNITTEST_SCOPES = {
                    TestExcessVersions, TestExcessVersionsMainParser,
                    TestVersionStringCollision, TestDuplicatesScope],
     'episodes':   [TestEpisodesTSV, TestEpisodesTsvReplaced, TestDateExtraction, TestSpecialDetection,
-                   TestMissingEpisodes, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
+                   TestMissingEpisodes, TestAssignEpisodes, TestGetEpisodeInfos, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,

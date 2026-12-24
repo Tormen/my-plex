@@ -459,6 +459,7 @@ _my-plex() {
             'config:Configuration file'
             'disk2plex:Sync disk markers to Plex'
             'duplicates:Duplicate detection'
+            'get-episode-infos:Which episode a broadcast is'
             'info:System and item info'
             'labels:Label management'
             'list:List and filter media'
@@ -600,6 +601,7 @@ _my-plex() {
         '(--bad-structure --nested-media)'{--bad-structure,--nested-media}'[Media files nested too deeply on disk (Movie ≤1 dir below library root, Episode ≤2). Optional SCOPE.]'
         '--unsorted[Series with episodes not in season subdirs]'
         '--missing[Missing episodes — scraped data vs Plex cache]'
+        '--get-episode-infos[Which episode each broadcast of a series is, for another program]:series:'
         '--renumber[Episodes with incorrect S0xE0x in filename]'
         '--plex[With --renumber: show Plex metadata numbering issues]'
         '--fix[With --renumber/--unsorted: apply changes (respects --try)]'
@@ -746,6 +748,7 @@ from datetime import datetime, timedelta
 from functools import reduce
 from pprint import pformat
 import threading
+import unicodedata
 
 # ---------------------------------------------------------------------------
 # The cache's records, as the cache builders write them: one MediaRecord per
@@ -4109,6 +4112,7 @@ PROBLEM DETECTION:
   SERIES ONLY:
   --unsorted [SCOPE]       Series with episodes not in season subdirs
   --missing [SERIES]       Missing episodes — scraped data vs Plex cache
+  --get-episode-infos SERIES  Which episode each broadcast is, for another program
   --renumber [SCOPE]       Episodes with incorrect S0xE0x in filename
     --plex                 Show Plex metadata numbering issues instead
     --fix [--try]          Rename (or dry-run) files to correct numbering
@@ -4297,7 +4301,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
     global GLOBAL_CMD_PARSER, FORCE_CACHE_UPDATE
     if DBG: print( f"{DBGPFX}len(sys.argv)={len(sys.argv)}." )
     # Don't show help if --update-cache, --verify-cache, or --info is provided (allow standalone commands)
-    has_standalone_cmd = FORCE_CACHE_UPDATE or args.verify_cache or safe_getattr(args, 'info', None) is not None or safe_getattr(args, 'missing', None) is not None or safe_getattr(args, 'unmatched', None) is not None or safe_getattr(args, 'unsorted', None) is not None or safe_getattr(args, 'mismatched', None) is not None or safe_getattr(args, 'junk', None) is not None or safe_getattr(args, 'naming', None) is not None or safe_getattr(args, 'episode_numbering_issues', None) is not None or safe_getattr(args, 'reencode', None) is not None or safe_getattr(args, 'renumber', None) is not None or safe_getattr(args, 'broken', None) is not None or safe_getattr(args, 'problems', None) is not None or safe_getattr(args, 'sort_new', False) or safe_getattr(args, 'rename', None) is not None or safe_getattr(args, 'plex2disk', None) is not None or safe_getattr(args, 'disk2plex', None) is not None or safe_getattr(args, 'plex_disk_sync', None) is not None or safe_getattr(args, 'sync', None) is not None or safe_getattr(args, 'map_to_filename', None) is not None or safe_getattr(args, 'map_from_filename', None) is not None or safe_getattr(args, 'remux', None) is not None or safe_getattr(args, 'mv', None) is not None or safe_getattr(args, 'unrecognized', None) is not None or safe_getattr(args, 'multi_movie_folder', None) is not None or safe_getattr(args, 'misplaced', None) is not None or safe_getattr(args, 'uncollected', None) is not None or safe_getattr(args, 'renumber_title_mismatch', None) is not None or safe_getattr(args, 'library_language_mismatch', None) is not None or safe_getattr(args, 'bad_structure', None) is not None or any(safe_getattr(args, _pf.lstrip('-').replace('-', '_'), False) for _pf in PIPELINES)
+    has_standalone_cmd = FORCE_CACHE_UPDATE or args.verify_cache or safe_getattr(args, 'get_episode_infos', None) is not None or safe_getattr(args, 'info', None) is not None or safe_getattr(args, 'missing', None) is not None or safe_getattr(args, 'unmatched', None) is not None or safe_getattr(args, 'unsorted', None) is not None or safe_getattr(args, 'mismatched', None) is not None or safe_getattr(args, 'junk', None) is not None or safe_getattr(args, 'naming', None) is not None or safe_getattr(args, 'episode_numbering_issues', None) is not None or safe_getattr(args, 'reencode', None) is not None or safe_getattr(args, 'renumber', None) is not None or safe_getattr(args, 'broken', None) is not None or safe_getattr(args, 'problems', None) is not None or safe_getattr(args, 'sort_new', False) or safe_getattr(args, 'rename', None) is not None or safe_getattr(args, 'plex2disk', None) is not None or safe_getattr(args, 'disk2plex', None) is not None or safe_getattr(args, 'plex_disk_sync', None) is not None or safe_getattr(args, 'sync', None) is not None or safe_getattr(args, 'map_to_filename', None) is not None or safe_getattr(args, 'map_from_filename', None) is not None or safe_getattr(args, 'remux', None) is not None or safe_getattr(args, 'mv', None) is not None or safe_getattr(args, 'unrecognized', None) is not None or safe_getattr(args, 'multi_movie_folder', None) is not None or safe_getattr(args, 'misplaced', None) is not None or safe_getattr(args, 'uncollected', None) is not None or safe_getattr(args, 'renumber_title_mismatch', None) is not None or safe_getattr(args, 'library_language_mismatch', None) is not None or safe_getattr(args, 'bad_structure', None) is not None or any(safe_getattr(args, _pf.lstrip('-').replace('-', '_'), False) for _pf in PIPELINES)
     # If argparse consumed a --flag=value as --help's nargs='?' value (e.g. --list=watched=no
     # from filter token normalization), reset to 'default' and put it back in remaining_args
     if args.help and args.help not in (None, 'default') and '=' in args.help and args.help.startswith('--'):
@@ -4372,6 +4376,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  SERIES ONLY:")
             print("  --unsorted [SCOPE]       Series with episodes not in season subdirs")
             print("  --missing [SERIES]       Missing episodes")
+            print("  --get-episode-infos SERIES  Which episode each broadcast is, for another program")
             print("  --renumber [SCOPE]       Episodes with incorrect S0xE0x in filename")
             print()
             print("MEDIA MANAGEMENT:")
@@ -6645,7 +6650,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       → use season/episode directly, move to s##/ directory.")
             print("    2. Otherwise extract air date from filename (TVOON: YY.MM.DD_HH-MM_):")
             print("       → look up date in episodes.tsv → get season + episode number.")
-            print("       → also try previous day (for rebroadcasts after midnight).")
+            print("       → a date with two episodes: skipped, put the one it is in its name.")
+            print("       → a date not in the list: the episode after the last one, listed or held,")
+            print("         when the list is complete and one finished season goes on past it;")
+            print("         else skipped.  So is a file that may repeat the day before's episode.")
+            print("       my-plex --help get-episode-infos has the whole rule.")
             print("    3. Rename to 'S##E## - original_filename' and move to s##/ directory.")
             print("    Sidecars (.nfo / .srt / artwork) follow the renamed video.")
             print()
@@ -7683,6 +7692,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --list, --info              read     -       -         -")
             print("  --broken, --problems        read     -       -         -")
             print("  --missing, --mismatched     read     -       -         -")
+            print("  --get-episode-infos         read     -       -         -")
             print("  --reencode, --renumber      read     -       -         -")
             print("  --unsorted, --unmatched     read     -       -         -")
             print("  --duplicates                read     -       -         -")
@@ -7705,6 +7715,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("--missing also reads each series' episodes.tsv. Without -O it fetches that")
             print("list from the web when it is missing, older than 24 hours or from another")
             print("source; with -O it answers from the list on disk and says when that is old.")
+            print("--get-episode-infos reads that list and the series' folder on this machine, and")
+            print("never the web.")
             print()
             print("With -O / --offline, any command that needs SSH, DB, or API will fail")
             print("with a clear error message.")
@@ -8003,6 +8015,63 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex --unsorted --fix --yes          # Sort all without asking")
             print("  my-plex ID:4167 --rm --yes              # Trash files without confirmation")
             print("  my-plex --add-label foreign lib6 --yes  # Label all without asking")
+            print()
+            print("=" * 76)
+            sys.exit(0)
+
+        case 'get-episode-infos' | 'get_episode_infos':
+            print()
+            print("=" * 76)
+            print("GET-EPISODE-INFOS HELP")
+            print("=" * 76)
+            print()
+            print("Usage: my-plex --get-episode-infos <SERIES> [< REQUESTS]")
+            print()
+            print("Says which episode each broadcast of a series is, for another program to read:")
+            print("a program that records or copies broadcasts asks here instead of keeping a")
+            print("second rule.  --sort-new numbers its files by the same rule.  Reads the cache,")
+            print("the series' episodes.tsv and its folder; writes nothing, asks no website.")
+            print()
+            print("  <SERIES>   its title or original title in Plex, or its key (Series:12345).")
+            print("             Letter case, umlauts (ae for ä), punctuation, a [...] and a (year)")
+            print("             at the end make no difference.  Never a filter.")
+            print()
+            print("REQUESTS, on standard input -- a line each, a tab between the columns, - for")
+            print("unknown.  Without any, only the episodes are printed:")
+            print("  key        names the broadcast in the answer")
+            print("  date       the day it was broadcast, YYYY-MM-DD")
+            print("  reserved   the episode an earlier answer gave it: kept while it is free")
+            print("  season     the season its series goes on in, S12")
+            print("  confirmed  the episode a person settled (S18E41, S15E01-E02): it stands")
+            print("             guide-yes: the episode list is complete, whatever is said below")
+            print()
+            print("THE RULE, the first that fits:")
+            print("  1. confirmed.")
+            print("  2. The episode list's own number for that very day; two entries on the day")
+            print("     are 'ambiguous'.  The day before is never taken instead.")
+            print("  3. reserved, while no other broadcast has it.")
+            print("  4. The one after the last: past every episode listed, held or reserved in")
+            print("     the season the series goes on in, by day.  That season is the one finished")
+            print("     season (the list has a later one) whose files run past the list's last")
+            print("     number; with none or several, 'season' must name it.  Never season 0, nor")
+            print("     the list's last season.")
+            print("  Rule 4 takes a complete list.  It is partial when it holds specials only, an")
+            print("  episode has no date, a whole season is missing between two others, or a")
+            print("  broadcast -- asked for or held -- lies outside the days it covers.")
+            print()
+            print("OUTPUT, a tab between the columns, - for unknown:")
+            print("  # guide    complete, partial or missing; the list's path; its title")
+            print("  date       with episode, title and file: each entry of the list, then each")
+            print("             video file held")
+            print("  # result   key; list, next, ambiguous or unavailable; the episode; its")
+            print("             running number (1095+1096 for two)")
+            print("  # end      how many episode lines were printed; the series, as asked for")
+            print("What keeps a broadcast from an episode is said on standard error, a line each.")
+            print("What cannot be read (no such series, two that fit, its disk not mounted, the")
+            print("list of another series) is an ERROR, and nothing is printed before it.")
+            print()
+            print("Example:")
+            print("  printf '1/01\\t2026-03-02\\t-\\t-\\t-\\n' | my-plex --get-episode-infos Tagesschau")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -11359,7 +11428,6 @@ def flush_to_disk(path: str) -> None:
 def differ_only_in_case(name: str, other: str) -> bool:
     """Whether two file names are one name on a Mac's disk, which ignores
     upper and lower case and how an accent is encoded."""
-    import unicodedata
     return unicodedata.normalize('NFC', name).casefold() == unicodedata.normalize('NFC', other).casefold()
 
 
@@ -13904,7 +13972,6 @@ _NAMING_DIACRITIC_MAP = {
 
 def _naming_strip_diacritics(value: str) -> str:
     """ä→a ö→o é→e … via NFKD; ß→ss œ→oe æ→ae ø→o ł→l via explicit map."""
-    import unicodedata
     value = ''.join(_NAMING_DIACRITIC_MAP.get(character, character) for character in value)
     decomposed = unicodedata.normalize('NFKD', value)
     return ''.join(character for character in decomposed
@@ -29051,7 +29118,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return f"S{season:0{s_pad}d}E{ep_num:0{e_pad}d}"
 
     @staticmethod
-    def _build_sxex_filename(season: int, ep_num: int, original_filename: str, s_pad: int = 2, e_pad: int = 2) -> str:
+    def _build_sxex_filename(season: int, ep_num: int, original_filename: str, s_pad: int = 2, e_pad: int = 2,
+                             last: int | None = None) -> str:
         """Build a filename with S0XE0X prefix prepended to the original filename.
 
         Used by --sort-new to prepend episode numbering to unsorted files.
@@ -29062,11 +29130,14 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             original_filename: Original filename (basename, with extension)
             s_pad: Minimum width for season number (default 2)
             e_pad: Minimum width for episode number (default 2)
+            last: The last episode in the file, when it holds several
 
         Returns:
-            String like "S01E02 - original_file.mkv"
+            String like "S01E02 - original_file.mkv", "S01E02-E03 - original_file.mkv"
         """
         prefix = PLEX_Media._build_sxex_prefix(season, ep_num, s_pad, e_pad)
+        if last is not None and last > ep_num:
+            prefix += f"-E{last:0{e_pad}d}"
         return f"{prefix} - {original_filename}"
 
     @staticmethod
@@ -36932,7 +37003,6 @@ class _PageOfAnotherSeries(Exception):
 def _fernsehserien_slug(title: str) -> str:
     """A title as the site writes it in its addresses:
     "Wer weiß denn sowas?" -> "wer-weiss-denn-sowas"."""
-    import unicodedata
     slug = unicodedata.normalize('NFC', title).lower()
     for old, new in [('ä', 'ae'), ('ö', 'oe'), ('ü', 'ue'), ('ß', 'ss'), ('&', 'und'),
                      ('é', 'e'), ('è', 'e'), ('ê', 'e'), ('à', 'a'), ('ô', 'o'),
@@ -37487,6 +37557,443 @@ def missing_series_refs(tokens: list[str]) -> list[str]:
     return refs or [' '.join(tokens)]
 
 
+# ---------------------------------------------------------------------------
+# Which episode a broadcast is: one rule, for --sort-new and --get-episode-infos
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class EpisodeSpan:
+    """One episode, or the episodes in a row that one file holds."""
+    season: int
+    first: int
+    last: int
+
+    def __post_init__(self) -> None:
+        if self.season < 0 or self.first < 0 or self.last < self.first:
+            raise ValueError(f"no episode: S{self.season}E{self.first}-E{self.last}")
+
+    def __str__(self) -> str:
+        """S18E41, or S15E01-E02"""
+        more = f"-E{self.last:02d}" if self.last > self.first else ''
+        return f"S{self.season:02d}E{self.first:02d}{more}"
+
+    def numbers(self) -> list[tuple[int, int]]:
+        """(season, episode) of each"""
+        return [(self.season, episode) for episode in range(self.first, self.last + 1)]
+
+
+@dataclass(frozen=True)
+class EpisodeRequest:
+    """A broadcast whose episode is asked for.
+
+    KEY names it in the answer; DATE is its day, YYYY-MM-DD, '' when unknown.
+    RESERVED is the episode an earlier answer gave it, CONFIRMED the one a
+    person settled, SEASON the season a person says its series goes on in.
+    GUIDE_YES: a person says the episode list is complete all the same."""
+    key: str
+    date: str
+    reserved: EpisodeSpan | None = None
+    season: int | None = None
+    confirmed: EpisodeSpan | None = None
+    guide_yes: bool = False
+
+
+@dataclass(frozen=True)
+class HeldFile:
+    """A video file of a series: the (season, episode) pairs it holds, by its
+    name and by Plex, and the day in its name ('' without one)."""
+    path: str
+    numbers: tuple[tuple[int, int], ...]
+    date: str
+    title: str
+
+
+GuideState = Literal['complete', 'partial', 'missing']
+AnswerState = Literal['list', 'next', 'ambiguous', 'unavailable']
+
+
+@dataclass(frozen=True)
+class EpisodeAnswer:
+    """The episode of one request.  SPANS holds one entry for 'list' and 'next',
+    every candidate for 'ambiguous', none for 'unavailable'; FOLGE is the
+    running number the list gives, '' without one; WHY says why there is no
+    single episode."""
+    key: str
+    state: AnswerState
+    spans: tuple[EpisodeSpan, ...]
+    folge: str
+    why: str
+
+
+@dataclass(frozen=True)
+class SeriesReply:
+    """The answers for a series, in the order of the requests, and whether its
+    episode list can prove that a day had no episode."""
+    state: GuideState
+    answers: tuple[EpisodeAnswer, ...]
+
+
+def _episode_spans(numbers: Iterable[tuple[int, int]]) -> list[EpisodeSpan]:
+    """(season, episode) pairs as spans, consecutive episodes in one"""
+    spans: list[EpisodeSpan] = []
+    for season, episode in sorted(set(numbers)):
+        if spans and spans[-1].season == season and spans[-1].last == episode - 1:
+            spans[-1] = EpisodeSpan(season, spans[-1].first, episode)
+        else:
+            spans.append(EpisodeSpan(season, episode, episode))
+    return spans
+
+
+def _is_iso_date(text: str) -> bool:
+    """Whether TEXT is a day written YYYY-MM-DD"""
+    try:
+        return datetime.strptime(text, '%Y-%m-%d').strftime('%Y-%m-%d') == text
+    except ValueError:
+        return False
+
+
+def _guide_rows_by_date(guide: Iterable[EpisodeTsvRow]) -> dict[str, list[EpisodeTsvRow]]:
+    """The rows of an episode list by their day; a row without one is left out"""
+    by_date: dict[str, list[EpisodeTsvRow]] = {}
+    for row in guide:
+        if _is_iso_date(row['date']):
+            by_date.setdefault(row['date'], []).append(row)
+    return by_date
+
+
+def _guide_state(guide: Sequence[EpisodeTsvRow], known_dates: Iterable[str]) -> tuple[GuideState, str]:
+    """Whether an episode list is complete -- a day it does not name had no
+    episode then -- and why it is not.  A gap in a season's episode numbers
+    says nothing: the sites leave numbers out."""
+    if not guide:
+        return 'missing', 'the series has no episode list'
+    regular = [row for row in guide if row['season'] > 0]
+    if not regular:
+        return 'partial', 'the episode list holds specials only'
+    for row in regular:
+        if not _is_iso_date(row['date']):
+            return 'partial', f"the episode list has no date for S{row['season']:02d}E{row['episode']:02d}"
+    seasons = {row['season'] for row in regular}
+    for season in range(min(seasons), max(seasons)):
+        if season not in seasons:
+            return 'partial', f"the episode list lacks season {season}"
+    first, last = min(row['date'] for row in regular), max(row['date'] for row in regular)
+    for day in sorted(known_dates):
+        if not first <= day <= last:
+            return 'partial', f"the episode list runs from {first} to {last}, and there is a broadcast of {day}"
+    return 'complete', ''
+
+
+def _continued_season(guide: Sequence[EpisodeTsvRow], held: Iterable[HeldFile]) -> tuple[int | None, str]:
+    """The season in which a series numbers the broadcasts its list does not
+    name, or None and why.  It is the one finished season -- the list has a
+    later one -- whose files in the library run past the list's last number."""
+    listed: dict[int, int] = {}
+    for row in guide:
+        listed[row['season']] = max(listed.get(row['season'], 0), row['episode'])
+    beyond = {season for file in held for season, episode in file.numbers
+              if 0 < season < max(listed, default=0) and episode > listed.get(season, episode)}
+    if len(beyond) == 1:
+        return beyond.pop(), ''
+    if beyond:
+        return None, (f"seasons {', '.join(str(season) for season in sorted(beyond))} all have files"
+                      " past the list's last number: name the season")
+    return None, "no finished season has files past the list's last number: name the season"
+
+
+def _folge_of(rows: Iterable[EpisodeTsvRow]) -> str:
+    """The running numbers in the titles of ROWS ('Folge 1095'), '1095+1096' for two"""
+    found = (re.search(r'\bfolge\s+(\d+)\b', row['title'], re.IGNORECASE) for row in rows)
+    return '+'.join(dict.fromkeys(match[1] for match in found if match))
+
+
+def _request_order(request: EpisodeRequest) -> tuple[str, list[tuple[int, str]]]:
+    """Numbers are given by day, then disc and title; without a day, last"""
+    parts = re.findall(r'\d+|\D+', request.key)
+    return request.date or '~', [(int(part), '') if part.isdecimal() else (-1, part) for part in parts]
+
+
+def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
+                    requests: Sequence[EpisodeRequest]) -> SeriesReply:
+    """Which episode each broadcast of a series is -- the one rule for it.
+
+    What a person confirmed stands.  Else the episode list's own number for
+    that very day; two entries on it are 'ambiguous', never one of them picked.
+    A day the list does not name keeps the number reserved for it while no
+    other broadcast has it, or gets the one after the last: past every
+    episode listed, held or reserved in the season the series goes on in.
+    That takes a list that is complete, and a season that is certain or named;
+    else the answer is 'unavailable', with the reason."""
+    by_date = _guide_rows_by_date(guide)
+    by_number: dict[tuple[int, int], list[EpisodeTsvRow]] = {}
+    days_of: dict[tuple[int, int], set[str]] = {}     # number -> the days of what has it, '' unknown
+    for row in guide:
+        number = (row['season'], row['episode'])
+        by_number.setdefault(number, []).append(row)
+        days_of.setdefault(number, set()).add(row['date'])
+    for file in held:
+        for number in file.numbers:
+            days_of.setdefault(number, set()).add(file.date)
+
+    state, incomplete = _guide_state(
+        guide, [request.date for request in requests if request.date]
+        + [file.date for file in held if file.date and any(season for season, _ in file.numbers)])
+    continued, no_season = _continued_season(guide, held)
+    last_listed = max((row['season'] for row in guide), default=0)
+
+    highest: dict[int, int] = {}
+    known = [*days_of, *(number for request in requests for span in (request.reserved, request.confirmed)
+                         if span for number in span.numbers())]
+    for season, episode in known:
+        highest[season] = max(highest.get(season, 0), episode)
+
+    answers: dict[int, EpisodeAnswer] = {}
+    given: set[tuple[int, int]] = set()
+
+    def settle(index: int, span: EpisodeSpan) -> None:
+        """The request at INDEX has SPAN; a number the list has too is the list's"""
+        rows = [row for number in span.numbers() for row in by_number.get(number, [])]
+        answers[index] = EpisodeAnswer(requests[index].key, 'list' if rows else 'next', (span,), _folge_of(rows), '')
+        given.update(span.numbers())
+
+    def refuse(index: int, why: str) -> None:
+        answers[index] = EpisodeAnswer(requests[index].key, 'unavailable', (), '', why)
+
+    for index, request in enumerate(requests):
+        if request.confirmed:
+            settle(index, request.confirmed)
+        elif rows := by_date.get(request.date):
+            spans = _episode_spans((row['season'], row['episode']) for row in rows)
+            if len(spans) == 1 and spans[0].first == spans[0].last:
+                settle(index, spans[0])
+            else:
+                answers[index] = EpisodeAnswer(request.key, 'ambiguous', tuple(spans), _folge_of(rows),
+                                               f"the list has {' and '.join(map(str, spans))} on {request.date}")
+
+    in_order = sorted((index for index in range(len(requests)) if index not in answers),
+                      key=lambda index: _request_order(requests[index]))
+    for index in in_order:
+        reserved, season = requests[index].reserved, requests[index].season
+        if reserved and season in (None, reserved.season) and all(
+                number not in given and days_of.get(number, set()) <= ({requests[index].date} - {''})
+                for number in reserved.numbers()):
+            settle(index, reserved)
+
+    for index in in_order:
+        request = requests[index]
+        if index in answers:
+            continue
+        missed = f"{request.date} is not in the episode list" if request.date else "the broadcast has no date"
+        if state != 'complete' and not request.guide_yes:
+            refuse(index, f"{missed}, and that proves nothing: {incomplete}")
+        elif request.season is None and continued is None:
+            refuse(index, f"{missed}, and {no_season}")
+        elif request.season is not None and request.season in (0, last_listed):
+            refuse(index, f"season {request.season} cannot go on past the list: "
+                          + ("it holds the specials" if request.season == 0 else "it is the list's last"))
+        else:
+            season = request.season if request.season is not None else cast(int, continued)
+            highest[season] = highest.get(season, 0) + 1
+            settle(index, EpisodeSpan(season, highest[season], highest[season]))
+    return SeriesReply(state, tuple(answers[index] for index in range(len(requests))))
+
+
+def held_files(series_key: str, series_dir: str, remote_host: str | None) -> list[HeldFile]:
+    """The video files of a series: those in its folder SERIES_DIR (on
+    REMOTE_HOST, None here) and those Plex has for it.  Both, as a file moved
+    while Plex was out of reach is in no cache yet.  An empty file is a
+    placeholder and not counted, nor is one Plex has in that folder and that
+    is gone; one it has elsewhere counts, its disk may be away.  Raises
+    OSError when the folder cannot be read: never an empty answer for a
+    library nobody looked at."""
+    def in_folder(path: str) -> str:
+        return unicodedata.normalize('NFC', os.path.relpath(path, series_dir))
+
+    empty: set[str] = set()
+    found: dict[str, str] = {}     # place in the folder -> path
+    if remote_host:
+        ok, listed = my_plex_file_operation('LIST_DIR', series_dir, remote_host, skip_alternatives=True)
+        ok_filled, filled = my_plex_file_operation('LIST_DIR', series_dir, remote_host, skip_empty=True,
+                                                   skip_alternatives=True)
+        if not (ok and ok_filled):
+            raise OSError(f"{series_dir} cannot be listed on {remote_host}")
+        paths: list[str] = listed or []
+        filled_paths: list[str] = filled or []
+        found = {in_folder(path): path for path in filled_paths}
+        empty = {in_folder(path) for path in paths} - set(found)
+    else:
+        def cannot_read(error: OSError) -> NoReturn:
+            raise error
+        for folder, subfolders, names in os.walk(series_dir, onerror=cannot_read):
+            subfolders[:] = [name for name in subfolders if not name.startswith('.')]
+            for path in (os.path.join(folder, name) for name in names):
+                if _is_empty_file(path):
+                    empty.add(in_folder(path))
+                else:
+                    found[in_folder(path)] = path
+
+    record = media_record(series_key)
+    folder_in_plex = (record.get('file') if record else '') or series_dir
+    numbers: dict[str, set[tuple[int, int]]] = {}
+    titles: dict[str, str] = {}
+    for episodes in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).values():
+        for key in (key for versions in episodes.values() for keys in versions.values() for key in keys):
+            episode = media_record(key)
+            if episode is None:
+                continue
+            for path in _get_all_filepaths(episode):
+                place = unicodedata.normalize('NFC', os.path.relpath(path, folder_in_plex))
+                if place in empty:
+                    continue
+                if place not in found:
+                    here, is_there = resolve_path(path, remote_host)
+                    if not is_there and not place.startswith('../'):
+                        continue     # moved or removed since Plex last looked
+                    found[place] = here
+                titles.setdefault(place, episode.get('title') or '')
+                season_number, episode_number = str(episode.get('season')), str(episode.get('episode'))
+                if season_number.isdecimal() and episode_number.isdecimal():
+                    numbers.setdefault(place, set()).add((int(season_number), int(episode_number)))
+
+    files: list[HeldFile] = []
+    for place, path in sorted(found.items()):
+        name = os.path.basename(path)
+        if name.startswith('.') or os.path.splitext(name)[1].lower() not in VIDEO_EXTENSIONS:
+            continue
+        season, *in_name = _episode_numbers(name) or (0,)
+        day = extract_episode_date(name)
+        files.append(HeldFile(path, tuple(sorted(numbers.get(place, set()) | {(season, e) for e in in_name})),
+                              day.strftime('%Y-%m-%d') if day else '', titles.get(place, '')))
+    return files
+
+
+# ---------------------------------------------------------------------------
+# --get-episode-infos command
+# ---------------------------------------------------------------------------
+
+def _plain_series_name(name: str) -> tuple[str, int | None]:
+    """A series' name without the '[...]' and '(year)' at its end, and that year"""
+    year: int | None = None
+    name = name.strip()
+    while True:
+        bracketed = re.fullmatch(r'(.*\S)\s*\[[^\[\]]*\]', name)
+        bare, found = _split_title_year(bracketed[1] if bracketed else name)
+        year = year or found
+        if bare == name:
+            return name, year
+        name = bare
+
+
+def _series_named(name: str) -> tuple[str, MediaRecord]:
+    """The one series of the library whose cache key, title or original title is NAME;
+    letter case, umlauts ('ae' for 'ä'), punctuation, a '[...]' and a year at
+    the end make no difference -- the year only picks between two that fit."""
+    def alike(title: str) -> str:
+        plain = _plain_series_name(title)[0]
+        return _fernsehserien_slug(plain).replace('-', '') or plain.casefold()
+
+    wanted, year = alike(name), _plain_series_name(name)[1]
+    fits = [(key, record, library) for key, record, library in get_all_series_in_series_libraries()
+            if name == key or wanted and wanted in map(alike, series_titles(record.get('title') or '',
+                                                                            record.get('originalTitle')))]
+    if len(fits) > 1 and year:
+        fits = [fit for fit in fits if fit[1].get('year') == year] or fits
+    if not fits:
+        err("00168", f"--get-episode-infos: no series of the library is called '{name}'\n"
+                     "  Its title or original title in Plex is what counts; my-plex --update-cache"
+                     " reads a series new in Plex.")
+    if len(fits) > 1:
+        both = '\n'.join(f"  {key}: [{library}] {record.get('title')} ({record.get('year') or 'no year'})"
+                         for key, record, library in fits)
+        err("00169", f"--get-episode-infos: '{name}' fits {len(fits)} series:\n{both}")
+    return fits[0][0], fits[0][1]
+
+
+def _parse_episode_span(text: str) -> EpisodeSpan | None:
+    """'S18E41' or 'S15E01-E02' as a span, else None"""
+    found = re.fullmatch(r'S(\d{1,4})E(\d{1,4})(?:-E?(\d{1,4}))?', text, re.IGNORECASE)
+    if not found or int(found[3] or found[2]) < int(found[2]):
+        return None
+    return EpisodeSpan(int(found[1]), int(found[2]), int(found[3] or found[2]))
+
+
+def _parse_episode_requests(text: str) -> list[EpisodeRequest]:
+    """The requests in TEXT, a line each: key, date, reserved, season and
+    confirmed, a tab between them, '-' for unknown.  A line that is not so is fatal."""
+    requests: list[EpisodeRequest] = []
+    for number, line in enumerate(text.replace('\r\n', '\n').split('\n'), 1):
+        if not line.strip():
+            continue
+        fields = line.split('\t')
+        wrong = ''
+        if len(fields) != 5:
+            wrong = f"not the five columns key, date, reserved, season and confirmed, but {len(fields)}"
+            fields = ['-'] * 5
+        key, date, reserved, season, confirmed = ('' if field == '-' else field for field in fields)
+        guide_yes = confirmed == 'guide-yes'
+        if guide_yes:
+            confirmed = ''
+        season_found = re.fullmatch(r'S(\d{1,4})', season, re.IGNORECASE)
+        if wrong:
+            pass
+        elif not key or key in {request.key for request in requests}:
+            wrong = "a key that another line has" if key else "no key"
+        elif date and not _is_iso_date(date):
+            wrong = f"date '{date}' is not YYYY-MM-DD"
+        elif season and not season_found:
+            wrong = f"season '{season}' is not like S12"
+        else:
+            wrong = next((f"'{given}' is not like S18E41 or S15E01-E02" for given in (reserved, confirmed)
+                          if given and not _parse_episode_span(given)), '')
+        if wrong:
+            err("00170", f"--get-episode-infos: line {number} on stdin: {wrong}\n  {line}")
+        requests.append(EpisodeRequest(key, date, _parse_episode_span(reserved),
+                                       int(season_found[1]) if season_found else None,
+                                       _parse_episode_span(confirmed), guide_yes))
+    return requests
+
+
+def cmd_get_episode_infos(name: str, request_text: str) -> None:
+    """Print the episodes of a series -- those listed, those held -- and which
+    one each broadcast in REQUEST_TEXT is, for another program to read.
+    Writes nothing and asks no website; what it cannot read is an error,
+    printed before any line of the reply."""
+    requests = _parse_episode_requests(request_text)
+    series_key, series = _series_named(name)
+    in_plex = series.get('file') or ''
+    series_dir = get_local_path(in_plex)
+    if not in_plex or not os.path.isdir(series_dir):
+        err("00171", f"--get-episode-infos: the folder of {series_key} ({series.get('title')}) is not there:"
+                     f" {in_plex or 'none in the cache'}\n  Is its disk mounted?")
+    tsv_path = get_episodes_tsv_path(series_dir)
+    metadata, guide = read_episodes_tsv(tsv_path)
+    titles = series_titles(series.get('title') or '', series.get('originalTitle'))
+    if metadata and is_episodes_list_of_another_series(metadata, titles, series.get('year')):
+        err("00172", f"--get-episode-infos: the episode list of {series_key} ({series.get('title')}) is of another"
+                     f" series, '{metadata['series_title']}':\n  {tsv_path}\n"
+                     f"  my-plex --missing {series_key} replaces it.")
+    try:
+        held = held_files(series_key, series_dir, None)
+    except OSError as e:
+        err("00173", f"--get-episode-infos: the files of {series_key} ({series.get('title')}) cannot be read: {e}")
+    reply = assign_episodes(guide or [], held, requests)
+
+    def line(*fields: str) -> str:
+        return '\t'.join(re.sub(r'[\t\r\n]', ' ', field).strip() or '-' for field in fields)
+
+    rows = [line(row['date'], str(EpisodeSpan(row['season'], row['episode'], row['episode'])), row['title'], '')
+            for row in guide or []]
+    rows += [line(file.date, str(span or ''), file.title, file.path)
+             for file in held for span in _episode_spans(file.numbers) or [None]]
+    results = [f"# result \t{line(answer.key, answer.state, ','.join(map(str, answer.spans)), answer.folge)}"
+               for answer in reply.answers]
+    print('\n'.join([f"# guide \t{line(reply.state, tsv_path, (metadata or {}).get('series_title', ''))}",
+                     *rows, *results, f"# end \t{line(str(len(rows)), name)}"]), flush=True)
+    for answer in reply.answers:
+        if answer.why:
+            print(f"{answer.key}: {answer.state}: {answer.why}", file=sys.stderr)
+
+
 def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     """Show missing episodes for a series.
     Compares episodes.tsv (all aired episodes) against Plex cache (episodes on disk).
@@ -37498,7 +38005,7 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     series_dir_server = series_dict.get('file', '')
 
     if not series_dir_server:
-        err("00168", f"Show '{series_title}' ({series_key}) has no directory path in cache.\n"
+        err("00174", f"Show '{series_title}' ({series_key}) has no directory path in cache.\n"
             "  Run my-plex --update-cache to refresh.")
 
     series_dir = get_local_path(series_dir_server)
@@ -38171,23 +38678,23 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
     def _parse_atom() -> _FilterNode:
         t = _peek()
         if t is None:
-            err("00169", "Filter expression: unexpected end of input.")
+            err("00175", "Filter expression: unexpected end of input.")
         if t == '(':
             _consume()
             inner = _parse_or()
             if _peek() != ')':
-                err("00170", f"Filter expression: expected ')' but got {_peek()!r}.")
+                err("00176", f"Filter expression: expected ')' but got {_peek()!r}.")
             _consume()
             return inner
         if t in ('AND', 'OR', 'NOT', ')'):
-            err("00171", f"Filter expression: unexpected operator {t!r}.")
+            err("00177", f"Filter expression: unexpected operator {t!r}.")
         _consume()
         leaves.append(t)
         return ('LEAF', t)
 
     tree = _parse_or()
     if pos[0] < len(tokens):
-        err("00172", f"Filter expression: unexpected trailing tokens {tokens[pos[0]:]!r}.")
+        err("00178", f"Filter expression: unexpected trailing tokens {tokens[pos[0]:]!r}.")
 
     def _compile(node: _FilterNode) -> "tuple[str, Callable[..., bool]]":
         if node[0] == 'LEAF':
@@ -38204,7 +38711,7 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
                 parsed = PLEX_Media._parse_filter_sub_expr(f'library:{atom}')
                 if parsed:
                     return parsed
-            err("00173", f"Cannot parse filter sub-expression: {atom!r}\n"
+            err("00179", f"Cannot parse filter sub-expression: {atom!r}\n"
                       f"  Supported fields: bitrate / resolution / codec / year / label /\n"
                       f"  genre / size / duration / rating / stars / critics / added /\n"
                       f"  watched / lang / subs / director / country / original_lang /\n"
@@ -38395,7 +38902,7 @@ def orphan_scan_roots(scope: list[str] | None, lib_locations: Mapping[str, list[
                   if _within(a, b) or _within(b, a)]
     picked = list(dict.fromkeys(picked))
     if not picked:
-        err("00174", f"--orphaned {' '.join(words)}: names no directory of a library.\n"
+        err("00180", f"--orphaned {' '.join(words)}: names no directory of a library.\n"
                  f"  An orphan has no Plex item, so SCOPE is a library name or a directory\n"
                  f"  under a library root -- a title, cache key or filter cannot name one.\n"
                  f"  Possible reasons:\n"
@@ -39016,7 +39523,7 @@ def cmd_plex2disk(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         force: If True, Plex is authoritative — remove markers when Plex has no value
     """
     if not DISK_PLEX_MAP:
-        err("00175", "DISK_PLEX_MAP is empty — nothing to write to disk.\n"
+        err("00181", "DISK_PLEX_MAP is empty — nothing to write to disk.\n"
               "  Configure DISK_PLEX_MAP in ~/.my-plex.conf "
               "(see `my-plex --help plex2disk`).")
 
@@ -39600,7 +40107,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         yes:      Skip the confirmation prompt before Phase 2.
     """
     if not DISK_PLEX_MAP:
-        err("00176", "DISK_PLEX_MAP is empty — nothing to push.\n"
+        err("00182", "DISK_PLEX_MAP is empty — nothing to push.\n"
               "  Configure DISK_PLEX_MAP in ~/.my-plex.conf "
               "(see `my-plex --help disk2plex`).")
 
@@ -39758,7 +40265,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         try:
             apply_them = confirmed(f"\nApply these {len(flat)} change(s) to Plex?")
         except (EOFError, KeyboardInterrupt) as e:
-            wizard_stopped("00177", e, "--disk2plex", f"{len(flat)} change(s) not applied")
+            wizard_stopped("00183", e, "--disk2plex", f"{len(flat)} change(s) not applied")
         if not apply_them:
             print("Aborted.")
             return
@@ -40361,11 +40868,11 @@ def cmd_test_mail() -> NoReturn:
         print(f" >>> test mail sent: {shown} [rc 0]")
         sys.exit(0)
     if rc == MAIL_QUEUED_RC:
-        err("00178", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
+        err("00184", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
                      f"  it still goes later; the path is down or the same subject went out in the\n"
                      f"  last minutes (my-mail's flood guard)" + (f"\n  {out[-400:]}" if out else ""),
             exit_code=MAIL_QUEUED_RC)
-    err("00179", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
+    err("00185", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
                  + "\nPossible reasons:\n  - MAIL_CMD names a program this PATH does not find: name it by its path")
 
 
@@ -40571,7 +41078,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
     for given in paths:
         resolved = _on_server(given, host)
         if resolved is None:
-            err("00180", f"--reencode --resolve {given}: no such file or folder"
+            err("00186", f"--reencode --resolve {given}: no such file or folder"
                          f" {'on ' + host if host else 'here'} (nor in its ALTERNATIVE_ROOTPATHS forms)")
         path = resolved
         if os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
@@ -40579,7 +41086,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
         else:
             ok, listing = my_plex_file_operation('LIST_DIR', path, host, skip_alternatives=True)
             if not ok:
-                err("00181", f"--reencode --resolve {given}: cannot list {path}")
+                err("00187", f"--reencode --resolve {given}: cannot list {path}")
             files = sorted(f for f in cast(list[str], listing or [])
                            if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
                            and not os.path.basename(f).startswith('.'))
@@ -40854,7 +41361,7 @@ class _ReencodeRun:
                     new_name = f"{base} {marker}{ext}"
                     ok, _new = rename_file(p, new_name, remote_host=self.host)
                     if not ok:
-                        notes.append(_reencode_failed("00182", f"could not move the label onto {p} -- "
+                        notes.append(_reencode_failed("00188", f"could not move the label onto {p} -- "
                                                                f"{folder} keeps it"))
                         return final, notes
                     new_path = os.path.join(os.path.dirname(p), new_name)
@@ -40868,7 +41375,7 @@ class _ReencodeRun:
                 new_folder = os.path.join(os.path.dirname(folder), _without_label(name))
                 ok, _new = rename_file(folder, os.path.basename(new_folder), remote_host=self.host)
                 if not ok:
-                    notes.append(_reencode_failed("00183", f"could not take the label off {folder}"))
+                    notes.append(_reencode_failed("00189", f"could not take the label off {folder}"))
                     return final, notes
                 _update_cache_child_paths(folder, new_folder)
                 self.rewrite_paths(folder, new_folder)
@@ -40951,13 +41458,13 @@ class _ReencodeRun:
             # server's rm reports a failure too, and DONE is then the only copy.
             if not removed and my_plex_file_operation('CHECK', src, host, skip_alternatives=True)[0]:
                 my_plex_file_operation('TRASH', done, host, skip_alternatives=True)
-                rec['result'] = _reencode_failed("00184", f"could not remove {src} -- its encode trashed, the"
+                rec['result'] = _reencode_failed("00190", f"could not remove {src} -- its encode trashed, the"
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
         renamed, _new = rename_file(done, os.path.basename(final), remote_host=host)
         if not renamed:
-            rec['result'] = _reencode_failed("00185", f"could not give {done}, a checked encode, its name"
+            rec['result'] = _reencode_failed("00191", f"could not give {done}, a checked encode, its name"
                                                       f" {os.path.basename(final)}: the next run takes the swap up")
             self.failed.append(rec['result'])
             return
@@ -41009,7 +41516,7 @@ class _ReencodeRun:
         kept = "temp file trashed, original kept and still labelled"
         src = _on_server(item.path, host)
         if src is None:
-            rec['result'] = _reencode_failed("00186", f"{item.path} is not there -- the cache is older than"
+            rec['result'] = _reencode_failed("00192", f"{item.path} is not there -- the cache is older than"
                                                       f" the disk (--update-cache)")
             self.failed.append(rec['result'])
             return True
@@ -41018,12 +41525,12 @@ class _ReencodeRun:
               f"  ({size_txt}{_hm(item.media_s) if item.media_s else '?'})")
         original = _probe(src, host)
         if original is None:
-            rec['result'] = _reencode_failed("00187", f"ffprobe cannot read {src} -- nothing encoded")
+            rec['result'] = _reencode_failed("00193", f"ffprobe cannot read {src} -- nothing encoded")
             self.failed.append(rec['result'])
             return True
         final = os.path.join(os.path.dirname(src), reencode_final_name(os.path.basename(src)))
         if final != src and my_plex_file_operation('CHECK', final, host, skip_alternatives=True)[0]:
-            rec['result'] = _reencode_failed("00188", f"the encode of {os.path.basename(src)} would take the name"
+            rec['result'] = _reencode_failed("00194", f"the encode of {os.path.basename(src)} would take the name"
                                                       f" of {final}, another file -- nothing encoded")
             self.failed.append(rec['result'])
             return True
@@ -41038,7 +41545,7 @@ class _ReencodeRun:
         with open(self.encoder_log, 'ab') as log:
             child = _start_encode(src, tmp, host, log)
             if child is None:
-                rec['result'] = _reencode_failed("00189", "my-handbrake is not there -- nothing encoded")
+                rec['result'] = _reencode_failed("00195", "my-handbrake is not there -- nothing encoded")
                 self.failed.append(rec['result'])
                 return True
             _REENCODE_CHILD = child
@@ -41072,7 +41579,7 @@ class _ReencodeRun:
             problem = _probe_end(tmp, host, checked[0])
         if problem or checked is None:
             trash_tmp()
-            rec['result'] = _reencode_failed("00190", f"{os.path.basename(src)}: {problem} -- {kept}")
+            rec['result'] = _reencode_failed("00196", f"{os.path.basename(src)}: {problem} -- {kept}")
             self.failed.append(rec['result'])
             return True
         # The swap, in an order no cut can lose both files by: the checked
@@ -41082,7 +41589,7 @@ class _ReencodeRun:
         done = reencode_temp_path(src, REENCODE_DONE_SUFFIX)
         if not rename_file(tmp, os.path.basename(done), remote_host=host)[0]:
             trash_tmp()
-            rec['result'] = _reencode_failed("00191", f"could not rename {tmp} -- {kept}")
+            rec['result'] = _reencode_failed("00197", f"could not rename {tmp} -- {kept}")
             self.failed.append(rec['result'])
             return True
         before = item.size or 0
@@ -41136,7 +41643,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
           f"my-plex {_script_version_string()}", flush=True)
     paths =[t for t in targets if t.startswith(('/', '~'))]
     if paths and len(paths) != len(targets):
-        err("00192", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
+        err("00198", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
     scheduled = not paths and not now
     window_end: datetime | None = None
     window_txt = "no window (--now)" if now else "no window (a path named)"
@@ -41145,7 +41652,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
             cron = parse_cron(REENCODE_SCHEDULE)
             span = parse_window_duration(REENCODE_DURATION)
         except ValueError as e:
-            err("00193", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
+            err("00199", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
         start = window_start(cron, span, datetime.now())
         if start is None:
             nxt = next_window_start(cron, datetime.now())
@@ -41158,7 +41665,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
             window_txt = f"window {start.strftime('%H:%M')}-{window_end.strftime('%H:%M')}"
     # Plan from a cache no older than Plex: a file renamed since the last
     # --update-cache would otherwise be planned under its old path and fail
-    # with ERROR 00171.  Same refresh, and same dry-run skip, as --mv / --sort-new.
+    # as "not there".  Same refresh, and same dry-run skip, as --mv / --sort-new.
     if not dry_run:
         _maybe_refresh_cache_for_state_changing_command('--reencode')
     items = reencode_path_plan([os.path.expanduser(p) for p in paths], host) if paths \
@@ -42125,19 +42632,19 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     if not dry_run:
         _maybe_refresh_cache_for_state_changing_command('--mv')
     if not args_list:
-        err("00194", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
+        err("00200", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
     dest_lib = args_list[0]
     scope_tokens = list(args_list[1:])   # variadic — every command sharing _get_universal_scope() ANDs these together
 
     # Validate destination library
     if dest_lib not in PLEX_Library.OBJ_DICT:
         available = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-        err("00195", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
+        err("00201", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
 
     dest_lib_type = PLEX_Library.OBJ_DICT_TYPE.get(dest_lib, '')
     dest_locations = CACHE.get('library_stats', {}).get('locations', {}).get(dest_lib, [])
     if not dest_locations:
-        err("00196", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
+        err("00202", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
     dest_root = dest_locations[0].rstrip('/')
 
     # v2.69: drain any leftover state from a prior crashed --mv run FIRST,
@@ -42200,9 +42707,9 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             continue
         # Type compatibility
         if dest_lib_type == 'Movie' and base_type != 'Movie':
-            err("00197", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
+            err("00203", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
         if dest_lib_type == 'Series' and base_type != 'Episode':
-            err("00198", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
+            err("00204", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
         filepaths = _get_all_filepaths(obj)
         if not filepaths:
             continue
@@ -42653,7 +43160,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     if stopped_by is None and stop_requested():
         stopped_by = KeyboardInterrupt()
     if stopped_by is not None:
-        wizard_stopped("00199", stopped_by, "--mv-to",
+        wizard_stopped("00205", stopped_by, "--mv-to",
                        f"the {n_moved} move(s) done are saved and logged, the items after them not moved")
     return (n_moved, n_skipped, n_errors)
 
@@ -42950,7 +43457,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             try:
                 confirm = ask_key(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch?", ['y', 'n', 'e'])
             except (EOFError, KeyboardInterrupt) as e:
-                wizard_stopped("00200", e, "--sort-new", f"{len(plan)} move(s) not executed")
+                wizard_stopped("00206", e, "--sort-new", f"{len(plan)} move(s) not executed")
             if confirm == 'y':
                 break
             if confirm == 'n':
@@ -43336,7 +43843,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
         try:
             consolidate_them = confirmed(f"\n  Consolidate {len(candidates)} wrapper(s)?")
         except (EOFError, KeyboardInterrupt) as e:
-            wizard_stopped("00201", e, "--sort-new", f"{len(candidates)} wrapper(s) not consolidated")
+            wizard_stopped("00207", e, "--sort-new", f"{len(candidates)} wrapper(s) not consolidated")
         if not consolidate_them:
             print("  Skipped — no wrappers consolidated.")
             return set()
@@ -43463,31 +43970,62 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
     return consolidated_keys
 
 
-def _build_sort_new_date_lookup(
-    episodes: list[EpisodeTsvRow] | None,
-) -> dict[str, tuple[int, int, str]]:
-    """Map YYYY-MM-DD air date -> (season, episode, title) from episodes.tsv rows."""
-    date_lookup: dict[str, tuple[int, int, str]] = {}
-    if episodes:
-        for ep in episodes:
-            date_lookup[ep['date']] = (ep['season'], ep['episode'], ep.get('title', ''))
-    return date_lookup
+def _episode_in_name(name: str) -> tuple[str, EpisodeSpan] | None:
+    """The episode, or the range of them, that a file's NAME states, and how
+    --sort-new calls that: 'filename' for S01E02, S01E02-E03 and 1x02,
+    'prose' for 'Season 1 Episode 2'.  None when it states none."""
+    if numbers := _episode_numbers(name):
+        season, *episodes = numbers
+        return 'filename', EpisodeSpan(season, episodes[0], max(episodes))
+    for tag, pattern in (('filename', r'(?<!\d)(\d{1,2})x(\d{2,})(?!\d)'),
+                         ('prose', r'season[\s_\-]*(\d+)[\s_\-]+episode[\s_\-]*(\d+)')):
+        if found := re.search(pattern, name, re.IGNORECASE):
+            return tag, EpisodeSpan(int(found[1]), int(found[2]), int(found[2]))
+    return None
 
 
-def _has_unmatched_dated_unsorted(
-    unsorted: list[tuple[str, str, str | None, str]],
-    date_lookup: dict[str, tuple[int, int, str]],
-) -> bool:
-    """Return True if any unsorted file has an air date absent from date_lookup."""
-    for fn, _fp, _tm, _loc in unsorted:
-        file_date = extract_episode_date(fn)
-        if file_date is None:
+def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], guide: Iterable[EpisodeTsvRow],
+                       held: Sequence[HeldFile], specials_pattern: str | None,
+                       ) -> tuple[list[EpisodeRequest], dict[str, str]]:
+    """The UNSORTED files whose episode assign_episodes is to say, each under
+    its path: those whose name states it (so that no other gets that number)
+    and the dated ones.  And those that may only repeat a broadcast -- not in
+    the list, but the day before is, or another file has the same day -- with
+    what they may repeat: a new number would be wrong, and only a person knows.
+    A dated special the list does not name goes its own way and is in neither."""
+    by_date = _guide_rows_by_date(guide)
+    requests: list[EpisodeRequest] = []
+    repeats: dict[str, str] = {}
+    for name, path, _touch_mode, _location in unsorted:
+        if stated := _episode_in_name(name):
+            requests.append(EpisodeRequest(path, '', confirmed=stated[1]))
             continue
-        iso_date = file_date.strftime('%Y-%m-%d')
-        prev_iso = (file_date - timedelta(days=1)).strftime('%Y-%m-%d')
-        if iso_date not in date_lookup and prev_iso not in date_lookup:
-            return True
-    return False
+        day = extract_episode_date(name)
+        if day is None:
+            continue
+        date, day_before = (d.strftime('%Y-%m-%d') for d in (day, day - timedelta(days=1)))
+        if date not in by_date:
+            if is_special_episode(name, specials_pattern):
+                continue
+            if rows := by_date.get(day_before):
+                episodes = _episode_spans((row['season'], row['episode']) for row in rows)
+                repeats[path] = f"{', '.join(map(str, episodes))} of {day_before}"
+                continue
+            twin = next((os.path.basename(file.path) for file in held
+                         if file.date == date and os.path.basename(file.path) != name), None)
+            if twin:
+                repeats[path] = twin
+                continue
+        requests.append(EpisodeRequest(path, date))
+    return requests, repeats
+
+
+def _has_unmatched_dated_unsorted(unsorted: Iterable[tuple[str, str, str | None, str]],
+                                  guide: Iterable[EpisodeTsvRow]) -> bool:
+    """Return True if any unsorted file has an air date that GUIDE does not name."""
+    by_date = _guide_rows_by_date(guide)
+    days = (extract_episode_date(name) for name, _path, _touch_mode, _location in unsorted)
+    return any(day.strftime('%Y-%m-%d') not in by_date for day in days if day)
 
 
 def _load_sort_new_episodes(
@@ -43502,14 +44040,18 @@ def _load_sort_new_episodes(
 ) -> tuple[dict[str, str] | None, list[EpisodeTsvRow] | None]:
     """Load episodes.tsv for --sort-new, honouring --force-tsv, 24h staleness,
     and one-shot auto-refresh when unsorted dated files are missing from a cached TSV.
-    A list of another series is replaced, however fresh."""
+    A list of another series is replaced, however fresh; offline, it is none."""
     metadata, all_episodes = read_episodes_tsv(tsv_path)
+    another = metadata is not None and is_episodes_list_of_another_series(
+        metadata, series_titles(series_title, original_title), year)
     if OFFLINE:
-        return metadata, all_episodes
+        if metadata is None or not another:
+            return metadata, all_episodes
+        print(f"WARNING: not used, a list of another series ('{metadata.get('series_title')}'): {tsv_path}",
+              file=sys.stderr)
+        return None, None
 
-    titles = series_titles(series_title, original_title)
-    if metadata is not None and (FORCE_TSV or is_episodes_list_of_another_series(metadata, titles, year)
-                                 or is_episodes_tsv_stale(tsv_path)):
+    if metadata is not None and (FORCE_TSV or another or is_episodes_tsv_stale(tsv_path)):
         return scrape_episodes(
             series_title, series_dir, source=source, force=FORCE_TSV,
             external_ids=external_ids, year=year, original_title=original_title,
@@ -43522,8 +44064,7 @@ def _load_sort_new_episodes(
             external_ids=external_ids, year=year, original_title=original_title,
         )
 
-    date_lookup = _build_sort_new_date_lookup(all_episodes)
-    if _has_unmatched_dated_unsorted(unsorted, date_lookup):
+    if _has_unmatched_dated_unsorted(unsorted, all_episodes):
         print("    Refreshing episodes.tsv (unsorted dated file(s) not in cached TSV)...")
         return scrape_episodes(
             series_title, series_dir, source=source, force=True,
@@ -43633,7 +44174,6 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     an explicit target (refuses to run globally — too destructive).
     """
     import os, subprocess, shlex
-    from datetime import timedelta
 
     redo = bool(safe_getattr(args, 'redo', False))
     if redo and not target:
@@ -43813,10 +44353,19 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             max_s = max((ep['season'] for ep in all_episodes), default=0)
             print(f"  {ep_source.upper()}: {len(all_episodes)} episodes in {max_s} season(s)")
 
-        date_lookup = _build_sort_new_date_lookup(all_episodes)
-
         # Get specials pattern from metadata
         specials_pattern = metadata.get('specials_pattern') if metadata else None
+
+        # Which episode each file is: the one rule, assign_episodes
+        try:
+            held = (held_files(series_key, series_dir_local, None) if use_local
+                    else held_files(series_key, series_dir_server, remote_host or None))
+        except OSError as e:
+            _nonfatal_err("00208", f"{series_key}: nothing sorted, its files cannot be read: {e}")
+            total_failed += len(unsorted)
+            continue
+        requests, repeats = _sort_new_requests(unsorted, all_episodes or [], held, specials_pattern)
+        answers = {answer.key: answer for answer in assign_episodes(all_episodes or [], held, requests).answers}
 
         # Check for sort_specials.sh (local or SSH)
         specials_script = os.path.join(series_dir_server, 'sort_specials.sh')
@@ -43846,12 +44395,12 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
             result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
-                _nonfatal_err("00202", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
+                _nonfatal_err("00209", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
             dst_server = os.path.join(target_dir_server, new_name)
             success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
             if not success:
-                _nonfatal_err("00203", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
+                _nonfatal_err("00210", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
             src_dir = os.path.dirname(src_server)
             files_in_src_dir: list[str]   # LIST_DIR answers with the paths in the directory
@@ -43927,61 +44476,24 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
 
         for fn, fp, _touch_mode, _loc_path in unsorted:
             _current_touch_mode = _touch_mode  # read by _sort_move closure
-            # 1. Check if filename already contains S##E## — use directly, no date needed
-            sxex_match = _re.search(r'S(\d+)E(\d+)', fn, _re.IGNORECASE)
-            if sxex_match:
-                season = int(sxex_match.group(1))
-                ep_num = int(sxex_match.group(2))
-                target_dir = os.path.join(series_dir, f"s{season:02d}")
-                new_name = PLEX_Media._build_sxex_filename(season, ep_num, fn)
-                _target_path = os.path.join(target_dir, new_name)
-
-                if dry_run:
-                    dry_run_lines.append((season, ep_num, f"    [dry-run] [filename] S{season:02d}E{ep_num:02d}: {fn}"))
+            # 1. An episode the name states, or that its air date has
+            answer = answers.get(fp)
+            if answer and answer.state in ('list', 'next'):
+                span = answer.spans[0]
+                stated = _episode_in_name(fn)
+                air_date = extract_episode_date(fn)
+                if stated or air_date is None:
+                    tag, day = stated[0] if stated else 'filename', ''
                 else:
-                    if not _sort_move(fp, target_dir, new_name):
+                    tag, day = 'tsv' if answer.state == 'list' else 'next', f"{air_date:%Y-%m-%d} -> "
+                new_name = PLEX_Media._build_sxex_filename(span.season, span.first, fn, last=span.last)
+                if dry_run:
+                    dry_run_lines.append((span.season, span.first, f"    [dry-run] [{tag}] {day}{span}: {fn}"))
+                else:
+                    if not _sort_move(fp, os.path.join(series_dir, f"s{span.season:02d}"), new_name):
                         failed_count += 1
                         continue
-                    print(f"    [filename] {fn} -> s{season:02d}/{new_name}")
-                sorted_count += 1
-                continue
-
-            # 1b. Check for NxNN format (e.g., "1x01", "12x05")
-            nxnn_match = _re.search(r'(?<!\d)(\d{1,2})x(\d{2,})(?!\d)', fn, _re.IGNORECASE)
-            if nxnn_match:
-                season = int(nxnn_match.group(1))
-                ep_num = int(nxnn_match.group(2))
-                target_dir = os.path.join(series_dir, f"s{season:02d}")
-                new_name = PLEX_Media._build_sxex_filename(season, ep_num, fn)
-                _target_path = os.path.join(target_dir, new_name)
-
-                if dry_run:
-                    dry_run_lines.append((season, ep_num, f"    [dry-run] [filename] S{season:02d}E{ep_num:02d}: {fn}"))
-                else:
-                    if not _sort_move(fp, target_dir, new_name):
-                        failed_count += 1
-                        continue
-                    print(f"    [filename] {fn} -> s{season:02d}/{new_name}")
-                sorted_count += 1
-                continue
-
-            # 1f (v2.26). Explicit prose forms — `Season N Episode M`.
-            prose_match = _re.search(
-                r'season[\s_\-]*(\d+)[\s_\-]+episode[\s_\-]*(\d+)',
-                fn, _re.IGNORECASE
-            )
-            if prose_match:
-                season = int(prose_match.group(1))
-                ep_num = int(prose_match.group(2))
-                target_dir = os.path.join(series_dir, f"s{season:02d}")
-                new_name = PLEX_Media._build_sxex_filename(season, ep_num, fn)
-                if dry_run:
-                    dry_run_lines.append((season, ep_num, f"    [dry-run] [prose] S{season:02d}E{ep_num:02d}: {fn}"))
-                else:
-                    if not _sort_move(fp, target_dir, new_name):
-                        failed_count += 1
-                        continue
-                    print(f"    [prose] {fn} -> s{season:02d}/{new_name}")
+                    print(f"    [{tag}] {day or f'{fn} -> '}s{span.season:02d}/{new_name}")
                 sorted_count += 1
                 continue
 
@@ -43995,37 +44507,8 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             #    than fall through to numeric heuristics (like `_150_` duration).
             file_date = extract_episode_date(fn)
             if file_date is not None:
-                iso_date = file_date.strftime('%Y-%m-%d')
-
-                # 2a. Look up date in TSV (also try previous day for rebroadcasts)
-                result = date_lookup.get(iso_date)
-                lookup_info = iso_date
-
-                if result is None:
-                    prev_date = file_date - timedelta(days=1)
-                    prev_iso = prev_date.strftime('%Y-%m-%d')
-                    result = date_lookup.get(prev_iso)
-                    if result:
-                        lookup_info = f"{prev_iso} (rebroadcast)"
-
-                if result:
-                    season, ep_num, _title = result
-                    target_dir = os.path.join(series_dir, f"s{season:02d}")
-                    new_name = PLEX_Media._build_sxex_filename(season, ep_num, fn)
-                    _target_path = os.path.join(target_dir, new_name)
-
-                    if dry_run:
-                        dry_run_lines.append((season, ep_num, f"    [dry-run] [tsv] {lookup_info} -> S{season:02d}E{ep_num:02d}: {fn}"))
-                    else:
-                        if not _sort_move(fp, target_dir, new_name):
-                            failed_count += 1
-                            continue
-                        print(f"    [tsv] {lookup_info} -> s{season:02d}/{new_name}")
-                    sorted_count += 1
-                    continue
-
                 # Dated special not listed in TSV (e.g. standalone spin-off special)
-                if is_special_episode(fn, specials_pattern):
+                if answer is None and fp not in repeats:
                     if has_specials_script:
                         # Delegate to sort_specials.sh
                         if dry_run:
@@ -44035,7 +44518,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                 subprocess.run(['bash', specials_script, fp], check=True, cwd=series_dir)
                                 print(f"    {fn} -> sort_specials.sh")
                             except subprocess.CalledProcessError as e:
-                                _nonfatal_err("00204", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
+                                _nonfatal_err("00211", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
                                 failed_count += 1
                                 continue
                     else:
@@ -44054,26 +44537,24 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                     sorted_count += 1
                     continue
 
-                # No TSV match — SKIP, do not silently invent SxxEyy.
-                # The destructive fallback that used to assign
-                # `latest_season + next_available_episode` was removed
-                # because it baked arbitrary episode numbers into
-                # filenames whenever the TSV was incomplete or wrong
-                # for the series (see Heimatbilder/Die_Millionenshow
-                # incident).  An SxxEyy assignment must come from a
-                # certain source: TSV date match, filename pattern,
-                # or future explicit --fuzzy override.
-                _hint = f"date {iso_date} not in TSV"
-                if all_episodes:
-                    _hint += f" ({len(all_episodes)} eps known)"
-                else:
-                    _hint += " (no scraped episode list)"
-                _refresh_hint = (
-                    "cached TSV not refreshed (--offline); re-run without -O or with --force-tsv"
-                    if OFFLINE else "refresh TSV (--force-tsv)"
-                )
+                # No certain episode -- SKIP, never invent one: a number from an
+                # incomplete list, or from the list of another series, ends up
+                # in the file's name and hides the right one.
                 print(f"    [skip] {fn}")
-                print(f"           {_hint} — fix series match (--mismatched) or {_refresh_hint}, then re-run with --redo")
+                if answer is None:
+                    print(f"           {file_date:%Y-%m-%d} is not in the episode list; it may repeat {repeats[fp]}")
+                    print("           — put its number in its name, S01E02")
+                elif answer.state == 'ambiguous':
+                    print(f"           {answer.why}")
+                    print("           — put the one it is, or both (S01E02-E03), in its name")
+                else:
+                    _refresh_hint = (
+                        "re-run without -O or with --force-tsv (cached TSV not refreshed: --offline)"
+                        if OFFLINE else "refresh TSV (--force-tsv)"
+                    )
+                    print(f"           {answer.why}")
+                    print(f"           — fix series match (--mismatched), {_refresh_hint},"
+                          " or put its number in its name, S01E02")
                 skipped_count += 1
                 continue
 
@@ -44362,7 +44843,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
                         result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
                         if result.returncode != 0:
-                            _nonfatal_err("00205", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
+                            _nonfatal_err("00212", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
                             movie_failed += 1
                             lib_failed_count += 1
                             continue
@@ -44406,7 +44887,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                     else:
                                         print(f"      ⚠ touch placeholder failed: {os.path.basename(src_path)} ({tr.stderr.strip()})")
                         else:
-                            _nonfatal_err("00206", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
+                            _nonfatal_err("00213", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
                             movie_failed += 1
                             lib_failed_count += 1
                         for line in stays:
@@ -44738,7 +45219,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
     label_args: list from argparse nargs='+', first element is label, rest is scope.
     action: 'add' or 'remove'."""
     if len(label_args) < 2:
-        err("00207", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
+        err("00214", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
             f"  Usage: my-plex --{action}-label 'my-label' Movie:123\n"
             f"         my-plex --{action}-label 'my-label' 'Tagesschau'\n"
             f"         my-plex --{action}-label 'my-label' lib6\n"
@@ -44759,7 +45240,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
         except SystemExit:
             obj_keys = []
         if not obj_keys:
-            err("00208", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
+            err("00215", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
                 f"  Use --help {action}-label for usage.")
 
     if not obj_keys:
@@ -44832,7 +45313,7 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
         for key, cached_obj in PLEX_Media.OBJ_BY_ID.items():
             if cached_obj.get('id') == plex_id and cached_obj['type'] != 'Collection':
                 return cached_obj, key
-        err("00209", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
+        err("00216", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
     except ValueError:
         pass
 
@@ -44853,9 +45334,9 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
     elif len(matches) > 1:
         match_strs = [f"{k} ({o.get('title', '?')})" for o, k in matches[:5]]
         suffix = f' ... and {len(matches)-5} more' if len(matches) > 5 else ''
-        err("00210", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
+        err("00217", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
             f"  Matches: {', '.join(match_strs)}{suffix}")
-    err("00211", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
+    err("00218", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
 
 
 def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'error']:
@@ -44871,7 +45352,7 @@ def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'e
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00212", f"Failed to fetch media item from Plex server: {e}")
+        err("00219", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label already exists
     if label in [l.tag for l in item.labels]:
@@ -44904,7 +45385,7 @@ def remove_label_from_item(label: str, plex_id: str) -> Literal['not_found', 're
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00213", f"Failed to fetch media item from Plex server: {e}")
+        err("00220", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label exists
     if label not in [l.tag for l in item.labels]:
@@ -47259,7 +47740,7 @@ def _refuse_words_rewritten_beside(flag: str, takes: str) -> None:
     if not _ARGV_REWRITTEN:
         return
     words = ", ".join(f"'{w}'" for w, _ in _ARGV_REWRITTEN)
-    err("00214", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
+    err("00221", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
                  f"which takes only {takes} and exits before any --list filter is read.\n"
                  "Possible reasons:\n"
                  "  - the word was meant for another option, or as a second value\n"
@@ -47294,7 +47775,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     if _missing_val is not None:
         # v2.0 (nargs='*'): bare --missing gives [] — treat as "no series ref"
         if _missing_val is True or _missing_val == [] or _missing_val == '':
-            err("00215", "--missing requires a series reference (title, Plex ID, or filepath)\n"
+            err("00222", "--missing requires a series reference (title, Plex ID, or filepath)\n"
                 "  Usage: my-plex --missing <show>\n"
                 "         my-plex <library> --missing  (all series in library)\n"
                 "         my-plex <show> --missing     (specific series)\n"
@@ -47353,7 +47834,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         sync_target = safe_getattr(args, 'plex_disk_sync', None)
     if sync_target is not None:
         if args.force:
-            err("00216", SYNC_REFUSES_FORCE)
+            err("00223", SYNC_REFUSES_FORCE)
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         target = _collapse_scope_arg(sync_target)
         print("=== Phase 1: Syncing disk markers → Plex ===")
@@ -47615,7 +48096,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     # Validate parameter dependencies BEFORE checking if commands should run
     # Check if --type is used without --list, --duplicates, or --broken
     if safe_getattr(cmd_args, 'type', None) and not (safe_getattr(cmd_args, 'list', False) or safe_getattr(cmd_args, 'duplicates', False) or safe_getattr(cmd_args, 'broken', False)):
-        err("00217", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
+        err("00224", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
 
     # Check if --resolve is used without a resolve-capable command.
     # Resolve-capable commands today: --duplicates, --no-audio-language,
@@ -47633,14 +48114,14 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         or safe_getattr(cmd_args, 'problems', None) is not None
     )
     if safe_getattr(cmd_args, 'resolve', False) and not _resolve_capable_flags:
-        err("00218", "--resolve can only be used together with one of:\n"
+        err("00225", "--resolve can only be used together with one of:\n"
                   "  --duplicates / --no-audio-language / --junk / --naming /\n"
                   "  --unmatched / --bad-structure / --problems\n"
                   "Example: my-plex --problems --resolve")
 
     # Check if --collections is used without a library (global context = no library)
     if safe_getattr(cmd_args, 'collections', False):
-        err("00219", "--collections requires a library name.\nExample: my-plex lib1 --collections")
+        err("00226", "--collections requires a library name.\nExample: my-plex lib1 --collections")
 
     # Handle --problems: run all problem detection checks with summary
     problems_val = safe_getattr(cmd_args, 'problems', None)
@@ -47739,7 +48220,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
 
     # --tsv/--scrape requires --problems (which already returned above)
     if safe_getattr(cmd_args, 'tsv', False):
-        err("00220", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
+        err("00227", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
 
     # Handle --unmatched [SCOPE]: list items not matched by Plex metadata agent
     unmatched_val = safe_getattr(cmd_args, 'unmatched', None)
@@ -47852,7 +48333,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                                    or safe_getattr(args, 'rename_list', None))
         scope = naming_val if isinstance(naming_val, list) and naming_val else None
         if rename_list and (scope or revert):
-            err("00221", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
+            err("00228", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
                          "Example: my-plex --naming --rename-list renames.tsv")
         _mode = '--revert' if revert else ('--resolve' if resolve else 'preview')
         print(f"\n--- Naming ({_mode}) ---")
@@ -48122,14 +48603,14 @@ def detect_PLEX_OBJ_TYPE(args: argparse.Namespace, obj: str) -> str | None: # de
         else:
             if DBG: print( f"{DBGPFX}detect_PLEX_OPJ_TYPE: obj is NOT of type '{obj_type}'" )
     return None
-    #err("00222", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
+    #err("00229", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
 
 def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args_list: list[str]) -> list[str]:
     """ obj_args_list will be all remaining_args when PLEX_OBJ was found.
         --> we will try parse ALL. If this fails pop off last one, try again, ... until we might succeed."""
     if DBG: print( f"{DBGPFX}execute_plex_cmd(args={_namespace_text(args)}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
-    if obj_type not in PLEXOBJ[PARSER]: err("00223", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
-    if obj_type not in PLEXOBJ[FN]: err("00224", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[PARSER]: err("00230", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[FN]: err("00231", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     obj_parser: argparse.ArgumentParser = PLEXOBJ[PARSER][obj_type]
     remaining_args: list[str] = []
     no_args_given = len(obj_args_list) == 0
@@ -48182,7 +48663,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         _early_sync = safe_getattr(args, 'sync', None)
     if _early_sync is not None and not remaining_args:
         if args.force:
-            err("00225", SYNC_REFUSES_FORCE)
+            err("00232", SYNC_REFUSES_FORCE)
         _dry_run = safe_getattr(args, 'dry_run', False)
         # Inline equivalent of execute_global_commands._collapse_scope_arg.
         if _early_sync is True:
@@ -48221,7 +48702,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     # If arg is still in unparsed, it means it wasn't recognized as a valid global command flag
                     if cmd_args is not None and arg in unparsed:
                         # The flag wasn't recognized - it's an invalid flag
-                        err("00226", f"Invalid flag '{arg}'. Not a recognized global command flag."
+                        err("00233", f"Invalid flag '{arg}'. Not a recognized global command flag."
                                      + _flag_hint(arg))
                     if cmd_args is not None: # if we found GLOBAL_CMD: execute && continue
                         if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {_namespace_text(cmd_args)}" )
@@ -48248,10 +48729,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         else:                      # no PLEXOBJECT and NO GLOBAL_CMD
             match state:
                 case 0:            # in state 0 this should not be: every param needs to be /either/ PLEXOBJECT /or/ GLOBAL_CMD!
-                    if obj is None: err("00227", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
+                    if obj is None: err("00234", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
                     # Series helpful error with available libraries
                     available_libs = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-                    err("00228", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
+                    err("00235", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
                 case 1: # PLEXOBJECT of obj_type found (before): And now NO GLOBAL_CMD & NO new PLEXOBJ --> add arg to obj_args_list
                     obj_args_list.append(arg)
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1| Found new arg for obj_args_list --> now {len(obj_args_list)} items." )
@@ -48259,10 +48740,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1 --> state 3| as no remaining_args left!" )
                     state = 3;
                 case _: # state 2 should NEVER happen here as state 2 should only be set IF PLEXOBJECT FOUND and then directly USED below!
-                    err("00229", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+                    err("00236", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         # We have PLEX_OBJECT obj + obj_args_list + obj_type and EITHER
-        if (state != 2 and state != 3): err("00230", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+        if (state != 2 and state != 3): err("00237", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         execute_plex_cmd(args, obj, obj_type, obj_args_list)  # pyright: ignore[reportArgumentType]  # states 2 and 3 come only after obj and obj_type were set
         match state:
@@ -48318,7 +48799,7 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
             with open(path) as f:
                 return f.readline().strip()
         except OSError as e:
-            err("00231", f"{flag} @{path}: cannot read it -- {e}")
+            err("00238", f"{flag} @{path}: cannot read it -- {e}")
     print(f"\n\u26a0  WARNING: {flag} was given its value on the command line.\n"
           f"   It is now in your shell history, and `ps auxww` showed it to every\n"
           f"   user on this machine while my-plex ran.\n"
@@ -48363,7 +48844,7 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
     msg = ("Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
     if _config_must_stop(msg):
-        err("00232", msg)
+        err("00239", msg)
 
 
 def main():
@@ -48405,6 +48886,7 @@ def main():
     _OPTION_TO_HELP_TOPIC = {
         '--reencode': 'reencode', '--renumber': 'renumber', '--problems': 'problems', '--broken': 'broken',
         '--scan': 'scan', '--missing': 'missing', '--unmatched': 'unmatched',
+        '--get-episode-infos': 'get-episode-infos',
         '--unsorted': 'unsorted', '--mismatched': 'mismatched', '--junk': 'junk',
         '--orphaned': 'orphaned',
         '--naming': 'naming', '--rename-list': 'naming',
@@ -48466,7 +48948,7 @@ def main():
     # config its old twin --config-file names is not read first.
     _before_dashdash = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
     if any(a.split('=', 1)[0] == '--create' for a in _before_dashdash):
-        err("00233", "Invalid flag '--create'." + _flag_hint('--create'))
+        err("00240", "Invalid flag '--create'." + _flag_hint('--create'))
     # No abbreviations, as in every other parser of the tool: here a prefix of
     # --create-config ('--creat FILE') would write a config nobody asked for.
     config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -48509,7 +48991,7 @@ def main():
             if any(w in _CREATE_CONFIG_QUIET for w in _beside):
                 _hint += ("\n  Without a FILE the template on stdout is this run's only output:"
                           " -Q would silence it.")
-            err("00234", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
+            err("00241", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
                          + ", ".join(f"'{w}'" for w in _beside)
                          + " beside --create-config, which takes only its FILE, -V, -VV, -D, -DD,"
                            " and -Q only with a FILE."
@@ -48528,16 +49010,16 @@ def main():
             # the link first: isdir and isfile look through it
             _kind = ('a link' if os.path.islink(target) else 'a directory' if os.path.isdir(target)
                      else 'a file' if os.path.isfile(target) else 'something else')
-            err("00235", f"refusing to write the config: {target} exists ({_kind})")
+            err("00242", f"refusing to write the config: {target} exists ({_kind})")
         except OSError as e:
-            err("00236", f"cannot create the config {target}: {e.strerror}")
+            err("00243", f"cannot create the config {target}: {e.strerror}")
         try:
             os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask took away
             with os.fdopen(fd, 'w') as f:
                 f.write(config_content)
         except OSError as e:
             os.unlink(target)  # created by this run a moment ago: no half config left
-            err("00237", f"cannot write the config {target}: {e.strerror}")
+            err("00244", f"cannot write the config {target}: {e.strerror}")
         print(f"Created config file: {target} (mode 0600)")
         print(f"Please edit this file to set your PLEX_URL and PLEX_TOKEN (or PLEX_XML_URL)")
         sys.exit(0)
@@ -48717,6 +49199,8 @@ def main():
         '--missing', '--reencode', '--problems',
         # several items, all consumed by the flag (only the first was protected)
         '--add-to', '--remove-from', '--create-playlist', '--search',
+        # a series' name, whatever is in it: never a filter
+        '--get-episode-infos',
     }
     _in_variadic_window = False
     _i = 1
@@ -49191,6 +49675,7 @@ def main():
     main_parser.add_argument('--cpu-budget', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--excess-versions', metavar='LIMIT', type=int, help=argparse.SUPPRESS)  # Consumed here to protect LIMIT from CMD_OR_PLEXOBJECT
     main_parser.add_argument('--missing', metavar='SHOW', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
+    main_parser.add_argument('--get-episode-infos', metavar='SERIES', default=None, help="Print the episodes of a series, listed and held, and which one each broadcast on standard input is, for another program to read. Writes nothing, asks no website. Use --help get-episode-infos for details.")
     main_parser.add_argument('--all', action='store_true', help=argparse.SUPPRESS, default=False)
     main_parser.add_argument('--unmatched', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--unsorted', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
@@ -49360,7 +49845,7 @@ def main():
     try:
         (args, remaining_args) = main_parser.parse_known_args()
     except (argparse.ArgumentError, SystemExit) as e:
-        err("00238", f"{e}\nUse --help to see available options.")
+        err("00245", f"{e}\nUse --help to see available options.")
     # A near-miss is answered by the flag it misses, before any positional
     # word is judged: otherwise `--creat FILE` is refused for its FILE.
     _known = {o for p in (main_parser, GLOBAL_CMD_PARSER)
@@ -49368,14 +49853,14 @@ def main():
     for _w in remaining_args:
         _m = _meant_flag(_w, _known)
         if _m is not None:
-            err("00239", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
+            err("00246", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
     # The second root check.  The first one, in my_plex_boot.main(), judged
     # argv before any parser existed; whether this run IS a help request is
     # the parser's answer, so a root run it misjudged as print-only stops
     # here, before any command runs.  (The bare run is the usage, and
     # --version was answered at import.)
     if _AS_ROOT and args.help is None and len(sys.argv) > 1:
-        err("00240", _boot.root_refusal())
+        err("00247", _boot.root_refusal())
     DBG = args.debug
     DEEPDBG = args.deepdebug
     VRB = args.verbose
@@ -49410,24 +49895,24 @@ def main():
             args.update_cache or args.sort_new or args.mv or args.reencode is not None
             or args.plex2disk is not None or safe_getattr(args, 'map_to_filename', None) is not None
             or args.disk2plex is not None
-            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00216 / 00225
+            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00223 / 00232
             or (args.unsorted and args.fix)
             or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
-        err("00241", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
+        err("00248", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
             " --plex2disk, --disk2plex or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache and not args.help:
-        err("00242", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
+        err("00249", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
     # Check if --rename-list is used without --naming
     if args.rename_list and args.naming is None and not args.help:
-        err("00243", "--rename-list can only be used together with --naming.\n"
+        err("00250", "--rename-list can only be used together with --naming.\n"
                      "Example: my-plex --naming --rename-list renames.tsv")
 
     # Before the confirmations below: nobody is asked about an update that cannot run
     if args.offline and (args.update_cache or args.scan) and not args.help:
-        err("00244", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
+        err("00251", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
             "but --offline is active (-O, or OFFLINE in the config): nothing was updated.")
 
     # Confirm --force-plex operation (deletes cache and rebuilds)
@@ -49491,6 +49976,7 @@ def main():
                 '--junk':                    'junk',
                 '--episode-numbering-issues':'episode-numbering-issues',
                 '--missing':                 'missing',
+                '--get-episode-infos':       'get-episode-infos',
                 '--sort-new':                'sort-new',
                 '--plex2disk':               'plex2disk',
                 '--disk2plex':               'disk2plex',
@@ -49543,7 +50029,8 @@ def main():
     AUTO_YES = args.yes
     AUTO_NO = args.no
     FORMAT = args.format
-    OFFLINE = args.offline
+    # --get-episode-infos answers from what is here: no website, no SSH, nothing written.
+    OFFLINE = args.offline or args.get_episode_infos is not None
 
     # A secret typed on the command line is resolved -- and reported -- before
     # anything reads it.
@@ -49563,7 +50050,7 @@ def main():
     args.plex_url = PLEX_URL
     args.plex_token = PLEX_TOKEN
 
-    READ_ONLY_MODE = args.verify_cache  # Enable read-only mode for --verify-cache (--info is handled in execute_global_commands)
+    READ_ONLY_MODE = args.verify_cache or args.get_episode_infos is not None  # (--info is handled in execute_global_commands)
     if DBG: print(f"{DBGPFX}args : {_namespace_text(args)}\n{DBGPFX}remaining_args : {remaining_args}")
     # ensuring remaining_args has ALL the potential [GLOBAL_CMDs] + [PLEXOBJECTs] + [PLEXOBJ_CMDS]:
     # Re-inject --info (consumed by main_parser to protect its value from CMD_OR_PLEXOBJECT)
@@ -49875,6 +50362,14 @@ def main():
     #init_plex(args, all=False, server=True, library=True)
     #if DBG: print_obj(brute_force_search("Episode:2579"), "res", DBGPFX, depth=0)
 
+    if args.get_episode_infos is not None:
+        try:
+            _request_text = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8')
+        except UnicodeDecodeError as e:
+            err("00252", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
+        cmd_get_episode_infos(args.get_episode_infos, _request_text)
+        sys.exit(0)
+
     # Handle --verify-cache command (must be done after init_plex so cache is loaded)
     if args.verify_cache:
         verify_cache()
@@ -49968,7 +50463,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00245",
+    err("00253",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -49983,7 +50478,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00246",
+    err("00254",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"
