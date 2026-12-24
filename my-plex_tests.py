@@ -15516,7 +15516,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     raise RuntimeError('killed')
                 return real_rename(path, name, remote_host=remote_host)
 
-            with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE}'}}), \
+            with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{{TITLE}}'}}), \
                  mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {
                      'library1': [os.path.join(root, 'library1')]}}}), \
                  mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
@@ -18498,7 +18498,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
                 self._press_ctrl_c()
             return True, None
 
-        with mock.patch.object(self.mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE}'}}), \
+        with mock.patch.object(self.mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{{TITLE}}'}}), \
              mock.patch.object(self.mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/lib']}}}), \
              mock.patch.object(self.mp, 'load_disk_map_sidecar', return_value=sidecar), \
              mock.patch.object(self.mp, 'rename_file', side_effect=_rename), \
