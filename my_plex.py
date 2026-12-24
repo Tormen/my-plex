@@ -6462,7 +6462,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("EPISODES.TSV:")
             print("  The file episodes.tsv in the series directory caches scraped data.")
-            print("  Auto-updated when older than 24 hours.")
+            print("  Auto-updated when older than 24 hours, or when the source is another one.")
+            print("  With -O / --offline it is read as it is: nothing is fetched or written.")
             print()
             print("  Format:")
             print("    # source: tvdb")
@@ -7661,6 +7662,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  SSH   = SSH to Plex server (file operations, DB reads)")
             print("  DB    = direct SQLite read of Plex database via SSH")
             print("  API   = Plex HTTP API (plexapi library)")
+            print()
+            print("--missing also reads each series' episodes.tsv. Without -O it fetches that")
+            print("list from the web when it is missing, older than 24 hours or from another")
+            print("source; with -O it answers from the list on disk and says when that is old.")
             print()
             print("With -O / --offline, any command that needs SSH, DB, or API will fail")
             print("with a clear error message.")
@@ -35352,7 +35357,8 @@ class EpisodeTsvRow(_EpisodeTsvRowDetails):
 
 
 def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow]] | tuple[None, None]:
-    """Read episodes.tsv from local or remote path (falls back to SSH if local file missing).
+    """Read episodes.tsv from local or remote path (falls back to SSH if local file missing,
+    except with --offline, which opens no connection).
 
     Returns: (metadata_dict, episodes_list) where
         metadata_dict: {'source': str, 'slug': str, 'series_id': str, 'updated': str,
@@ -35366,8 +35372,8 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
     lines_iter: io.TextIOWrapper | list[str] | None = None
     if os.path.isfile(tsv_path):
         lines_iter = open(tsv_path, 'r', encoding='utf-8')
-    elif not PLEX_DB_REMOTE_HOST:
-        return None, None   # local library, and the file is not there
+    elif OFFLINE or not PLEX_DB_REMOTE_HOST:
+        return None, None   # nowhere else to look, and the file is not there
     else:
         # Try reading via SSH from server path
         server_path = get_server_path(os.path.dirname(tsv_path))
@@ -36137,6 +36143,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     3. Dispatch to source-specific scraper
     4. Write updated episodes.tsv
 
+    With --offline the list on disk is the answer, whatever its age and even with
+    force: no request is made and nothing is written.
+
     Args:
         series_title: Plex series title
         series_dir: local directory containing the series
@@ -36154,6 +36163,9 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     if metadata is None or existing_episodes is None:     # both None, or neither
         metadata = {}
         existing_episodes = []
+
+    if OFFLINE:
+        return metadata, existing_episodes
 
     # Check if update needed
     if not force and not is_episodes_tsv_stale(tsv_path):
@@ -37050,8 +37062,16 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     # Load or update episodes.tsv
     tsv_path = get_episodes_tsv_path(series_dir)
 
-    existing_meta, _ = read_episodes_tsv(tsv_path)
-    if existing_meta is not None:
+    existing_meta, all_episodes = read_episodes_tsv(tsv_path)
+    metadata = existing_meta
+    if OFFLINE:
+        if existing_meta is None or not all_episodes:
+            print(f"  >> No episode list in {tsv_path}, and --offline fetches none: run it again without -O.")
+            return
+        old_source = existing_meta.get('source', '')
+        if (old_source and old_source != source) or is_episodes_tsv_stale(tsv_path):
+            print(f"  >> Not refreshed (--offline): the list is of {existing_meta.get('updated') or '?'}, from {old_source or '?'}")
+    elif existing_meta is not None:
         old_source = existing_meta.get('source', '')
         if old_source and old_source != source:
             print(f"  >> Re-scraping: source changed ({old_source} → {source})...")
@@ -37059,8 +37079,6 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
         elif is_episodes_tsv_stale(tsv_path):
             print(f"  >> Updating episodes.tsv (stale)...")
             metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, external_ids=external_ids)
-        else:
-            metadata, all_episodes = read_episodes_tsv(tsv_path)
     else:
         print(f"  >> No episodes.tsv found — scraping {source}...")
         metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True, external_ids=external_ids)
@@ -48853,6 +48871,11 @@ def main():
     if args.from_scratch and not args.update_cache:
         err("00239", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
+    # Before the confirmations below: nobody is asked about an update that cannot run
+    if args.offline and (args.update_cache or args.scan) and not args.help:
+        err("00240", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
+            "but --offline is active (-O, or OFFLINE in the config): nothing was updated.")
+
     # Confirm --force-plex operation (deletes cache and rebuilds)
     if args.from_scratch and args.update_cache:
         print("\n" + "="*76)
@@ -49381,7 +49404,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00240",
+    err("00241",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -49396,7 +49419,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00241",
+    err("00242",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"

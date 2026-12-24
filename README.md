@@ -659,6 +659,9 @@ my-plex Series:5191 --renumber --fix --try
 # Missing episodes for a series
 my-plex --missing 'Tagesschau'
 
+# Missing episodes from the episode list on disk: nothing fetched, nothing written
+my-plex --offline --missing 'Tagesschau'
+
 # Missing episodes for all shows in a library
 my-plex lib6 --missing
 

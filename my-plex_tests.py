@@ -16,6 +16,7 @@ import sys
 import ast
 import re
 import inspect
+import itertools
 import pickle
 import io
 import contextlib
@@ -6275,6 +6276,167 @@ class TestSortNew(unittest.TestCase):
         sort_body = content[sort_start:sort_end]
         self.assertIn('bare_num_match', sort_body)
         self.assertIn('[leading-num]', sort_body)
+
+
+class TestMissingOffline(unittest.TestCase):
+    """`-O --missing SERIES` answers from the episodes.tsv on disk: it scraped
+    the web and rewrote the file, as the list was from another source and old."""
+
+    SOURCE = 'fernsehserien.de'
+    HEAD = '# source: {}\n# updated: 2020-01-02\nseason\tepisode\tdate\ttitle\toriginal_title\n'
+    ROWS = ''.join(f'1\t{n}\t2015-01-{n:02d}\tTeil {n}\t\n' for n in (1, 2, 3))
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix='my-plex-missing-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.tsv = os.path.join(self.dir, 'episodes.tsv')
+
+    def _list_on_disk(self, source: str, age_days: int, rows: str = ROWS) -> None:
+        with open(self.tsv, 'w') as f:
+            f.write(self.HEAD.format(source) + rows)
+        os.chmod(self.tsv, 0o660)
+        then = time.time() - age_days * 86400
+        os.utime(self.tsv, (then, then))
+
+    def _state(self) -> list[tuple[str, int, int, bytes]]:
+        """Every file of the series' folder: name, mode, mtime and content."""
+        state: list[tuple[str, int, int, bytes]] = []
+        for name in sorted(os.listdir(self.dir)):
+            path = os.path.join(self.dir, name)
+            with open(path, 'rb') as f:
+                state.append((name, os.stat(path).st_mode, os.stat(path).st_mtime_ns, f.read()))
+        return state
+
+    @contextlib.contextmanager
+    def _world(self, offline: bool = True, host: str = 'plex-server') -> Generator[tuple[Any, Any], None, None]:
+        """The series in the cache with episodes 1 and 2, a Plex server on HOST
+        ('': this machine), and a web that knows a fourth episode; yields the two mocks that
+        record a request to the web and a started program."""
+        from unittest import mock
+        fresh = [{'season': 1, 'episode': n, 'date': f'2015-01-{n:02d}', 'title': f'Neu {n}', 'original_title': ''}
+                 for n in (1, 2, 3, 4)]
+        on_disk: dict[str, dict[str, dict[str, dict[str, list[str]]]]] = {'Series:3295': {'S01': {'E01': {}, 'E02': {}}}}
+        web = mock.MagicMock(return_value=({'slug': 'tagesschau'}, fresh))
+        run = mock.MagicMock(return_value=subprocess.CompletedProcess([], 1, '', ''))
+        media = self.mp.PLEX_Media
+        series = {'type': 'Series', 'type_str': 'Series', 'id': 3295, 'title': 'Tagesschau',
+                  'library': 'lib5', 'file': self.dir}
+        with mock.patch.multiple(self.mp, OFFLINE=offline, PLEX_DB_REMOTE_HOST=host,
+                                 _scrape_fernsehserien_de=web, _scrape_tvdb=web, _scrape_tmdb=web), \
+             mock.patch.object(media, 'OBJ_BY_ID', {'Series:3295': series}), \
+             mock.patch.object(media, 'OBJ_BY_LIBRARY', {'lib5': {'Series': ['Series:3295']}}), \
+             mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', on_disk), \
+             mock.patch('urllib.request.urlopen', web), mock.patch('subprocess.run', run):
+            yield web, run
+
+    def _missing(self) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd_missing('Series:3295', self.SOURCE)
+        return out.getvalue()
+
+    def test_offline_missing_answers_from_the_list_on_disk(self):
+        """Another source, an old list, both, neither: no request, no ssh,
+        the file as it was, and the missing episode named."""
+        lists = (('tmdb', 0, True), (self.SOURCE, 9, True), ('tmdb', 9, True), (self.SOURCE, 0, False))
+        for (source, age, old), host in itertools.product(lists, ('', 'plex-server')):
+            with self.subTest(source=source, age=age, host=host), self._world(host=host) as (web, run):
+                self._list_on_disk(source, age)
+                before = self._state()
+                out = self._missing()
+                self.assertEqual((web.mock_calls, run.mock_calls), ([], []))
+                self.assertEqual(self._state(), before)
+                self.assertIn('Teil 3', out)
+                self.assertNotIn('Teil 2', out)
+                self.assertNotRegex(out, r'(?i)scrap|updating')
+                self.assertEqual(f'Not refreshed (--offline): the list is of 2020-01-02, from {source}' in out, old, out)
+
+    def test_offline_missing_without_a_list_says_so(self):
+        """No list, or one without episodes: nothing is fetched, by the web or
+        by ssh, nothing is written, and the line says how to get one."""
+        for rows in (None, ''):
+            with self.subTest(rows=rows), self._world() as (web, run):
+                if rows is not None:
+                    self._list_on_disk(self.SOURCE, 9, rows)
+                before = self._state()
+                out = self._missing()
+                self.assertEqual((web.mock_calls, run.mock_calls), ([], []))
+                self.assertEqual(self._state(), before)
+                self.assertIn(f'No episode list in {self.tsv}, and --offline fetches none: run it again without -O.', out)
+
+    def test_offline_scrape_returns_the_list_on_disk(self):
+        """Whoever asks the scraper offline, with force too, gets that list."""
+        with self._world() as (web, run):
+            self._list_on_disk('tmdb', 9)
+            before = self._state()
+            meta, episodes = scrape_episodes('Tagesschau', self.dir, source=self.SOURCE, force=True)
+            self.assertEqual((web.mock_calls, run.mock_calls), ([], []))
+            self.assertEqual(self._state(), before)
+        self.assertEqual((meta['source'], len(episodes)), ('tmdb', 3))
+
+    def test_online_missing_still_refreshes(self):
+        """The control: without -O the same old list is fetched anew."""
+        with self._world(offline=False, host='') as (web, _run):
+            self._list_on_disk('tmdb', 9)
+            out = self._missing()
+        self.assertEqual(web.call_count, 1)
+        self.assertIn('Neu 4', out)
+        with open(self.tsv) as f:
+            self.assertIn('Neu 4', f.read())
+
+    def test_a_cache_update_is_refused_offline(self):
+        """`-O --update-cache` started ssh; as --help offline says, it fails
+        with a clear error, --scan too, before any confirmation is asked, and
+        the cache is as it was.  Its --help is still shown."""
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            with open(conf, 'a') as f:
+                f.write("PLEX_DB_REMOTE_HOST = 'plex-server'\n")
+            log, cache_file = os.path.join(d, 'ssh.log'), os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'rb') as f:
+                before = f.read()
+            for argv in (('--update-cache',), ('--update-cache', '--force-plex'), ('--scan', 'library1')):
+                with self.subTest(argv=argv):
+                    r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', *argv],
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                       timeout=E2E_TIMEOUT, env=_fake_ssh_env(log=log))
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn(f'{argv[0]} reads from the Plex server, but --offline is active', r.stdout + r.stderr)
+                    self.assertNotIn('Are you sure', r.stdout + r.stderr)
+                    self.assertFalse(os.path.exists(log), 'ssh was started')
+                    with open(cache_file, 'rb') as f:
+                        self.assertEqual(f.read(), before)
+            r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', '--update-cache', '--help'],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=E2E_TIMEOUT,
+                               env=_fake_ssh_env(log=log))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('--force-tsv', r.stdout)
+
+    def test_the_command_itself_stays_offline(self):
+        """`my-plex -O --missing 'Une Serie'` as typed.  Its web is a proxy
+        nobody listens on, so a request that is made reaches nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            cache_file = os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'rb') as f:
+                cache = pickle.load(f)
+            cache['obj_by_id']['Series:10']['file'] = self.dir
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            with open(conf, 'a') as f:
+                f.write("PLEX_DB_REMOTE_HOST = 'plex-server'\n")
+            self._list_on_disk('tmdb', 9)
+            before, log = self._state(), os.path.join(d, 'ssh.log')
+            env = dict(_fake_ssh_env(log=log), http_proxy='http://127.0.0.1:9', https_proxy='http://127.0.0.1:9')
+            r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', '--missing', 'Une Serie',
+                                '--source', self.SOURCE],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('Not refreshed (--offline): the list is of 2020-01-02, from tmdb', r.stdout)
+            self.assertIn('Teil 3', r.stdout)
+            self.assertEqual(self._state(), before)
+            self.assertFalse(os.path.exists(log), 'ssh was started')
 
 
 class TestMissingE2E(unittest.TestCase):
@@ -25675,7 +25837,7 @@ _UNITTEST_SCOPES = {
                    TestExcessVersions, TestExcessVersionsMainParser,
                    TestVersionStringCollision, TestDuplicatesScope],
     'episodes':   [TestEpisodesTSV, TestDateExtraction, TestSpecialDetection,
-                   TestMissingEpisodes, TestMissingE2E, TestCustomDateExtractors,
+                   TestMissingEpisodes, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,
