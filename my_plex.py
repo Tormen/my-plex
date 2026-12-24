@@ -41269,7 +41269,9 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
     """Drain any pending move-state files left from prior runs.
 
     For files at status 'moved' we attempt restore (looks up the new
-    ratingKey via the cache's obj_by_filepath index).  For 'snapshotted'
+    ratingKey via the cache's obj_by_filepath index).  An episode is found by
+    its new path only and stays pending until the cache has it: its folder, its
+    title and its year are those of other episodes too.  For 'snapshotted'
     only (item never actually moved) we discard the snapshot — there's
     nothing to restore against.  At the end, any Plex Collection in the
     source library that we just drained to zero members is auto-deleted.
@@ -41307,6 +41309,7 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
         if not new_fp:
             continue
         new_rk: int | None = None
+        by_path_only = st.get('type') == 'Episode'
         try:
             # Strategy 1: exact filepath lookup.
             _fp_entry = PLEX_Media.OBJ_BY_FILEPATH.get(new_fp) if hasattr(PLEX_Media, 'OBJ_BY_FILEPATH') else None
@@ -41318,7 +41321,7 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                     break
             # Strategy 2: filepath prefix scan (covers wrong new_filepath
             # computation in older sort-new code paths).
-            if not new_rk and new_fp:
+            if not new_rk and not by_path_only:
                 _wrapper = new_fp if new_fp.endswith('/') else (new_fp.rsplit('/', 1)[0] + '/')
                 for _fp, _ks in PLEX_Media.OBJ_BY_FILEPATH.items():
                     if _fp.startswith(_wrapper):
@@ -41330,7 +41333,7 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                         if new_rk: break
             # Strategy 3: GUID + dest_library (Plex may have merged the
             # moved file as a new VERSION of a same-GUID existing item).
-            if not new_rk:
+            if not new_rk and not by_path_only:
                 _snapshot: dict[str, Any] = st.get('snapshot') or {}
                 _g = _snapshot.get('guid') or st.get('guid') or ''
                 _dest = st.get('dest_library') or ''
@@ -41340,7 +41343,7 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                             new_rk = int(_o['id'])
                             break
             # Strategy 4: title + year + dest_library.
-            if not new_rk:
+            if not new_rk and not by_path_only:
                 _t = st.get('title') or ''
                 _y = str(st.get('year') or '')
                 _dest = st.get('dest_library') or ''

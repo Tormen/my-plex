@@ -12905,6 +12905,36 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertIn('# Strategy 3: GUID + dest_library', src)
         self.assertIn('# Strategy 4: title + year + dest_library', src)
 
+    def test_replay_gives_an_episode_s_state_to_no_other_episode(self):
+        """An episode moved to another number, its new path not in the cache
+        yet: the state went to the first episode the cache knew in that folder."""
+        from unittest import mock
+        moved, other = '/m/library1/show/s16/S16E15.mp4', '/m/library1/show/s16/S16E14.mp4'
+        records: dict[str, dict[str, Any]] = {
+            f'{kind}:{rk}': {'type': kind, 'id': rk, 'library': 'library1', 'title': 'Tagesschau', 'year': 2014,
+                             'guid': 'local://1', 'viewCount': 0}
+            for kind, rk in (('Episode', 14), ('Episode', 15), ('Movie', 14))}
+        # its type, what the cache knows, who gets the state, what stays pending
+        for kind, index, restored_on, left in (
+                ('Episode', {other: ['Episode:14']}, [], ['99.json']),
+                ('Episode', {other: ['Episode:14'], moved: ['Episode:15']}, [15], []),
+                ('Movie', {other: ['Movie:14']}, [14], [])):
+            with self.subTest(kind=kind, index=index), tempfile.TemporaryDirectory() as state_dir:
+                on: list[int] = []
+
+                def restore(_plex: object, rk: int, _snapshot: object, _library: str, on: list[int] = on) -> list[str]:
+                    on.append(rk)
+                    return []
+                with mock.patch.multiple(self.m, _MOVE_STATE_DIR=state_dir, _restore_plex_item_state=restore,
+                                         update_and_save_cache=mock.Mock()), \
+                        mock.patch.multiple(self.m.PLEX_Media, OBJ_BY_FILEPATH=index, OBJ_BY_ID=records):
+                    self.m._move_state_write({
+                        'version': 1, 'status': 'moved', 'old_rk': 99, 'new_filepath': moved, 'type': kind,
+                        'title': 'Tagesschau', 'year': 2014, 'guid': 'local://1', 'dest_library': 'library1',
+                        'snapshot': {'viewCount': 1}})
+                    counts = self.m._replay_pending_move_state(plex=mock.Mock(), quiet=True)
+                    self.assertEqual((on, counts, os.listdir(state_dir)), (restored_on, (len(restored_on), 0), left))
+
     def test_cleanup_emptied_source_collections_skips_nonempty(self):
         """The cleanup must NOT delete a Plex Collection that still has members,
         even if its name matches a snapshotted source collection."""
