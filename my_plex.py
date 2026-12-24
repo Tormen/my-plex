@@ -9136,7 +9136,7 @@ def _write_atomically(path: str, text: str, mode: int = 0o600) -> None:
     keep = os.stat(real).st_mode & 0o7777 if os.path.exists(real) else mode
     fd, tmp = tempfile.mkstemp(dir=d, prefix='.my-plex-')
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(text)
         os.chmod(tmp, keep)
         os.replace(tmp, real)
@@ -13762,8 +13762,7 @@ def save_disk_map_sidecar(sidecar: Mapping[str, Any]) -> None:
     sidecar_dir = os.path.dirname(DISK_MAP_FILE)
     if sidecar_dir and not os.path.isdir(sidecar_dir):
         os.makedirs(sidecar_dir, exist_ok=True)
-    with open(DISK_MAP_FILE, 'w', encoding='utf-8') as f:
-        json.dump(sidecar, f, indent=2, ensure_ascii=False)
+    _write_atomically(DISK_MAP_FILE, json.dumps(sidecar, indent=2, ensure_ascii=False), mode=0o644)
 
 def update_sidecar_entry(sidecar: dict[str, Any], old_path: str | None, new_path: str,
                          markers: Mapping[str, str], clean_name: str, is_dir: bool = False) -> None:
@@ -14150,6 +14149,29 @@ def _naming_sanitize(name: str) -> str:
     return name.lstrip('.').rstrip('. ').strip()
 
 
+def _mark_naming_collisions(plan: list[dict[str, str]]) -> None:
+    """Make a conflict of each rename in PLAN whose new path another one wants
+    too, or another cached file has."""
+    new_path_owners: dict[str, dict[str, str]] = {}
+    for entry in plan:
+        if entry['status'] != 'rename':
+            continue
+        owner = new_path_owners.get(entry['new_path'])
+        if owner is not None:
+            entry['status'] = owner['status'] = 'conflict'
+            entry['reason'] = owner['reason'] = (
+                f"{owner['old_path']} and {entry['old_path']} both want this name")
+        else:
+            new_path_owners[entry['new_path']] = entry
+    for entry in plan:
+        if entry['status'] != 'rename':
+            continue
+        cached_owner = PLEX_Media.OBJ_BY_FILEPATH.get(entry['new_path'])
+        if cached_owner and entry['new_path'] != entry['old_path']:
+            entry['status'] = 'conflict'
+            entry['reason'] = f"target already exists in cache ({cached_owner})"
+
+
 def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                       rules: Mapping[str, Mapping[str, Any]], sidecar: Mapping[str, Any],
                       library_roots: set[str]) -> list[dict[str, str]]:
@@ -14241,27 +14263,8 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                 _plan_one(cache_key, 'SERIES_DIR', dir_paths['series_dir'],
                           _naming_series_variables(obj), is_dir=True)
 
-    # Cross-entry collision check: two different sources demanding the SAME
-    # new path, or a new path that already belongs to another cached file.
     plan = list(entries_by_old_path.values())
-    new_path_owners: dict[str, dict[str, str]] = {}
-    for entry in plan:
-        if entry['status'] != 'rename':
-            continue
-        owner = new_path_owners.get(entry['new_path'])
-        if owner is not None:
-            entry['status'] = owner['status'] = 'conflict'
-            entry['reason'] = owner['reason'] = (
-                f"{owner['old_path']} and {entry['old_path']} both want this name")
-        else:
-            new_path_owners[entry['new_path']] = entry
-    for entry in plan:
-        if entry['status'] != 'rename':
-            continue
-        cached_owner = PLEX_Media.OBJ_BY_FILEPATH.get(entry['new_path'])
-        if cached_owner and entry['new_path'] != entry['old_path']:
-            entry['status'] = 'conflict'
-            entry['reason'] = f"target already exists in cache ({cached_owner})"
+    _mark_naming_collisions(plan)
 
     # Apply order: files first (their paths must not be invalidated by a
     # parent-dir rename), then dirs bottom-up (season → movie → series),
@@ -31072,71 +31075,104 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print("  Aborted — no changes.")
                 return 0
 
-        from datetime import date
-        applied: list[object] = []   # plan entries, only counted
-        failed: list[object] = []
-        log_entries: list[dict[str, str]] = []
-        for entry in renames:
-            old_path, new_path = entry['old_path'], entry['new_path']
-            new_name = os.path.basename(new_path)
-            is_dir = entry['rule'].endswith('_DIR')
-            # Never clobber: the plan checked the cache, the rename checks the
-            # disk -- where a change of case only finds the file itself.
-            ok, _ = rename_file(old_path, new_name, remote_host=PLEX_DB_REMOTE_HOST)
-            if not ok:
-                failed.append(entry)
-                log_entries.append({'key': entry['key'], 'rule': entry['rule'],
-                                    'old_path': old_path, 'new_path': new_path,
-                                    'status': 'failed', 'reason': 'rename failed'})
-                print(f"  ✗ FAILED  : {old_path} → {new_name}")
-                continue
+        return PLEX_Media._apply_naming(renames, sidecar, revert=False, also=(
+            f"SKIPPED   : {len(skipped)} (missing fields)", f"UNCHANGED : {len(unchanged)}"))
 
-            # ---- cache integrity (no --update-cache needed afterwards) ----
-            if is_dir:
-                _update_cache_child_paths(old_path, new_path)
-                _update_sidecar_child_paths(sidecar, old_path, new_path)
-            else:
-                obj = PLEX_Media.OBJ_BY_ID.get(entry['key'])
+    @staticmethod
+    def _rename_planned(entry: Mapping[str, str], sidecar: dict[str, Any], revert: bool) -> bool:
+        """Rename the file or folder of one --naming plan ENTRY, with its
+        siblings, the records of every item it belongs to and its entry in
+        SIDECAR (the disk_map.json payload); with REVERT the name is the one
+        from before --naming.  False, and nothing changed, when the disk refuses."""
+        from datetime import date
+        old_path, new_path = entry['old_path'], entry['new_path']
+        is_dir = entry['rule'].endswith('_DIR')
+        # Never clobber: the plan checked the cache, the rename checks the
+        # disk -- where a change of case only finds the file itself.
+        ok, _ = rename_file(old_path, os.path.basename(new_path), remote_host=PLEX_DB_REMOTE_HOST)
+        if not ok:
+            return False
+
+        # ---- cache integrity (no --update-cache needed afterwards) ----
+        if is_dir:
+            _update_cache_child_paths(old_path, new_path)
+            _update_sidecar_child_paths(sidecar, old_path, new_path)
+        else:
+            # One file can be two episodes, or be in two libraries.
+            for owner_key in dict.fromkeys([*PLEX_Media.OBJ_BY_FILEPATH.get(old_path, []), entry['key']]):
+                obj = PLEX_Media.OBJ_BY_ID.get(owner_key)
                 if obj is not None:
                     _update_cache_filepath(obj, old_path, new_path)
-                _unindex_filepath(old_path, entry['key'])
-                _index_filepath(new_path, entry['key'])
-                rename_file_siblings(old_path, new_path,
-                                     remote_host=PLEX_DB_REMOTE_HOST,
-                                     log_prefix='    ')
+                    _index_filepath(new_path, owner_key)
+            PLEX_Media.OBJ_BY_FILEPATH.pop(old_path, None)
+            rename_file_siblings(old_path, new_path,
+                                 remote_host=PLEX_DB_REMOTE_HOST,
+                                 log_prefix='    ')
 
-            # ---- sidecar: re-key + record the FIRST original ---------------
-            sidecar_entry: dict[str, Any] = sidecar.pop(old_path, None) or {}   # one disk_map.json record
-
+        # ---- sidecar: re-key, and record the FIRST original or drop it ----
+        sidecar_entry: dict[str, Any] = sidecar.pop(old_path, None) or {}   # one disk_map.json record
+        if revert:
+            sidecar_entry.pop('naming_original', None)
+            sidecar_entry.pop('renamed_at', None)
+            if sidecar_entry.get('markers'):
+                sidecar[new_path] = sidecar_entry
+        else:
             sidecar_entry.setdefault('naming_original', os.path.basename(old_path))
             sidecar_entry['renamed_at'] = date.today().isoformat()
             if is_dir:
                 sidecar_entry['is_dir'] = True
             sidecar[new_path] = sidecar_entry
+        return True
 
-            applied.append(entry)
-            log_entries.append({'key': entry['key'], 'rule': entry['rule'],
-                                'old_path': old_path, 'new_path': new_path,
-                                'status': 'renamed'})
-            print(f"  ✓ renamed : {os.path.basename(old_path)} → {new_name}")
+    @staticmethod
+    def _apply_naming(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], revert: bool,
+                      also: Sequence[str] = ()) -> int:
+        """Carry out PLAN, the renames of --naming --resolve or, with REVERT,
+        those that take them back; ALSO are more lines of the summary.
+        Returns how many were done.
 
-        save_disk_map_sidecar(sidecar)
-        update_and_save_cache(build_media_cache_dict())
+        SIDECAR is saved after every rename: it alone knows the name from
+        before.  The cache is saved and the log written once, at the end --
+        also after a Ctrl-C, which ends the loop between two renames and then
+        the run as interrupted."""
+        done_word, not_done = ('reverted', 'not reverted') if revert else ('renamed', 'not applied')
+        command = '--naming --revert' if revert else '--naming --resolve'
+        done, failed = 0, 0
+        log_entries: list[dict[str, str]] = []
+        with ctrl_c_stops_between_items():
+            for entry in plan:
+                if stop_requested():
+                    break
+                old_path, new_path = entry['old_path'], entry['new_path']
+                log_entry = {name: entry[name] for name in ('key', 'rule', 'old_path', 'new_path')}
+                log_entries.append(log_entry)
+                if PLEX_Media._rename_planned(entry, sidecar, revert):
+                    save_disk_map_sidecar(sidecar)
+                    done += 1
+                    log_entry['status'] = done_word
+                    print(f"  ✓ {done_word:<8}: {os.path.basename(old_path)} → {os.path.basename(new_path)}")
+                else:
+                    failed += 1
+                    log_entry['status'] = 'failed'
+                    print(f"  ✗ FAILED  : {old_path} → {os.path.basename(new_path)}")
 
-        print(f"\n  SUMMARY  --naming --resolve")
-        print(f"  RENAMED   : {len(applied)}")
-        print(f"  FAILED    : {len(failed)}")
-        print(f"  SKIPPED   : {len(skipped)} (missing fields)")
-        print(f"  UNCHANGED : {len(unchanged)}")
-        log_path = _write_resolve_log('naming', {
-            'total_planned': len(renames),
-            'total_renamed': len(applied),
-            'total_failed':  len(failed),
-            'entries':       log_entries,
-        })
-        if log_path:
-            print(f"  Log: {log_path}")
-        return len(applied)
+            # Still held: a Ctrl-C now does not cut the save or the log short.
+            update_and_save_cache(build_media_cache_dict())
+            print(f"\n  SUMMARY  {command}")
+            for line in (f"{done_word.upper():<10}: {done}", f"FAILED    : {failed}", *also):
+                print(f"  {line}")
+            log_path = _write_resolve_log('naming_revert' if revert else 'naming', {
+                'total_planned': len(plan),
+                f'total_{done_word}': done,
+                'total_failed': failed,
+                'entries': log_entries,
+            })
+            if log_path:
+                print(f"  Log: {log_path}")
+        if stop_requested():
+            ctrl_c_stopped(command, f"{done + failed} rename(s) done are saved and logged, "
+                                    f"{len(plan) - done - failed} {not_done}")
+        return done
 
     @staticmethod
     def _naming_revert(sidecar: dict[str, Any], scope: list[str] | None = None, dry_run: bool = False,
@@ -31183,66 +31219,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print("  Aborted — no changes.")
                 return 0
 
-        reverted, failed = 0, 0
-        log_entries: list[dict[str, str]] = []
-        entry: dict[str, Any]
-        # Ctrl-C ends the loop between two renames: the ones done are saved
-        # and logged below, then the run stops as interrupted.
-        with ctrl_c_stops_between_items():
-            for path, entry in candidates:
-                if stop_requested():
-                    break
-                original_name = entry['naming_original']
-                restored_path = os.path.join(os.path.dirname(path), original_name)
-                is_dir = bool(entry.get('is_dir'))
-                ok, _ = rename_file(path, original_name, remote_host=PLEX_DB_REMOTE_HOST)
-                if not ok:
-                    failed += 1
-                    log_entries.append({'old_path': path, 'new_path': restored_path,
-                                        'status': 'failed'})
-                    print(f"  ✗ FAILED  : {path} → {original_name}")
-                    continue
-                if is_dir:
-                    _update_cache_child_paths(path, restored_path)
-                    _update_sidecar_child_paths(sidecar, path, restored_path)
-                else:
-                    for owner_key in PLEX_Media.OBJ_BY_FILEPATH.get(path, []):
-                        obj = PLEX_Media.OBJ_BY_ID.get(owner_key)
-                        if obj is not None:
-                            _update_cache_filepath(obj, path, restored_path)
-                    if path in PLEX_Media.OBJ_BY_FILEPATH:
-                        PLEX_Media.OBJ_BY_FILEPATH[restored_path] = PLEX_Media.OBJ_BY_FILEPATH.pop(path)
-                    rename_file_siblings(path, restored_path,
-                                         remote_host=PLEX_DB_REMOTE_HOST,
-                                         log_prefix='    ')
-                entry = sidecar.pop(path, None) or {}
-                entry.pop('naming_original', None)
-                entry.pop('renamed_at', None)
-                if entry.get('markers'):
-                    sidecar[restored_path] = entry
-                reverted += 1
-                log_entries.append({'old_path': path, 'new_path': restored_path,
-                                    'status': 'reverted'})
-                print(f"  ✓ reverted: {os.path.basename(path)} → {original_name}")
-
-            # Still held: a Ctrl-C now does not cut the save or the log short.
-            save_disk_map_sidecar(sidecar)
-            update_and_save_cache(build_media_cache_dict())
-            print(f"\n  SUMMARY  --naming --revert")
-            print(f"  REVERTED : {reverted}")
-            print(f"  FAILED   : {failed}")
-            log_path = _write_resolve_log('naming_revert', {
-                'total_reverted': reverted,
-                'total_failed':   failed,
-                'entries':        log_entries,
-            })
-            if log_path:
-                print(f"  Log: {log_path}")
-        if stop_requested():
-            ctrl_c_stopped("--naming --revert",
-                           f"{reverted + failed} rename(s) done are saved and logged, "
-                           f"{len(candidates) - reverted - failed} not reverted")
-        return reverted
+        return PLEX_Media._apply_naming([
+            {'key': (PLEX_Media.OBJ_BY_FILEPATH.get(path) or ['-'])[0],
+             'rule': 'REVERT_DIR' if entry.get('is_dir') else 'REVERT_FILE',
+             'old_path': path, 'new_path': os.path.join(os.path.dirname(path), entry['naming_original'])}
+            for path, entry in candidates], sidecar, revert=True)
 
     class _NumberingIssueRow(TypedDict):
         """One row of --renumber --plex: a series' NumberingIssue with the series' names."""
@@ -41164,13 +41145,9 @@ def _snapshot_plex_item_state(plex: PlexServer | None, obj: ScopeRecord,
     Dates: cross-library moves get a FRESH Plex ratingKey with reset
     timestamps, so every date worth keeping is snapshotted here:
       addedAt               — date the item entered the library
-      lastViewedAt          — most recent watch (see restore caveat below)
+      lastViewedAt          — most recent watch
       lastRatedAt           — when the user rating was set
       originallyAvailableAt — release / air date (ISO 'YYYY-MM-DD')
-    Restore caveat: Plex's API can re-set addedAt and originallyAvailableAt
-    (metadata edit), but there is NO public API to set an arbitrary
-    lastViewedAt — markPlayed() stamps it to 'now'.  We still snapshot the
-    original so the value is never lost from our own records.
     """
     rk = int(obj.get('id') or 0)
     # Any: the snapshot is the state file's JSON payload
@@ -41224,6 +41201,53 @@ def _snapshot_plex_item_state(plex: PlexServer | None, obj: ScopeRecord,
     return snap
 
 
+def _state_before_move(obj: ScopeRecord, old_library: str, old_filepath: str, dest_library: str,
+                       snapshot: dict[str, Any]) -> dict[str, Any]:
+    """The state file's content for an item about to move: its SNAPSHOT (what
+    Plex knows of it today), and where it comes from.  The caller sets 'status' to 'moved' and
+    'new_filepath' once it has moved."""
+    from datetime import datetime
+    return {
+        'version':       1,
+        'created_at':    datetime.now().isoformat(timespec='seconds'),
+        'status':        'snapshotted',
+        'old_rk':        int(obj.get('id') or 0),
+        'old_library':   old_library,
+        'old_filepath':  old_filepath,
+        'dest_library':  dest_library,
+        'title':         obj.get('title', ''),
+        'year':          obj.get('year', ''),
+        'guid':          obj.get('guid', ''),
+        'type':          obj.get('type', '').rstrip('*'),
+        'snapshot':      snapshot,
+        'new_filepath':  None,
+        'restored_at':   None,
+        'restore_errors': [],
+    }
+
+
+def _state_in_words(snapshot: Mapping[str, Any]) -> str:
+    """What a snapshot holds that a user gave the item: 'labels=2, watched=1x'; '' = nothing."""
+    parts = [f"{name}={len(snapshot[name])}" for name in ('labels', 'collections', 'playlists') if snapshot.get(name)]
+    if snapshot.get('userRating'):
+        parts.append(f"rating={snapshot['userRating']}")
+    if (snapshot.get('viewCount') or 0) > 0:
+        parts.append(f"watched={snapshot['viewCount']}x")
+    return ', '.join(parts)
+
+
+def _write_view_state(rating_key: int, view_count: int, last_viewed_at: int | None, view_offset: int) -> bool:
+    """Give an item the play count, watch date and resume position it had.
+
+    Plex's API only plays an item NOW, once more; so this writes the row that
+    playing it created, in Plex's database, for the server's owner (account 1).
+    """
+    return query_plex_database_write(
+        f"UPDATE metadata_item_settings SET view_count = {view_count or 'NULL'}, "
+        f"last_viewed_at = {last_viewed_at or 'NULL'}, view_offset = {view_offset or 'NULL'} "
+        f"WHERE account_id = 1 AND guid = (SELECT guid FROM metadata_items WHERE id = {rating_key})")
+
+
 def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, snap: dict[str, Any],
                              dest_library: str) -> list[str]:
     """Re-apply snapshot to the new ratingKey.  Returns list of error strings."""
@@ -41248,16 +41272,23 @@ def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, 
         try: item.rate(float(snap['userRating']))
         except PLEX_ERRORS as e: errors.append(f'rate({snap["userRating"]}): {e}')
 
-    if (snap.get('viewCount') or 0) > 0:
-        try: item.markPlayed()
-        except PLEX_ERRORS as e: errors.append(f'markPlayed: {e}')
+    # An item with a view state of its own keeps it: it kept its guid in the
+    # move, or the file became one more version of an item watched before.
+    view_count, view_offset = int(snap.get('viewCount') or 0), int(snap.get('viewOffset') or 0)
+    if (view_count or view_offset) and not (getattr(item, 'viewCount', 0) or getattr(item, 'viewOffset', 0)):
+        try:
+            if view_count:
+                item.markPlayed()
+            else:
+                item.updateProgress(view_offset)
+            if not _write_view_state(int(new_rk), view_count, snap.get('lastViewedAt'), view_offset):
+                errors.append(f'view state: {view_count} play(s), last at {snap.get("lastViewedAt")}, not written')
+        except PLEX_ERRORS as e:
+            errors.append(f'view state: {e}')
 
     # Dates.  Plex's metadata edit endpoint accepts addedAt (epoch int) and
     # originallyAvailableAt (ISO date); both are locked so a later library
-    # refresh can't silently revert them.  lastViewedAt is intentionally
-    # NOT restored here — Plex exposes no API to set an arbitrary watch
-    # timestamp (markPlayed above stamps 'now'); the original value remains
-    # preserved in the snapshot/JSON log for the record.
+    # refresh can't silently revert them.
     _added = snap.get('addedAt')
     if _added:
         try:
@@ -41473,8 +41504,9 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                             _o['labels'] = sorted(set((_o.get('labels') or []) + list(_snap['labels'])))
                         if _snap.get('userRating'):
                             _o['userRating'] = _snap['userRating']
-                        if (_snap.get('viewCount') or 0) > 0:
+                        if (_snap.get('viewCount') or 0) > 0 and not _o.get('viewCount'):
                             _o['viewCount'] = _snap['viewCount']
+                            _o['lastViewedAt'] = _snap.get('lastViewedAt')
                 # Persist immediately so a crash before next --update-cache
                 # doesn't drop the in-memory patch.
                 try:
@@ -42110,37 +42142,11 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                 _old_rk = int(obj.get('id') or 0)
                 if _old_rk:
                     try:
-                        _snap = _snapshot_plex_item_state(_plex_for_snapshot, obj, _playlist_membership)
-                        # Any: the state file's JSON payload
-                        _state: dict[str, Any] = {
-                            'version':       1,
-                            'created_at':    _dtm.now().isoformat(timespec='seconds'),
-                            'status':        'snapshotted',
-                            'old_rk':        _old_rk,
-                            'old_library':   src_lib,
-                            'old_filepath':  filepaths[0] if filepaths else '',
-                            'dest_library':  dest_lib,
-                            'title':         obj.get('title', ''),
-                            'year':          obj.get('year', ''),
-                            'guid':          obj.get('guid', ''),
-                            'type':          type_str,
-                            'snapshot':      _snap,
-                            'new_filepath':  None,
-                            'restored_at':   None,
-                            'restore_errors': [],
-                        }
+                        _state = _state_before_move(obj, src_lib, filepaths[0] if filepaths else '', dest_lib,
+                                                    _snapshot_plex_item_state(_plex_for_snapshot, obj, _playlist_membership))
                         _state_file_path = _move_state_write(_state)
-                        _has_state = bool(_snap.get('labels') or _snap.get('collections')
-                                          or _snap.get('playlists') or _snap.get('userRating')
-                                          or (_snap.get('viewCount') or 0) > 0)
-                        if _has_state:
-                            _bits: list[str] = []
-                            if _snap.get('labels'):      _bits.append(f"labels={len(_snap['labels'])}")
-                            if _snap.get('collections'): _bits.append(f"collections={len(_snap['collections'])}")
-                            if _snap.get('playlists'):   _bits.append(f"playlists={len(_snap['playlists'])}")
-                            if _snap.get('userRating'):  _bits.append(f"rating={_snap['userRating']}")
-                            if (_snap.get('viewCount') or 0) > 0: _bits.append(f"watched={_snap['viewCount']}x")
-                            print(f"  state-snapshot {cache_key} rk={_old_rk}: {', '.join(_bits)}")
+                        if _held := _state_in_words(_state['snapshot']):
+                            print(f"  state-snapshot {cache_key} rk={_old_rk}: {_held}")
                     except OSError as _e:
                         print(f"  ⚠ state-snapshot {cache_key}: {_e}")
 
@@ -42700,35 +42706,11 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                 _old_rk = int(_obj.get('id') or 0)
                 if not _old_rk:
                     continue
-                _snap = _snapshot_plex_item_state(_plex_for_snapshot, _obj, _playlist_membership)
-                # Any: the state file's JSON payload
-                _state: dict[str, Any] = {
-                    'version':       1,
-                    'created_at':    _dtm.now().isoformat(timespec='seconds'),
-                    'status':        'snapshotted',
-                    'old_rk':        _old_rk,
-                    'old_library':   _src,
-                    'old_filepath':  _sw,
-                    'dest_library':  _dst,
-                    'title':         _obj.get('title', ''),
-                    'year':          _obj.get('year', ''),
-                    'guid':          _obj.get('guid', ''),
-                    'type':          _obj.get('type', 'Movie'),
-                    'snapshot':      _snap,
-                    'new_filepath':  None,
-                    'restored_at':   None,
-                    'restore_errors': [],
-                }
-                _path = _move_state_write(_state)
-                _state_files_written.append((_path, _key, _sw, _dw))
-                _bits: list[str] = []
-                if _snap.get('labels'):      _bits.append(f"labels={len(_snap['labels'])}")
-                if _snap.get('collections'): _bits.append(f"collections={len(_snap['collections'])}")
-                if _snap.get('playlists'):   _bits.append(f"playlists={len(_snap['playlists'])}")
-                if _snap.get('userRating'):  _bits.append(f"rating={_snap['userRating']}")
-                if (_snap.get('viewCount') or 0) > 0: _bits.append(f"watched={_snap['viewCount']}x")
-                if _bits:
-                    print(f"  state-snapshot {_key} rk={_old_rk}: {', '.join(_bits)}")
+                _state = _state_before_move(_obj, _src, _sw, _dst,
+                                            _snapshot_plex_item_state(_plex_for_snapshot, _obj, _playlist_membership))
+                _state_files_written.append((_move_state_write(_state), _key, _sw, _dw))
+                if _held := _state_in_words(_state['snapshot']):
+                    print(f"  state-snapshot {_key} rk={_old_rk}: {_held}")
             except (ValueError, TypeError, OSError) as _e:
                 print(f"  ⚠ state-snapshot {_key}: {_e}")
 

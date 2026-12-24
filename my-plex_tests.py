@@ -12941,21 +12941,76 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertIn('lastRatedAt', snap)
         self.assertIn('originallyAvailableAt', snap)
 
-    def test_restore_sets_editable_dates_not_lastviewed(self):
-        """Restore must edit addedAt + originallyAvailableAt (Plex-settable),
-        rely on markPlayed for watch status, and NEVER claim to set an exact
-        lastViewedAt (no Plex API for it)."""
-        src = self._read_script()
-        idx = src.index('def _restore_plex_item_state(')
-        end = src.index('\ndef ', idx + 1)
-        body = src[idx:end]
-        self.assertIn("'addedAt.value'", body, 'restore must re-set addedAt')
-        self.assertIn("'originallyAvailableAt.value'", body,
-                      'restore must re-set originallyAvailableAt')
-        self.assertIn('markPlayed', body, 'watch status still via markPlayed')
-        # Honesty guard: must NOT pretend to set lastViewedAt directly.
-        self.assertNotIn("'lastViewedAt.value'", body,
-                         'Plex has no API to set an arbitrary lastViewedAt — must not fake it')
+    def _plex_database(self, folder: str) -> str:
+        """A Plex database with item 15, watched by nobody yet, and item 14, watched by account 1."""
+        import sqlite3
+        path = os.path.join(folder, 'plex.db')
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, guid TEXT);
+            CREATE TABLE metadata_item_settings (id INTEGER PRIMARY KEY, account_id INTEGER, guid TEXT,
+                view_offset INTEGER, view_count INTEGER, last_viewed_at INTEGER);
+            INSERT INTO metadata_items VALUES (14, 'local://14'), (15, 'local://15');
+            INSERT INTO metadata_item_settings (account_id, guid, view_count, last_viewed_at)
+                VALUES (1, 'local://14', 1, 1400000000), (2, 'local://15', 7, 1500000000);""")
+        db.close()
+        return path
+
+    def test_a_moved_item_keeps_its_play_count_watch_date_and_resume_position(self):
+        """Watched twice, last on 2014-11-04, then moved: Plex showed the new
+        item as watched once, today."""
+        import sqlite3
+        from unittest import mock
+        owner_14, other_15 = (1, 'local://14', None, 1, 1400000000), (2, 'local://15', None, 7, 1500000000)
+
+        class Item:
+            viewCount = viewOffset = 0
+            def __init__(self, database: str) -> None: self.database = database
+            def _now(self, count: int | None, offset: int | None) -> None:
+                with sqlite3.connect(self.database) as db:
+                    db.execute("INSERT INTO metadata_item_settings (account_id, guid, view_count, view_offset, "
+                               "last_viewed_at) VALUES (1, 'local://15', ?, ?, 1900000000)", (count, offset))
+            def markPlayed(self) -> None: self._now(1, None)
+            def updateProgress(self, time: int) -> None: self._now(None, time)
+
+        # the state before the move, the new item's own count, account 1's row of the new item after it
+        for snapshot, own_count, row in (
+                ({'viewCount': 2, 'lastViewedAt': 1415100000}, 0, [(1, 'local://15', None, 2, 1415100000)]),
+                ({'viewCount': 1, 'lastViewedAt': 1415100000, 'viewOffset': 90000}, 0,
+                 [(1, 'local://15', 90000, 1, 1415100000)]),
+                ({'viewCount': 0, 'lastViewedAt': 1415100000, 'viewOffset': 90000}, 0,
+                 [(1, 'local://15', 90000, None, 1415100000)]),
+                ({'viewCount': 2, 'lastViewedAt': 1415100000}, 3, []),   # it has a state of its own
+                ({'viewCount': 0, 'lastViewedAt': None}, 0, [])):
+            with self.subTest(snapshot=snapshot, own_count=own_count), tempfile.TemporaryDirectory() as folder:
+                database = self._plex_database(folder)
+                item = Item(database)
+                item.viewCount = own_count
+                plex = mock.Mock(fetchItem=mock.Mock(return_value=item))
+                with mock.patch.object(self.m, 'plex_db_path', return_value=database):
+                    errors = self.m._restore_plex_item_state(plex, 15, snapshot, 'library1')
+                with sqlite3.connect(database) as db:
+                    rows = db.execute("SELECT account_id, guid, view_offset, view_count, last_viewed_at "
+                                      "FROM metadata_item_settings ORDER BY id").fetchall()
+                self.assertEqual((errors, rows), ([], [owner_14, other_15, *row]))
+
+    def test_a_view_state_plex_s_database_refuses_is_a_restore_error(self):
+        from unittest import mock
+        item = mock.Mock(viewCount=0, viewOffset=0)
+        plex = mock.Mock(fetchItem=mock.Mock(return_value=item))
+        with mock.patch.object(self.m, 'query_plex_database_write', return_value=False):
+            errors = self.m._restore_plex_item_state(plex, 15, {'viewCount': 2, 'lastViewedAt': 1415100000}, 'library1')
+        self.assertEqual(errors, ['view state: 2 play(s), last at 1415100000, not written'])
+
+    def test_restore_sets_the_editable_dates(self):
+        from unittest import mock
+        item = mock.Mock(viewCount=0, viewOffset=0)
+        plex = mock.Mock(fetchItem=mock.Mock(return_value=item))
+        errors = self.m._restore_plex_item_state(
+            plex, 15, {'addedAt': 1600000000, 'originallyAvailableAt': '2014-11-03'}, 'library1')
+        self.assertEqual((errors, [call.kwargs for call in item.edit.call_args_list]), ([], [
+            {'addedAt.value': 1600000000, 'addedAt.locked': 1},
+            {'originallyAvailableAt.value': '2014-11-03', 'originallyAvailableAt.locked': 1}]))
 
     def test_replay_handles_missing_filepath_gracefully(self):
         """A state file with status='moved' but no new_filepath must NOT crash."""
@@ -13015,6 +13070,22 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
                         'snapshot': {'viewCount': 1}})
                     counts = self.m._replay_pending_move_state(plex=mock.Mock(), quiet=True)
                     self.assertEqual((on, counts, os.listdir(state_dir)), (restored_on, (len(restored_on), 0), left))
+
+    def test_the_cache_has_a_restored_item_s_watch_date_at_once(self):
+        from unittest import mock
+        path, state = '/m/library1/show/s16/S16E15.mp4', {'viewCount': 2, 'lastViewedAt': 1415100000}
+        for own, after in (({'viewCount': 0, 'lastViewedAt': None}, state),
+                           ({'viewCount': 1, 'lastViewedAt': 1500000000}, {'viewCount': 1, 'lastViewedAt': 1500000000})):
+            record: dict[str, Any] = {'type': 'Episode', 'id': 15, 'library': 'library1', **own}
+            with self.subTest(own=own), tempfile.TemporaryDirectory() as state_dir, \
+                    mock.patch.multiple(self.m, _MOVE_STATE_DIR=state_dir, update_and_save_cache=mock.Mock(),
+                                        _restore_plex_item_state=mock.Mock(return_value=[])), \
+                    mock.patch.multiple(self.m.PLEX_Media, OBJ_BY_FILEPATH={path: ['Episode:15']},
+                                        OBJ_BY_ID={'Episode:15': record}):
+                self.m._move_state_write({'status': 'moved', 'old_rk': 99, 'new_filepath': path, 'type': 'Episode',
+                                          'dest_library': 'library1', 'snapshot': state})
+                self.m._replay_pending_move_state(plex=mock.Mock(), quiet=True)
+                self.assertEqual({key: record[key] for key in after}, after)
 
     def test_cleanup_emptied_source_collections_skips_nonempty(self):
         """The cleanup must NOT delete a Plex Collection that still has members,
@@ -14331,10 +14402,10 @@ class TestNaming(unittest.TestCase):
     def test_resolve_writes_log_and_updates_cache(self):
         """--naming --resolve must write a JSON log and persist the cache in-process."""
         content = self._read_script()
-        idx = content.index('def _list_naming(')
-        end = content.index('\n    @staticmethod', idx)
+        idx = content.index('def _rename_planned(')
+        end = content.index('\n    @staticmethod\n    def _naming_revert(', idx)
         body = content[idx:end]
-        self.assertIn("_write_resolve_log('naming'", body)
+        self.assertIn("_write_resolve_log(", body)
         self.assertIn('update_and_save_cache(build_media_cache_dict())', body)
         self.assertIn('rename_file_siblings(', body)
         self.assertIn('_update_cache_child_paths(', body)
@@ -15353,7 +15424,9 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertIn('there is a a.mkv already', err.getvalue())
         self.assertEqual(movie['files'][version]['filepath'], src)
 
-    def test_naming_resolve_single_file_rename_keeps_the_other_key(self):
+    def test_naming_resolve_moves_every_record_of_the_file(self):
+        """One file in two libraries: renamed for one of its items, it has the
+        new name for the other one too."""
         from unittest import mock
         mp = self.mp
         old, new = '/m/library1/A/a.mkv', '/m/library1/A/A (2023).mkv'
@@ -15373,8 +15446,9 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
         self.assertEqual(applied, 1)
-        self.assertEqual(self._index().get(old), ['Movie:9'])
-        self.assertEqual(self._index().get(new), ['Movie:1'])
+        self.assertEqual(self._index(), {new: ['Movie:1', 'Movie:9']})
+        for key in ('Movie:1', 'Movie:9'):
+            self.assertEqual(mp.PLEX_Media.OBJ_BY_ID[key]['file'], new)
 
     def _naming_resolve(self, root: str, rules: dict[str, dict[str, str]]) -> tuple[int, str]:
         """`--naming --resolve --yes` with RULES on the real files of
@@ -15394,6 +15468,39 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
         return applied, said.getvalue()
+
+    def test_a_naming_run_that_dies_has_saved_the_old_name_of_each_rename_done(self):
+        """disk_map.json is the only place that knows them: a run cut off at its
+        second rename, or while it writes the file, loses none."""
+        from unittest import mock
+        mp = self.mp
+        with tempfile.TemporaryDirectory() as root:
+            disk_map = os.path.join(root, 'disk_map.json')
+            for mid, title in ((1, 'One'), (2, 'Two')):
+                self._movie(root, mid, title, 'library1', f'box/{mid}.mkv')
+            real_rename, calls = mp.rename_file, list[str]()
+
+            def _dies(path: str, name: str, remote_host: str | None = None) -> tuple[bool, str | None]:
+                calls.append(path)
+                if len(calls) == 2:
+                    raise RuntimeError('killed')
+                return real_rename(path, name, remote_host=remote_host)
+
+            with mock.patch.object(mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE}'}}), \
+                 mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {
+                     'library1': [os.path.join(root, 'library1')]}}}), \
+                 mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 mock.patch.object(mp, 'DISK_MAP_FILE', disk_map), \
+                 mock.patch.object(mp, 'rename_file', side_effect=_dies), \
+                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                mp.PLEX_Media._list_naming(resolve=True, yes=True)
+            with mock.patch.object(mp, 'DISK_MAP_FILE', disk_map):
+                saved = mp.load_disk_map_sidecar()
+                self.assertEqual({path: entry['naming_original'] for path, entry in saved.items()},
+                                 {os.path.join(root, 'library1/box/One.mkv'): '1.mkv'})
+                with mock.patch('os.replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                    mp.save_disk_map_sidecar({})
+                self.assertEqual(mp.load_disk_map_sidecar(), saved)
 
     def test_naming_resolve_changes_the_case_of_a_name(self):
         """On a Mac's disk 'Film.mkv' is there already: it is film.mkv itself."""
@@ -15745,6 +15852,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                                          fetchItem=item, playlists=playlists)
             state = os.path.join(root, 'state')
             with mock.patch.object(self.mp, '_MOVE_STATE_DIR', state), \
+                 mock.patch.object(self.mp, 'query_plex_database_write', return_value=True), \
                  mock.patch.object(self.mp, 'update_and_save_cache') as save, \
                  mock.patch.object(self.mp, 'update_cache_for_library', side_effect=refresh) as refreshed:
                 result, out, err = self._mv_to_library2(root, 'library1', answer='q', plex=plex)
@@ -18339,6 +18447,45 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
         self.assertIn('my-plex: interrupted (Ctrl-C) -- --naming --revert: 1 rename(s) done '
                       'are saved and logged, 1 not reverted', out)
         self.assertNotIn('only read', out)
+
+    def test_ctrl_c_in_naming_resolve_finishes_the_item_then_saves_logs_and_exits_130(self):
+        """The same for the renames themselves: a Ctrl-C there left the names
+        changed on disk with neither the cache nor the old names saved."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        saved = (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH)
+        self.addCleanup(lambda: (setattr(media, 'OBJ_BY_ID', saved[0]),
+                                 setattr(media, 'OBJ_BY_FILEPATH', saved[1])))
+        media.OBJ_BY_ID = {'Movie:1': _make_movie(1, 'Film', '/lib/old1.mkv', version='v1'),
+                           'Movie:2': _make_movie(2, 'Other', '/lib/old2.mkv', version='v1')}
+        media.OBJ_BY_FILEPATH = {'/lib/old1.mkv': ['Movie:1'], '/lib/old2.mkv': ['Movie:2']}
+        renamed: list[str] = []
+        sidecar: dict[str, Any] = {}
+
+        def _rename(path: str, *_a: object, **_k: object) -> 'tuple[bool, None]':
+            renamed.append(path)
+            if len(renamed) == 1:
+                self._press_ctrl_c()
+            return True, None
+
+        with mock.patch.object(self.mp, 'NAMING_RULES', {'MOVIE_FILE': {'template': '{TITLE}'}}), \
+             mock.patch.object(self.mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/lib']}}}), \
+             mock.patch.object(self.mp, 'load_disk_map_sidecar', return_value=sidecar), \
+             mock.patch.object(self.mp, 'rename_file', side_effect=_rename), \
+             mock.patch.object(self.mp, 'rename_file_siblings'), \
+             mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
+             mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
+             mock.patch.object(self.mp, 'build_media_cache_dict'), \
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log:
+            code, out = self._run(lambda: media._list_naming(resolve=True, yes=True))
+        self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(renamed, ['/lib/old1.mkv'], "the item after the Ctrl-C must not start")
+        self.assertEqual(sidecar['/lib/Film.mkv']['naming_original'], 'old1.mkv')
+        save_sidecar.assert_called_once()
+        save_cache.assert_called_once()
+        log.assert_called_once()
+        self.assertIn('my-plex: interrupted (Ctrl-C) -- --naming --resolve: 1 rename(s) done '
+                      'are saved and logged, 1 not applied', out)
 
     def test_a_second_ctrl_c_stops_at_once_with_130(self):
         """Inside a held loop the first Ctrl-C only asks it to stop; a second
