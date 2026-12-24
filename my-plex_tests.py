@@ -40,7 +40,7 @@ from my_plex import (
     read_episodes_tsv, write_episodes_tsv, is_episodes_tsv_stale,
     extract_episode_date, is_special_episode, _BUILTIN_EXTRACTORS,
     scrape_episodes, cmd_missing, EMPTY_LIBRARY_STATS, CONFIG_DEFAULTS,
-    _extract_fernsehserien_series_id, _discover_fernsehserien_slug,
+    _extract_fernsehserien_series_id, _find_fernsehserien_pages, is_episodes_list_of_another_series,
     _scrape_fernsehserien_de, cmd_sort_new,
     write_episodes_err, read_episodes_err, clear_episodes_err,
     get_episodes_err_path, validate_disk_plex_map, compute_markers_dpm,
@@ -7763,7 +7763,7 @@ print(json.dumps({{'episodes': len(episodes), 'max_season': max_s}}))
         discover series_id from /episodenguide/0/<id> and scrape episodes
         whose title is 'Folge N' (where itemprop=episodeNumber is omitted)."""
         try:
-            slug, series_id = _discover_fernsehserien_slug('Der Quiz-Champion')
+            slug, series_id = next(_find_fernsehserien_pages('Der Quiz-Champion'), (None, None))
         except Exception as e:
             self.skipTest(f"fernsehserien.de discovery failed: {e}")
         if not slug:
@@ -7876,6 +7876,208 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         self.assertEqual(by_key[(0, 77)]['date'], '2026-09-05')
         self.assertEqual(by_key[(0, 78)]['date'], '2026-09-23')
         self.assertEqual(by_key[(0, 79)]['date'], '2026-09-26')
+
+
+class TestFernsehserienOtherSeries(unittest.TestCase):
+    """fernsehserien.de is searched by title, and the first hit of its search was
+    taken unread: a quiz show got the 26 episodes of another series, and kept
+    them, as a list on disk was never compared with the series it lies with.
+    Titles here are shaped as the site's own were, seen in 170 lists."""
+
+    HEAD = ('# source: fernsehserien.de\n# slug: heimatfilme\n# series_id: 35037\n{}'
+            '# specials_pattern: promi|spezial\n# updated: 2020-01-02\n'
+            'season\tepisode\tdate\ttitle\toriginal_title\n')
+    FOREIGN = '# series_title: Heimatfilme (2010) Staffel 1 Episodenguide\n'
+    ROWS = '1\t1\t2010-05-01\tDer Berg\t\n1\t2\t2010-05-08\tDas Tal\t\n'
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix='my-plex-other-series-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.tsv = os.path.join(self.dir, 'episodes.tsv')
+        self.asked: list[str] = []
+
+    @staticmethod
+    def _guide(slug: str, series_id: str, title: str, episode: str) -> dict[str, str]:
+        """A series' two pages: its own, and its guide with one episode ('': none)."""
+        row = ('<div itemprop="episode"><div itemprop="episodeNumber" content="1"></div>'
+               f'<span itemprop="name">{episode}</span>'
+               '<ea-angabe data-sort="0-2001-02-03"><ea-angabe-titel>P</ea-angabe-titel>'
+               '<ea-angabe-datum>03.02.2001</ea-angabe-datum><ea-angabe-sender>ARD</ea-angabe-sender></ea-angabe></div>')
+        return {slug: f'<a href="/{slug}/episodenguide/staffel-1/{series_id}">Staffel 1</a>',
+                f'{slug}/episodenguide/staffel-1/{series_id}':
+                    f'<html><title>{title} – fernsehserien.de</title>{row if episode else ""}</html>'}
+
+    @staticmethod
+    def _hits(*slugs: str) -> str:
+        return ''.join(f'<a href="/{slug}" class="suchergebnis">x</a>' for slug in slugs)
+
+    def _list_on_disk(self, title_line: str = FOREIGN) -> str:
+        text = self.HEAD.format(title_line) + self.ROWS
+        with open(self.tsv, 'w') as f:
+            f.write(text)
+        return text
+
+    @contextlib.contextmanager
+    def _site(self, pages: Mapping[str, str], offline: bool = False) -> Generator[io.StringIO, None, None]:
+        """The site holds PAGES, by their path ('suche' is the search), and the
+        library lies on this machine; yields what is written to stdout and stderr."""
+        from unittest import mock
+        import urllib.error
+
+        def urlopen(req: Any, timeout: int = 10) -> io.BytesIO:
+            path = str(req.full_url).removeprefix('https://www.fernsehserien.de/').partition('?')[0]
+            self.asked.append(path)
+            if path not in pages:
+                raise urllib.error.URLError('Not Found')
+            return io.BytesIO(pages[path].encode('utf-8'))
+
+        out = io.StringIO()
+        with mock.patch('urllib.request.urlopen', side_effect=urlopen), mock.patch('time.sleep'), \
+             mock.patch.multiple(self.mp, PLEX_DB_REMOTE_HOST='', OFFLINE=offline), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            yield out
+
+    def _titles(self, title: str = 'Die Quizshow', year: int | None = 2000, force: bool = False) -> list[str]:
+        """The titles of the episodes a scrape gives this series."""
+        _meta, episodes = scrape_episodes(title, self.dir, source='fernsehserien.de', force=force, year=year)
+        return [str(episode.get('title')) for episode in episodes]
+
+    def test_a_search_hit_of_another_series_is_refused(self):
+        """The show has no page of its own, the search names another: no list is
+        written, and one line says what was refused."""
+        pages = {'suche': self._hits('heimatfilme'),
+                 **self._guide('heimatfilme', '35037', 'Heimatfilme (2010) Staffel 1 Episodenguide', 'Der Berg')}
+        with self._site(pages) as out:
+            self.assertEqual(self._titles(), [])
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertIn("WARNING: fernsehserien.de has no page of 'Die Quizshow';"
+                      " refused, of another series: 'Heimatfilme (2010)' (heimatfilme)", out.getvalue())
+
+    def test_the_search_is_read_on_to_the_hit_that_fits(self):
+        pages = {'suche': self._hits('heimatfilme', 'heimatfilme', 'quizshow-die'),
+                 **self._guide('heimatfilme', '35037', 'Heimatfilme Staffel 1 Episodenguide', 'Der Berg'),
+                 **self._guide('quizshow-die', '7', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')}
+        with self._site(pages) as out:
+            self.assertEqual(self._titles(), ['Folge 1'])
+        self.assertNotIn('WARNING', out.getvalue())
+        with open(self.tsv) as f:
+            self.assertIn('# series_title: Die Quizshow\n', f.read())
+
+    def test_a_list_of_another_series_is_set_aside_with_its_rows(self):
+        """The list on disk, fresh or forced, is replaced: its file stays beside
+        the new one, none of its rows is taken over, how specials are named is."""
+        pages = self._guide('die-quizshow', '22952', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')
+        for force in (False, True):
+            with self.subTest(force=force), self._site(pages) as out:
+                before = self._list_on_disk()
+                self.assertEqual(self._titles(force=force), ['Folge 1'])
+                kept = self.tsv + '.2020-01-02'
+                with open(kept) as f:
+                    self.assertEqual(f.read(), before)
+                with open(self.tsv) as f:
+                    now = f.read()
+                self.assertNotRegex(now, 'Heimatfilme|heimatfilme|35037|Der Berg|Das Tal')
+                self.assertIn('# slug: die-quizshow\n', now)
+                self.assertIn('# specials_pattern: promi|spezial\n', now)
+                self.assertIn("WARNING: the episode list of 'Die Quizshow' belongs to 'Heimatfilme (2010)'"
+                              f" (fernsehserien.de/heimatfilme), another series: not used, kept as {kept}", out.getvalue())
+
+    def test_without_a_page_of_its_own_no_list_is_left(self):
+        with self._site({}) as out:
+            before = self._list_on_disk()
+            self.assertEqual(self._titles(), [])
+        self.assertEqual(os.listdir(self.dir), ['episodes.tsv.2020-01-02'])
+        with open(self.tsv + '.2020-01-02') as f:
+            self.assertEqual(f.read(), before)
+        self.assertIn('another series: not used', out.getvalue())
+
+    def test_a_list_that_names_no_series_is_told_by_its_page(self):
+        """An older list has no title in its header; the page it came from has."""
+        pages = {**self._guide('heimatfilme', '35037', 'Heimatfilme Staffel 1 Episodenguide', 'Der Berg'),
+                 **self._guide('die-quizshow', '22952', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')}
+        with self._site(pages) as out:
+            self._list_on_disk('')
+            self.assertEqual(self._titles(force=True), ['Folge 1'])
+        self.assertIn("belongs to 'Heimatfilme' (fernsehserien.de/heimatfilme), another series", out.getvalue())
+        self.assertTrue(os.path.exists(self.tsv + '.2020-01-02'))
+
+    def test_a_series_of_the_same_name_is_told_by_its_year(self):
+        """The plain address is the series of 1977's: the one of 2020 has the year in its own."""
+        pages = {**self._guide('der-landarzt', '1', 'Der Landarzt (1977) Staffel 1 Episodenguide', 'Alt'),
+                 **self._guide('der-landarzt-2020', '2', 'Der Landarzt (2020) Staffel 1 Episodenguide', 'Neu')}
+        with self._site(pages) as out:
+            self.assertEqual(self._titles('Der Landarzt', 2020), ['Neu'])
+        self.assertNotIn('WARNING', out.getvalue())
+
+    def test_a_list_of_its_own_is_left_alone(self):
+        """The control: a fresh list whose header fits is the answer, unasked."""
+        with self._site({}) as out:
+            before = self._list_on_disk('# series_title: Die Quizshow: Sendetermine ab 13.05.2026\n')
+            self.assertEqual(self._titles(), ['Der Berg', 'Das Tal'])
+        self.assertEqual((self.asked, out.getvalue()), ([], ''))
+        with open(self.tsv) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_which_titles_fit(self):
+        """(series, its year, the page's address, its title) -> is it the series?"""
+        cases: tuple[tuple[str, int | None, str, str, bool], ...] = (
+            ('Tagesschau', 1952, 'x', 'Tagesschau', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau: Sendetermine im TV', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau: Sendetermine ab 13.05.2026', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau Staffel 12 Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau 2026 Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau 2025/\u200b2026 Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau bisher 1427 Folgen Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau 4 Folgen Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'Tagesschau – Episodenguide', True),
+            ('Tagesschau', 1952, 'x', 'TAGESSCHAU (1953) Episodenguide', True),
+            ('Tagesschau', None, 'x', 'Tagesschau (1953) Episodenguide', True),
+            ('Tagesschau (1952)', None, 'x', 'Tagesschau (1977) Episodenguide', False),
+            ('Tagesschau', 1952, 'tagesschau', 'Tagesschau (1977) Episodenguide', False),
+            ('Tagesschau', 1952, 'tagesschau', 'Tagesschau Tagesschau im Ersten Episodenguide', True),
+            ('Tagesschau', 1952, 'tagesschau-nacht', 'Tagesschau Nacht Episodenguide', False),
+            ('Tagesschau 2063', 1995, 'tagesschau-2063', 'Tagesschau 2063 Episodenguide', True),
+            ('Tagesschau 2063', 1995, 'tagesschau', 'Tagesschau Episodenguide', False),
+            ('Müller & Söhne’s Quiz!', 2001, 'x', 'Müller &amp; Söhne\'s Quiz Episodenguide', True),
+            ('Mu\u0308ller', 2001, 'x', 'M\u00fcller Episodenguide', True),
+            ('Новости', 2001, 'x', 'новости Episodenguide', True),
+            ('Новости', 2001, 'x', 'Heimatfilme Episodenguide', False),
+            ('Die Quizshow', 2000, 'heimatfilme', 'Heimatfilme Episodenguide', False),
+        )
+        for series, year, slug, page_title, fits in cases:
+            with self.subTest(series=series, page=page_title, slug=slug):
+                self.assertIs(is_episodes_list_of_another_series(
+                    {'source': 'fernsehserien.de', 'slug': slug, 'series_title': page_title}, series, year), not fits)
+        self.assertFalse(is_episodes_list_of_another_series(
+            {'source': 'tmdb', 'slug': 'heimatfilme', 'series_title': 'Heimatfilme'}, 'Die Quizshow', 2000),
+            'a list of TMDB is found by its ID, in whatever language its title is')
+
+    def test_missing_replaces_the_list_however_fresh(self):
+        """`--missing SERIES` on the folder as it was found; with -O it only says so."""
+        from unittest import mock
+        pages = self._guide('die-quizshow', '22952', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')
+        media = self.mp.PLEX_Media
+        series = {'type': 'Series', 'type_str': 'Series', 'id': 3295, 'title': 'Die Quizshow', 'year': 2000,
+                  'library': 'lib5', 'file': self.dir}
+        on_disk: dict[str, dict[str, dict[str, dict[str, list[str]]]]] = {'Series:3295': {'S02': {'E01': {}}}}
+        with mock.patch.object(media, 'OBJ_BY_ID', {'Series:3295': series}), \
+             mock.patch.object(media, 'OBJ_BY_LIBRARY', {'lib5': {'Series': ['Series:3295']}}), \
+             mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', on_disk):
+            before = self._list_on_disk()
+            with self._site(pages, offline=True) as out:
+                cmd_missing('Series:3295', 'fernsehserien.de')
+            self.assertEqual(self.asked, [])
+            self.assertIn('a run without -O replaces it', out.getvalue())
+            with open(self.tsv) as f:
+                self.assertEqual(f.read(), before)
+            with self._site(pages) as out:
+                cmd_missing('Series:3295', 'fernsehserien.de')
+        self.assertIn('TSV:       1 episodes (source: fernsehserien.de)', out.getvalue())
+        with open(self.tsv) as f:
+            now = f.read()
+        self.assertNotIn('# series_title: Heimatfilme', now)
+        self.assertIn('2001-02-03\tFolge 1', now)
 
 
 class TestSortNewDatePrecedence(unittest.TestCase):
@@ -25841,7 +26043,7 @@ _UNITTEST_SCOPES = {
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,
-                   TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless,
+                   TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless, TestFernsehserienOtherSeries,
                    TestEpisodeNumberingIssues, TestObjByShowScraped,
                    TestS0XE0XPadding, TestMultiEpisodeSiblings,
                    TestAbsEpIdx, TestInfoScrapedData],
