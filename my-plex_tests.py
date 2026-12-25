@@ -10821,19 +10821,18 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         for name, value in stand_ins.items():
             stack.enter_context(mock.patch.object(self.mp, name, value))
 
-    def _show(self, key: str, names: Iterable[str], guide: Iterable[tuple[int, int, str]]) -> None:
-        """A series KEY with these files, each numbered in Plex as its name says"""
-        listed: dict[str, dict[str, dict[str, str]]] = {}
-        for season, episode, day in guide:
-            listed.setdefault(f'S{season:02d}', {})[f'E{episode:02d}'] = {'title': 'Pilot', 'date': day,
-                                                                         'original_title': ''}
+    def _show(self, key: str, names: Iterable[str], guide: Iterable[tuple[int, int, str]], title: str = 'Pilot') -> None:
+        """A series KEY with these files, each numbered in Plex as its name says and called 'Pilot' there, and
+        with GUIDE, its episodes called TITLE, as its episodes.tsv"""
         media = self.mp.PLEX_Media
-        media.OBJ_BY_SERIES_SCRAPED[key] = {'title': 'Quiz Night', 'source': 'tvdb', 'episodes': listed,
-                                            'numbering_issues': []}
+        series = os.path.join(self.library, key.replace(':', ''))
         media.OBJ_BY_ID[key] = {'type': 'Series', 'id': int(key.split(':')[1]), 'title': 'Quiz Night',
-                                'library': 'library1'}
-        folder = os.path.join(self.library, key.replace(':', ''), 'season')
+                                'library': 'library1', 'file': series}
+        folder = os.path.join(series, 'season')
         os.makedirs(folder)
+        if rows := [f'{season}\t{episode}\t{day}\t{title}\n' for season, episode, day in guide]:
+            with open(os.path.join(series, 'episodes.tsv'), 'w', encoding='utf-8') as f:
+                f.write('# source: tvdb\n# series_title: Quiz Night\nseason\tepisode\tdate\ttitle\n' + ''.join(rows))
         for name in names:
             path = os.path.join(folder, name)
             with open(path, 'w', encoding='utf-8') as f:
@@ -10852,8 +10851,9 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         found: dict[str, str] = {}
         for folder, _, names in os.walk(self.library):
             for name in names:
-                with open(os.path.join(folder, name), encoding='utf-8') as f:
-                    found[f.read()] = name
+                if name != 'episodes.tsv':
+                    with open(os.path.join(folder, name), encoding='utf-8') as f:
+                        found[f.read()] = name
         return found
 
     def _twice(self, run: 'Callable[[], object]') -> str:
@@ -10906,6 +10906,43 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         self.assertEqual(self._naming(), {
             'S03E07 - 2005-11-02 [D-12.1] Quiz Night.mkv': 'S03E07 - Pilot 2005-11-02 [D-12.1].mkv',
             'S01E02 - 2006-01-01 [D-7.1] Quiz Night.mkv': 'S01E02 - Pilot 2006-01-01 [D-7.1].mkv'})
+
+    def test_the_list_on_the_disk_decides_not_the_cache_s_copy_of_it(self):
+        """The real case: a guide was read again, its days no longer a streaming service's, and --renumber still
+        offered S04E552 for 2018-07-19, the day before -- 65 wrong numbers from the copy in the cache."""
+        name = 'Quiz Night S08E200 - 2018-07-19 [15h05].mkv'
+        self._show('Series:5', [name], [(4, 551, '2018-07-19'), (4, 552, '2018-07-20')])
+        stale = {'S04': {'E551': {'title': 'Pilot', 'date': '2018-07-18', 'original_title': ''},
+                         'E552': {'title': 'Pilot', 'date': '2018-07-19', 'original_title': ''}}}
+        self.mp.PLEX_Media.OBJ_BY_SERIES_SCRAPED['Series:5'] = {'title': 'Quiz Night', 'source': 'tvdb',
+                                                                'episodes': stale, 'numbering_issues': []}
+        self.assertEqual(self._naming(), {name: 'S04E551 - Pilot 2018-07-19 [15h05].mkv'})
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), {name: name.replace('S08E200', 'S04E551')}, said)
+
+    def test_a_list_nobody_can_read_here_is_said_not_taken_for_none(self):
+        self._show('Series:5', self.KNOWN, self.GUIDE)
+        shutil.rmtree(os.path.join(self.library, 'Series5'))
+        self.mp.OFFLINE, offline = True, self.mp.OFFLINE
+        self.addCleanup(setattr, self.mp, 'OFFLINE', offline)
+        self.assertIn('WARNING: 1 series not checked', self._twice(
+            lambda: self.mp.PLEX_Media._list_renumber_candidates(list(self.mp.PLEX_Media.OBJ_BY_ID))))
+
+    def test_the_title_is_that_of_the_number_in_the_name(self):
+        """The real case: 'Folge-20 Waldhaus-Amore' of 2012-10-23 was to be 'S02E07 Terror in Hengasch', the
+        title of the number Plex has it under.  Plex's title stays where the number is Plex's."""
+        names = ['Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv', 'S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv',
+                 'S18E47 - [D-243.5] Quiz Night.mkv']
+        self._show('Series:5', names, self.GUIDE, title='Finale')
+        self.assertEqual(self._naming(), dict(zip(names, (
+            'S26E18 - Finale 2025-02-17.mkv', 'S26E18 - Finale 2025-02-17 [D-600.2].mkv',
+            'S18E47 - Pilot [D-243.5].mkv'))))
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), dict(zip(names, ('S26E18 Finale 2025-02-17.mkv',
+            'S26E18 - 2025-02-17 [D-600.2] Quiz Night.mkv', names[2]))), said)
+        said = self._twice(self._rename)
+        self.assertEqual(self._names(), dict(zip(names, ('Quiz Night S26E18 Finale 2025-02-17.mkv',
+            'Quiz Night S26E18 Finale 2025-02-17 [D-600.2].mkv', 'Quiz Night S18E47 Pilot [D-243.5].mkv'))), said)
 
     def test_a_missing_episode_moves_no_number(self):
         """Episode 3 is not on the disk: 4 is no third one.  In a real library
@@ -16876,8 +16913,8 @@ class TestRenameList(unittest.TestCase):
         from unittest import mock
         self._cache(1, 'Show/s16/x1 S16E01 2014-11-03.mkv')
         self._cache(2, 'Show/s16/x2 S16E02.mkv')
-        listed = {'Series:5': {'episodes': {'S16': {'E02': {'title': 'Pilot', 'date': '2014-11-03'}}}}}
-        with mock.patch.object(self.mp.PLEX_Media, 'OBJ_BY_SERIES_SCRAPED', listed):
+        listed = self.mp.EpisodeList({}, {'2014-11-03': self.mp.EpisodeSpan(16, 2, 2)})
+        with mock.patch.object(self.mp, 'episode_list_of', {'Series:5': listed}.__getitem__):
             plan = self.mp.build_naming_plan([('Episode:1', self.mp.PLEX_Media.OBJ_BY_ID['Episode:1'])],
                                              {'EPISODE_FILE': {'template': '{{S0XE0X}}'}}, {}, {self.library})
         self.assertEqual([(e['status'], e['key']) for e in plan], [('conflict', 'Episode:1')])

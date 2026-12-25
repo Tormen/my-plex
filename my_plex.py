@@ -6366,7 +6366,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("Lists episodes whose filename has incorrect S0xE0x numbering.")
             print("Scraped data (TMDB / TVDB / fernsehserien.de) is the ground truth")
-            print("for correct episode numbering, by the day in the filename.")
+            print("for correct episode numbering, by the day in the filename: the series'")
+            print("episodes.tsv as it is now, not the cache's copy of it.")
             print()
             print("DETECTION (read-only):")
             print("  (a)  No S0xE0x (nor 1x02) in the filename, and the scraped data has the")
@@ -6394,7 +6395,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --renumber --fix     Rename files to correct S0xE0x numbering.")
             print("                       (b) changes the number and nothing else in the name;")
             print(f"                       (a) uses RENUMBER_NAME_PATTERN: '{RENUMBER_NAME_PATTERN}'")
-            print("                       and keeps the name's day and [labels].")
+            print("                       and keeps the name's day and [labels]; the title is")
+            print("                       that of the number the name gets.")
             print("                       The file stays in its folder.  Where the season changes,")
             print("                       --sort-new --redo instead gives the number and moves it.")
             print()
@@ -14506,7 +14508,8 @@ def _old_and_new_name(old_path: str, new_path: str) -> str:
 def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                       rules: Mapping[str, Mapping[str, Any]], sidecar: Mapping[str, Any],
                       library_roots: set[str]) -> list[dict[str, str]]:
-    """Compute the full --naming rename plan.  PURE — no disk access.
+    """Compute the full --naming rename plan.  Writes nothing; reads the
+    episode list of each series that has an episode in it.
 
     Args:
         scope_items:   list of (cache_key, obj) from _get_universal_scope
@@ -14524,10 +14527,10 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
            'reason': str}
     """
     entries_by_old_path: dict[str, dict[str, str]] = {}
-    by_day: dict[str, dict[str, EpisodeSpan]] = {}     # series -> episodes_by_day()
+    lists: dict[str, EpisodeList] = {}
 
     def _plan_one(cache_key: str, rule_type: str, old_path: str | None,
-                  variables: Mapping[str, object], is_dir: bool, series_key: str = '') -> None:
+                  variables: Mapping[str, object], is_dir: bool, episode: Mapping[str, Any] | None = None) -> None:
         rule = rules.get(rule_type)
         if not rule or not old_path:
             return
@@ -14543,13 +14546,19 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                                  'status': 'rename', 'reason': ''}
         try:
             template = rule.get('template')
+            listed: EpisodeList | None = None
+            if episode is not None:
+                series_key = episode.get('series_key') or ''
+                if series_key not in lists:
+                    lists[series_key] = episode_list_of(series_key)
+                listed = lists[series_key]
+                title, original = listed.titles(episode, _episode_to_state(basename, listed.by_day))
+                variables = {**variables, 'TITLE': title, 'ORIGINALTITLE': original, 'ORIGTITLE': original}
             base = render_naming_template(template, variables) if template else clean_stem
             base = apply_naming_transforms(base, rule.get('transforms'))
             base = _naming_sanitize(base)
-            if base and rule_type == 'EPISODE_FILE':
-                if series_key not in by_day:
-                    by_day[series_key] = episodes_by_day(_episode_list_in_cache(series_key))
-                base = _with_episode_and_day(os.path.splitext(basename)[0], base, by_day[series_key])
+            if base and listed:
+                base = _with_episode_and_day(os.path.splitext(basename)[0], base, listed.by_day)
             if not base:
                 entry.update(status='skipped', reason='rendered name is empty')
             else:
@@ -14590,8 +14599,7 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                       variables, is_dir=True)
         elif obj_type == 'Episode':
             variables = naming_variables(obj, cache_key)
-            _plan_one(cache_key, 'EPISODE_FILE', obj.get('file'), variables, is_dir=False,
-                      series_key=obj.get('series_key') or '')
+            _plan_one(cache_key, 'EPISODE_FILE', obj.get('file'), variables, is_dir=False, episode=obj)
             dir_paths = derive_naming_paths(obj, library_roots)
             if dir_paths.get('season_dir'):
                 _plan_one(cache_key, 'SEASON_DIR', dir_paths['season_dir'],
@@ -29036,7 +29044,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         skipped_count = 0
         error_count = 0
         multi_ep_skipped = 0
-        by_day: dict[str, dict[str, EpisodeSpan]] = {}     # series -> episodes_by_day()
+        lists: dict[str, EpisodeList] = {}
         for ep_key in sorted(episode_keys, key=_episode_sort_key):
             ep = media_record(ep_key)
             if not ep:
@@ -29053,9 +29061,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     multi_ep_skipped += 1
                 continue
             of_series = ep.get('series_key') or ''
-            if of_series not in by_day:
-                by_day[of_series] = episodes_by_day(_episode_list_in_cache(of_series))
-            result = PLEX_Media._rename_single_episode(ep, ep_key, pattern, by_day[of_series], dry_run)
+            if of_series not in lists:
+                lists[of_series] = episode_list_of(of_series)
+            result = PLEX_Media._rename_single_episode(ep, ep_key, pattern, lists[of_series], dry_run)
             if result == 'renamed':
                 renamed_count += 1
             elif result == 'skipped':
@@ -29280,18 +29288,18 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return 'renamed'
 
     @staticmethod
-    def _rename_single_episode(ep: MediaRecord, ep_key: str, pattern: str, by_day: Mapping[str, EpisodeSpan],
+    def _rename_single_episode(ep: MediaRecord, ep_key: str, pattern: str, listed: EpisodeList,
                                dry_run: bool) -> Literal['renamed', 'skipped', 'error']:
         """Rename a single episode file according to pattern; the episode, the
-        day and the [labels] its name has stay in it (BY_DAY: episodes_by_day()).
+        day and the [labels] its name has stay in it (LISTED: the series' list).
         Returns 'renamed', 'skipped', or 'error'."""
         from datetime import datetime
 
         # Build variable dict for pattern substitution
         var: dict[str, object] = {}   # only handed to fill_placeholders()
         var['S0XE0X'] = ep.get('S0XE0X', '')
-        var['TITLE'] = ep.get('title', '') or ''
-        var['ORIGINALTITLE'] = ep.get('originalTitle', '') or ''
+        var['TITLE'], var['ORIGINALTITLE'] = listed.titles(
+            ep, _episode_to_state(os.path.basename(ep.get('file') or ''), listed.by_day))
         var['SERIES'] = ep.get('series', '') or ''
         var['YEAR'] = str(ep.get('year', '')) if ep.get('year') else ''
 
@@ -29341,7 +29349,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # Sanitize filename: replace unsafe characters
         for ch in ['/', '\\', ':', '*', '?', '"', '<', '>', '|']:
             new_basename = new_basename.replace(ch, '_')
-        new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, by_day))
+        new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, listed.by_day))
 
         # Add extension
         new_filename = f"{new_basename}.{ext}" if ext else new_basename
@@ -31854,7 +31862,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         list, or none.  The list decides by the day in the name, or, for a name
         without a number, by having the one Plex gave the file.  The place of a
         file among those of its season says nothing: one may be missing before it."""
-        lists: dict[str, tuple[dict[str, EpisodeSpan], set[tuple[int, int]]]] = {}
+        lists: dict[str, EpisodeList] = {}
+        out_of_reach = 0
         for key in dict.fromkeys(obj_keys):
             obj = media_record(key)
             if (not obj or obj.get('type', '') not in ('Episode', 'Episode*')
@@ -31865,19 +31874,22 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if not series_key or not path:
                 continue
             if series_key not in lists:
-                rows = _episode_list_in_cache(series_key)
-                lists[series_key] = episodes_by_day(rows), {(row['season'], row['episode']) for row in rows}
-            by_day, listed = lists[series_key]
+                lists[series_key] = episode_list_of(series_key)
+                out_of_reach += OFFLINE and not os.path.isdir(os.path.dirname(get_local_path(path)))
+            listed = lists[series_key]
             name = os.path.basename(path)
             stated = _episode_in_name(name)
-            if episode := _another_episode_of_its_day(name, by_day):
-                yield RenumberCandidate(key, obj, stated[1] if stated else None, episode,
+            if episode := _another_episode_of_its_day(name, listed.by_day):
+                yield RenumberCandidate(key, obj, stated[1] if stated else None, episode, listed.titles(obj, episode),
                                         f"the episode list has it on {extract_episode_date(name):%Y-%m-%d}")
                 continue
             in_plex = (obj.get('S_idx') or 0, obj.get('E_idx') or 0)
-            if not stated and in_plex in listed:
-                yield RenumberCandidate(key, obj, None, EpisodeSpan(in_plex[0], in_plex[1], in_plex[1]),
-                                        "no S0xE0x in filename")
+            if not stated and in_plex in listed.rows:
+                episode = EpisodeSpan(in_plex[0], in_plex[1], in_plex[1])
+                yield RenumberCandidate(key, obj, None, episode, listed.titles(obj, episode), "no S0xE0x in filename")
+        if out_of_reach:
+            print(f"  WARNING: {out_of_reach} series not checked: their disk is not mounted here, and --offline asks"
+                  " no server for their episode list.", file=sys.stderr)
 
     @staticmethod
     def _list_renumber_candidates(obj_keys: list[str], library_name: str | None = None) -> int:
@@ -31931,8 +31943,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             # Build new filename using RENUMBER_NAME_PATTERN
             var: dict[str, object] = {}   # only handed to fill_placeholders()
             var['S0XE0X'] = str(candidate.expected)
-            var['TITLE'] = obj.get('title', '') or ''
-            var['ORIGINALTITLE'] = obj.get('originalTitle', '') or ''
+            var['TITLE'], var['ORIGINALTITLE'] = candidate.titles
             var['SERIES'] = obj.get('series', '') or ''
             var['YEAR'] = str(obj.get('year', '')) if obj.get('year') else ''
 
@@ -37509,11 +37520,12 @@ class HeldFile:
 @dataclass(frozen=True)
 class RenumberCandidate:
     """An episode, OBJ under its cache KEY, whose file name has the wrong
-    number, CURRENT, or none; EXPECTED is the right one."""
+    number, CURRENT, or none; EXPECTED is the right one, TITLES that one's."""
     key: str
     obj: MediaRecord
     current: EpisodeSpan | None
     expected: EpisodeSpan
+    titles: tuple[str, str]
     why: str
 
 
@@ -43974,12 +43986,37 @@ def episodes_by_day(guide: Sequence[EpisodeTsvRow]) -> dict[str, EpisodeSpan]:
     return {day: found[0] for day, found in spans.items() if len(found) == 1 and found[0].first == found[0].last}
 
 
-def _episode_list_in_cache(series_key: str) -> list[EpisodeTsvRow]:
-    """The episode list of a series, its specials left out; [] for none"""
-    scraped = PLEX_Media.OBJ_BY_SERIES_SCRAPED.get(series_key)
-    return [{'season': int(season[1:]), 'episode': int(episode[1:]), 'date': row['date'], 'title': row['title']}
-            for season, episodes in (scraped['episodes'] if scraped else {}).items()
-            for episode, row in episodes.items()]
+@dataclass(frozen=True)
+class EpisodeList:
+    """A series' episode list, as a command that names files needs it: its ROWS
+    by number, the specials left out, and episodes_by_day() of them."""
+    rows: Mapping[tuple[int, int], EpisodeTsvRow]
+    by_day: Mapping[str, EpisodeSpan]
+
+    def titles(self, obj: Mapping[str, Any], episode: EpisodeSpan | None) -> tuple[str, str]:
+        """The title and the original title for a name that states EPISODE.  Plex's
+        are those of the number Plex has the file OBJ under: for another number,
+        the list's, where it has that one."""
+        number = episode.numbers()[0] if episode else None
+        row = self.rows.get(number) if number and number != (obj.get('S_idx'), obj.get('E_idx')) else None
+        if row and row['title']:
+            return row['title'], row.get('original_title', '')
+        return obj.get('title') or '', obj.get('originalTitle') or ''
+
+
+def episode_list_of(series_key: str) -> EpisodeList:
+    """The episode list of a series as its episodes.tsv has it now: the cache's
+    copy is as old as the cache, and a list fetched since is not in it.  Empty
+    for none, for a cut one, and for another series': they prove no number."""
+    series = media_record(series_key)
+    folder = series.get('file') if series else ''
+    metadata, listed = read_episodes_tsv(get_episodes_tsv_path(get_local_path(folder))) if folder else (None, None)
+    if (not series or metadata is None or listed is None or '_cut_line' in metadata
+            or is_episodes_list_of_another_series(
+                metadata, series_titles(series.get('title') or '', series.get('originalTitle')), series.get('year'))):
+        return EpisodeList({}, {})
+    listed = [row for row in listed if row['season'] > 0 and row['episode'] > 0]
+    return EpisodeList({(row['season'], row['episode']): row for row in listed}, episodes_by_day(listed))
 
 
 # A file's name is the one place that says which broadcast it is: --rename,
@@ -43992,6 +44029,13 @@ def _another_episode_of_its_day(name: str, by_day: Mapping[str, EpisodeSpan]) ->
     episode = by_day.get(f"{day:%Y-%m-%d}") if day else None
     stated = _episode_in_name(name)
     return None if episode is None or (stated and episode.numbers()[0] in stated[1].numbers()) else episode
+
+
+def _episode_to_state(name: str, by_day: Mapping[str, EpisodeSpan]) -> EpisodeSpan | None:
+    """The episode a new name of the file called NAME is to state: the one BY_DAY
+    has for its day, else the one it states; None for neither."""
+    stated = _episode_in_name(name)
+    return _another_episode_of_its_day(name, by_day) or (stated[1] if stated else None)
 
 
 def _with_episode(name: str, episode: EpisodeSpan) -> str:
@@ -44009,9 +44053,7 @@ def _with_episode_and_day(old: str, new: str, by_day: Mapping[str, EpisodeSpan])
     """NEW, made from a pattern for the file called OLD (both without their
     extension), with the episode OLD states -- the list's, where BY_DAY has
     another for its day -- and with OLD's day, where NEW does not show it."""
-    stated = _episode_in_name(old)
-    episode = _another_episode_of_its_day(old, by_day) or (stated[1] if stated else None)
-    if episode:
+    if episode := _episode_to_state(old, by_day):
         new = _with_episode(new, episode)
     day = extract_episode_date(old)
     if day and extract_episode_date(new) != day and f"[{day:%Y-%m-%d}]" not in old:

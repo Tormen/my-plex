@@ -116,9 +116,9 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - Scoped: `my-plex lib4 --sort-new --dry-run` or `my-plex 'Tagesschau' --unsorted --fix`; a series is found as `--get-episode-infos` finds it (key, title or original title, or, when Plex has none, the name of its folder, whatever the case, umlauts, punctuation or a `[...]` at the end), and a name that fits none, or several, is an error
 - **Absolute numbering** detection (e.g. filename "101" → S01E01)
 - **Renumber episodes** (`--renumber`) — detect and fix incorrect S0xE0x numbering in filenames
-  - Scraped data (TMDB/TVDB/fernsehserien.de) is the ground truth: a number is wrong when that list is complete and has the day in the filename under another single episode. A file's place in its season proves nothing, as an episode before it may be missing
+  - Scraped data (TMDB/TVDB/fernsehserien.de) is the ground truth, the series' `episodes.tsv` as it is now: a number is wrong when that list is complete and has the day in the filename under another single episode. A file's place in its season proves nothing, as an episode before it may be missing
   - `--renumber --fix` changes that number and nothing else in the name; a name without a number is made from the `RENUMBER_NAME_PATTERN` config. The file stays in its folder; where the season changes, `--sort-new --redo` instead gives the number and moves it
-  - No command that renames drops what a name says of its broadcast -- its episode, its day, its `[labels]`: a day or label that the pattern of `--rename` or a `--naming` template does not show goes to the end of the name
+  - No command that renames drops what a name says of its broadcast -- its episode, its day, its `[labels]`: a day or label that the pattern of `--rename` or a `--naming` template does not show goes to the end of the name. A title they write is that of the number in the name: Plex's, or the list's where Plex has the file under another number
   - `--renumber --fix --try` for dry-run preview
   - `--renumber --plex` shows Plex metadata numbering issues (replaces `--episode-numbering-issues`)
   - Scoped: library, series, season, or single episode
