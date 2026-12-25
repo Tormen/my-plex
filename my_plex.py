@@ -7018,6 +7018,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                   A season or series is pushed as its episodes:")
             print("                   those Plex has not watched yet get the folder's")
             print("                   date, those it has keep their own.")
+            print("                   The NEAREST marker decides: an episode's own")
+            print("                   file name before its season's folder, that one")
+            print("                   before its series' folder.  A nearest marker")
+            print("                   without a date takes the next one's that says")
+            print("                   the same.")
             print("                   The cache entries are set with it; no")
             print("                   --update-cache is needed.")
             print("    AUDIO_LANG   → NO-OP (v2.69).  AUDIO_LANG is a DERIVED")
@@ -7074,7 +7079,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex --disk2plex --try            # preview the audio-tag push")
             print()
             print("  # Mark a series as fully watched by renaming the series dir to")
-            print("  # '... [vu@2026-04-29]/'.  --disk2plex propagates to every episode.")
+            print("  # '... [vu@2026-04-29]/'.  --disk2plex propagates to every episode;")
+            print("  # one named '... [vu@2025-03-03].mkv' keeps its own day.")
             print()
             print("WATCHED STATE FOR SERIES (applies to --plex2disk and --disk2plex):")
             print()
@@ -39758,9 +39764,9 @@ def cmd_plex2disk_clean(target: ScopeTarget, dry_run: bool = False) -> None:
     print(f"\n  {prefix}: {total_renamed}, unchanged: {total_skipped}, errors: {total_errors}")
 
 def _scope_paths_for_obj(obj: ScopeRecord) -> Iterator[tuple[DpmScope, str, str]]:
-    """Yield (scope_name, basename) tuples for an item, covering every disk
-    location its markers can live at.  Used by --disk2plex to scan for
-    user-authored markers on the file AND on movie/season/series dirs.
+    """Yield (scope_name, basename, path) tuples for an item, covering every
+    disk location its markers can live at, the nearest first: its file(s),
+    then its movie's, season's and series' folder.
     """
     obj_type = obj.get('type', '')
     type_str = obj.get('type_str', '')
@@ -39820,6 +39826,61 @@ def _scope_paths_for_obj(obj: ScopeRecord) -> Iterator[tuple[DpmScope, str, str]
 # Errors should print a clear line and return False.
 # ============================================================================
 
+@dataclass(frozen=True)
+class NearestMarker:
+    """What the disk says of one plex_var of an item: the marker nearest to
+    it, a file's before its season's folder, a season's before its series'."""
+    value: PlainData
+    source_path: str
+    scope: DpmScope
+    extras: dict[str, object]   # captured beside it, e.g. WATCHED_DATE
+
+
+def _nearest_markers(cache_key: str, obj: ScopeRecord, plex_vars: dict[str, Any],
+                     sidecar: Mapping[str, Any]) -> dict[str, NearestMarker]:
+    """The nearest marker of each plex_var that an item's names carry, or the
+    SIDECAR says --plex2disk wrote for them.  An extra it lacks comes from the
+    next marker that says the same: `[vu]` on a file in a folder
+    `[vu@YYYY-MM-DD]` is watched on the folder's date."""
+    nearest: dict[str, NearestMarker] = {}
+    for scope, basename, fullpath in _scope_paths_for_obj(obj):
+        found = read_markers_from_disk(basename, DISK_PLEX_MAP, plex_vars, scope)
+        if DEEPDBG and found:
+            print(f"~~~ DPM read [{scope}] {cache_key}  {basename}")
+            for k, v in found.items():
+                print(f"        {k} = {v!r}")
+        sidecar_entry: dict[str, Any] = sidecar.get(fullpath) or {}
+        written: dict[str, Any] = sidecar_entry.get('markers') or {}
+        for aspect, val in written.items():
+            if val:
+                found.setdefault(aspect, val)   # the name itself takes precedence
+        extras: dict[str, object] = {
+            k: v for k, v in found.items() if k in DISK_MAP_VARIABLES and k not in DISK_PLEX_MAP}
+        for plex_var, value in found.items():
+            if plex_var not in DISK_PLEX_MAP:
+                continue
+            marker = nearest.setdefault(plex_var, NearestMarker(value, fullpath, scope, {}))
+            if _disk2plex_values_equal(marker.value, value):
+                for name, captured in extras.items():
+                    marker.extras.setdefault(name, captured)
+    return nearest
+
+
+def _cached_episodes_of(cache_key: str, obj: ScopeRecord) -> Iterator[tuple[str, MediaRecord]]:
+    """Every episode the cache has of a season or series: its key and record."""
+    series_key = cache_key if obj['type'] == 'Series' else obj.get('series_key') or ''
+    season_keys = PLEX_Media.OBJ_BY_SERIES.get(series_key, {})
+    for s_str, episodes in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).items():
+        if obj['type'] != 'Series' and season_keys.get(s_str) != cache_key:
+            continue
+        for versions in episodes.values():
+            for episode_keys in versions.values():
+                for episode_key in episode_keys:
+                    record = media_record(episode_key)
+                    if record is not None:
+                        yield episode_key, record
+
+
 class Disk2PlexChange(TypedDict):
     """One disk marker --disk2plex would push to Plex, or, with --force, one
     Plex value it would clear: SOURCE_PATH then lacks the marker."""
@@ -39831,12 +39892,21 @@ class Disk2PlexChange(TypedDict):
     extras: dict[str, object]
     cache_key: str
     obj: ScopeRecord
+    # WATCHED of a season or series: each of its episodes' own nearest marker
+    episode_markers: dict[str, NearestMarker]
 
 
-def _watched_date(change: Disk2PlexChange) -> object:
-    """The WATCHED_DATE a WATCHED change carries (`[vu@YYYY-MM-DD]`), or
-    None.  Pushing one writes the Plex database itself, beside the API."""
-    return (change.get('extras') or {}).get('WATCHED_DATE')
+def _writes_watched_date(change: Disk2PlexChange) -> bool:
+    """Whether a WATCHED change carries a date (`[vu@YYYY-MM-DD]`), for the
+    item or for an episode of it not watched yet.  Pushing one writes the Plex
+    database itself, beside the API."""
+    if change['extras'].get('WATCHED_DATE'):
+        return True
+    for episode_key, marker in change['episode_markers'].items():
+        record = media_record(episode_key)
+        if marker.value and marker.extras.get('WATCHED_DATE') and record is not None and not record.get('viewCount'):
+            return True
+    return False
 
 
 def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
@@ -39882,14 +39952,16 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
 
     A season or series is pushed as its episodes, only those Plex has the
     other way round: marking the folder itself makes Plex mark every episode
-    of it, now, and the dates of those already watched are lost.
+    of it, now, and the dates of those already watched are lost.  An episode
+    gets the date of its own nearest marker, and is left alone when that one
+    says the opposite of the folder's.
     None: stopped by Ctrl-C between two of its episodes."""
     title = obj.get('title', '?')
     item_id = obj.get('item_id')
     if obj['type'] == 'Collection' or obj['type'] == 'Folder' or not item_id:
         print(f"    ERROR: no item_id for {title}", file=sys.stderr)
         return False
-    wd = _watched_date(change)
+    wd = change['extras'].get('WATCHED_DATE')
     watched = bool(change['disk_val'])
     if dry_run:
         if not watched:
@@ -39905,16 +39977,23 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
         media = ensure_plex_api().fetchItem(int(item_id))
         if obj['type'] in ('Season', 'Series'):
             episodes: list[Any] = media.episodes()
-            n_marked = 0
+            n_marked = n_nearer = 0
             for episode in episodes:
                 if stop_requested():
                     print(f"  SKIP: {title}: stopped, {n_marked} episode(s) marked")
                     return None
-                record = media_record(f"Episode:{episode.ratingKey}")
+                episode_key = f"Episode:{episode.ratingKey}"
+                record = media_record(episode_key)
+                nearest = change['episode_markers'].get(episode_key)
+                if nearest is not None and bool(nearest.value) != watched:
+                    continue
                 if bool(episode.viewCount) != watched:
-                    dated = _mark_watched_in_plex(
-                        episode, int(episode.ratingKey), record, watched, wd) and dated
+                    date = (nearest.extras.get('WATCHED_DATE') if nearest is not None else None) or wd
+                    date_written = _mark_watched_in_plex(
+                        episode, int(episode.ratingKey), record, watched, date)
+                    dated = date_written and dated
                     n_marked += 1
+                    n_nearer += watched and date_written and date != wd
                 elif record is not None and not watched:
                     record['viewCount'] = 0
                     record['lastViewedAt'] = None
@@ -39924,7 +40003,8 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
                     # wrote into the database behind the API's back.
                     record['viewCount'] = episode.viewCount
                     record['lastViewedAt'] = _plex_dt_to_epoch(episode.lastViewedAt)
-            counted = f" ({n_marked} of {len(episodes)} episode(s) marked)"
+            nearer = f", {n_nearer} with the date of a nearer marker" if n_nearer else ''
+            counted = f" ({n_marked} of {len(episodes)} episode(s) marked{nearer})"
         else:
             dated = _mark_watched_in_plex(media, int(item_id), obj, watched, wd)
     except PLEX_ERRORS as ex:
@@ -39933,7 +40013,7 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
     if not watched:
         print(f"  Marked unwatched: {title}{counted}")
     elif not dated:
-        print(f"  Pushed watched ({wd}, date-update FAILED — Plex API timestamped NOW): {title}{counted}")
+        print(f"  Pushed watched ({wd or 'no date'}, date-update FAILED — Plex API timestamped NOW): {title}{counted}")
     else:
         print(f"  Pushed watched ({wd or 'no date'}): {title}{counted}")
     return True
@@ -40077,66 +40157,50 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
         return
 
     # ---------- Phase 1: collect pending changes ----------
-    # Per-item structure: cache_key → {plex_var: change-dict}
-    # change-dict = {'plex_var', 'disk_val', 'plex_val', 'source_path',
-    #                'scope', 'extras', 'cache_key', 'obj'}
+    # Per-item structure: cache_key → {plex_var: change}
     pending_by_item: dict[str, dict[str, Disk2PlexChange]] = {}
     skipped_in_sync = 0
     skipped_unknown_handler = 0
 
     for cache_key, obj in items:
-        plex_vars = resolve_disk_map_variables(obj, cache_key)
-        marked_vars: list[str] = []
-        for scope, basename, fullpath in _scope_paths_for_obj(obj):
-            # Read user-authored markers from filename + previously-tracked
-            # markers from the sidecar.  Both contribute.
-            disk_assignments = read_markers_from_disk(basename, DISK_PLEX_MAP, plex_vars, scope)
-            if DEEPDBG and disk_assignments:
-                print(f"~~~ DPM read [{scope}] {cache_key}  {basename}")
-                for k, v in disk_assignments.items():
-                    print(f"        {k} = {v!r}")
-
-            # Sidecar previously-written markers (sidecar uses plex_var names
-            # as aspect keys in v1.1 → still valid):
-            sc_entry: dict[str, Any] = sidecar.get(fullpath) or {}
-            sc_markers: dict[str, Any] = sc_entry.get('markers') or {}
-            for aspect, val in sc_markers.items():
-                if aspect in disk_assignments:
-                    continue  # filename match takes precedence
-                if val:
-                    disk_assignments.setdefault(aspect, val)
-            marked_vars.extend(disk_assignments)
-
-            for plex_var, disk_val in disk_assignments.items():
-                if plex_var not in DISK_PLEX_MAP:
-                    # An "extra" capture (e.g. WATCHED_DATE alongside WATCHED).
-                    # Stored under the parent plex_var's extras.
-                    continue
-                # Compare to current Plex value
-                current = plex_vars.get(plex_var)
-                if _disk2plex_values_equal(current, disk_val):
+        # Plex's own state: an episode only its file name calls watched is one
+        # its folder's push has to mark.
+        plex_vars = resolve_disk_map_variables(obj, cache_key, plex_only=True)
+        nearest = _nearest_markers(cache_key, obj, plex_vars, sidecar)
+        for plex_var, marker in nearest.items():
+            current = plex_vars.get(plex_var)
+            if _disk2plex_values_equal(current, marker.value):
+                skipped_in_sync += 1
+                continue
+            episode_markers: dict[str, NearestMarker] = {}
+            if plex_var == 'WATCHED' and (obj['type'] == 'Season' or obj['type'] == 'Series'):
+                to_mark = 0
+                for episode_key, episode in _cached_episodes_of(cache_key, obj):
+                    own = _nearest_markers(
+                        episode_key, episode, resolve_disk_map_variables(episode, episode_key), sidecar).get(plex_var)
+                    if own is not None:
+                        episode_markers[episode_key] = own
+                    if own is None or bool(own.value) == bool(marker.value):
+                        to_mark += bool(episode.get('viewCount')) != bool(marker.value)
+                if episode_markers and not to_mark:     # the others' own markers say the opposite
                     skipped_in_sync += 1
                     continue
-                # Build extras = any disk_assignments whose name is a known
-                # variable but isn't itself a top-level DISK_PLEX_MAP key.
-                extras = {k: v for k, v in disk_assignments.items()
-                          if k != plex_var and k in DISK_MAP_VARIABLES
-                          and k not in DISK_PLEX_MAP}
-                pending_by_item.setdefault(cache_key, {})[plex_var] = {
-                    'plex_var':   plex_var,
-                    'disk_val':   disk_val,
-                    'plex_val':   current,
-                    'source_path': fullpath,
-                    'scope':      scope,
-                    'extras':     extras,
-                    'cache_key':  cache_key,
-                    'obj':        obj,
-                }
+            pending_by_item.setdefault(cache_key, {})[plex_var] = {
+                'plex_var':   plex_var,
+                'disk_val':   marker.value,
+                'plex_val':   current,
+                'source_path': marker.source_path,
+                'scope':      marker.scope,
+                'extras':     marker.extras,
+                'cache_key':  cache_key,
+                'obj':        obj,
+                'episode_markers': episode_markers,
+            }
 
         if force and (obj['type'] == 'Movie' or obj['type'] == 'Episode'):
             raw = resolve_disk_map_variables(obj, cache_key, _bottom_up_pass=True)
             for plex_var in _DISK2PLEX_CLEARABLE:
-                if plex_var not in DISK_PLEX_MAP or plex_var in marked_vars or not raw.get(plex_var):
+                if plex_var not in DISK_PLEX_MAP or plex_var in nearest or not raw.get(plex_var):
                     continue
                 unmarked = _path_without_its_marker(plex_var, cache_key, obj)
                 if unmarked is not None:
@@ -40149,6 +40213,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                         'extras':     {},
                         'cache_key':  cache_key,
                         'obj':        obj,
+                        'episode_markers': {},
                     }
 
     # ---------- Phase 1 summary ----------
@@ -40204,7 +40269,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     # A dated WATCHED push writes the Plex database after the API has marked
     # the item: ask for its path now, before any change -- not halfway
     # through a confirmed batch, with the sidecar never saved.
-    if any(c['plex_var'] == 'WATCHED' and _watched_date(c) for c in flat):
+    if any(c['plex_var'] == 'WATCHED' and _writes_watched_date(c) for c in flat):
         plex_db_path()
 
     # ---------- Decide whether to proceed to Phase 2 ----------

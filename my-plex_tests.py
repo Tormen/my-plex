@@ -14137,12 +14137,14 @@ class TestSyncCommands(unittest.TestCase):
 
     @contextlib.contextmanager
     def _plex_with_one_series(self, *, series_mark: str = '', season_mark: str = '',
-                              watched_in_plex: tuple[int, ...] = (), failing: tuple[int, ...] = (),
+                              episode_marks: 'dict[int, str] | None' = None, db_path: str = '/srv/x.db',
+                              watched_in_plex: tuple[int, ...] = (), cached: bool = False, failing: tuple[int, ...] = (),
                               scope: tuple[str, ...] = ('file', 'season_dir', 'series_dir')) -> Any:
         """A series 10 of two episodes, 12 and 13, in season 11, unwatched in
         the cache, and a Plex that has it.  The marks go into the names of the
-        series' folder and the season's; WATCHED_IN_PLEX were watched there on
-        EARLIER_DAY; marking one of FAILING fails.
+        series' folder, the season's and the episodes' files; WATCHED_IN_PLEX were watched there on
+        EARLIER_DAY, which the cache knows only with CACHED; marking one of
+        FAILING fails.
         Yields run(target) -> its output, what the API was told, what Plex
         holds {id: [viewCount, day]} and what the saved cache holds."""
         import time
@@ -14151,7 +14153,8 @@ class TestSyncCommands(unittest.TestCase):
         from unittest import mock
         m = _main_module()
         dated = {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]',
-                        'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']}}
+                        'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']},
+                 False: {'disk2plex': [r'\[unseen\]']}}
         series_dir = f'/x/Some Series{series_mark}'
         folder = f'{series_dir}/S01{season_mark}'
         common: dict[str, Any] = {'library': 'library1', 'viewCount': 0, 'lastViewedAt': None}
@@ -14162,13 +14165,16 @@ class TestSyncCommands(unittest.TestCase):
                           'file': folder, 'files': {}, 'series_key': 'Series:10', 'season': 'Season 1',
                           'S_str': 'S01'}}
         for number, item_id in ((1, 12), (2, 13)):
-            path = f'{folder}/some.series.s01e0{number}.mkv'
+            path = f'{folder}/some.series.s01e0{number}{(episode_marks or {}).get(item_id, "")}.mkv'
             records[f'Episode:{item_id}'] = {
                 **common, 'type': 'Episode', 'type_str': 'Episode', 'title': f'E{number}', 'item_id': item_id,
                 'file': path, 'files': {'v': {'filepath': path}}, 'series_key': 'Series:10', 'S_str': 'S01',
                 'E_str': f'E0{number}'}
         plex_has: dict[int, list[Any]] = {
             i: [1, datetime.fromisoformat(self.EARLIER_DAY)] if i in watched_in_plex else [0, None] for i in (12, 13)}
+        for item_id in watched_in_plex if cached else ():
+            records[f'Episode:{item_id}'].update(
+                viewCount=1, lastViewedAt=int(datetime.fromisoformat(self.EARLIER_DAY).timestamp()))
         told: list[str] = []
 
         def mark(item_id: int, views: int) -> None:
@@ -14218,7 +14224,7 @@ class TestSyncCommands(unittest.TestCase):
 
             with mock.patch.multiple(
                     m, DISK_PLEX_MAP={'WATCHED': {'scope': list(scope), 'values': dated}}, DPM_LIBRARY_SUPPRESS={},
-                    OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH='/srv/x.db',
+                    OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH=db_path,
                     CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
                     load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
                     ensure_plex_api=mock.Mock(return_value=types.SimpleNamespace(fetchItem=fetch)),
@@ -14266,6 +14272,65 @@ class TestSyncCommands(unittest.TestCase):
         with self._plex_with_one_series(series_mark=f' [vu@{self.MARKED_DAY}]') as plex:
             out = plex.run('Series:10')     # its episodes too, each by its folder's name
             self.assertEqual(sorted(plex.told), ['watched 12', 'watched 13'], out)
+
+    def test_disk2plex_gives_an_episode_the_day_of_its_nearest_marker(self):
+        """`my-plex --disk2plex --yes`, series folder `Some Series
+        [vu@2026-04-29]`, episode file `some.series.s01e01 [vu@2025-03-03].mkv`,
+        unwatched in Plex: the episode got the day of the series' folder."""
+        own, season, series = '2025-03-03', '2025-06-06', self.MARKED_DAY
+        on_file, on_series = {12: f' [vu@{own}]'}, f' [vu@{series}]'
+        cases: list[tuple[str, str, dict[int, str], str, str]] = [
+            # what is marked, the season's mark, the files' marks -> the day of E1, of E2
+            ('file and series', '', on_file, own, series),
+            ('file, season and series', f' [vu@{season}]', on_file, own, season),
+            ('season and series', f' [vu@{season}]', {}, season, season),
+            ('a file without a day', '', {12: ' [vu]'}, series, series),
+            ('a season without a day', ' [vu]', on_file, own, series),
+            ('both files and series', '', {**on_file, 13: f' [vu@{season}]'}, own, season),
+        ]
+        for title, season_mark, episode_marks, first, second in cases:
+            for target in (None, 'Series:10', 'type:series', 'type:episode'):
+                with self.subTest(title, target=target), self._plex_with_one_series(
+                        series_mark=on_series, season_mark=season_mark, episode_marks=episode_marks) as plex:
+                    out = plex.run(target)
+                    expected = {12: (1, first), 13: (1, second)}
+                    self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+                    self.assertEqual(sorted(plex.told), ['watched 12', 'watched 13'], "each marked once")
+                    self.assertIn('Nothing to push', plex.run(target))
+
+    def test_disk2plex_of_a_series_says_which_episodes_had_their_own_day(self):
+        with self._plex_with_one_series(series_mark=f' [vu@{self.MARKED_DAY}]',
+                                        episode_marks={12: ' [vu@2025-03-03]'}) as plex:
+            self.assertIn(f'Pushed watched ({self.MARKED_DAY}): Some Series '
+                          '(2 of 2 episode(s) marked, 1 with the date of a nearer marker)', plex.run('type:series'))
+
+    def test_disk2plex_leaves_an_episode_whose_own_marker_says_otherwise(self):
+        """Its own name says unwatched, the folder's says watched, and the
+        other way round: the folder's push took it along."""
+        for target in (None, 'type:series'):
+            with self.subTest('unwatched in a watched series', target=target), self._plex_with_one_series(
+                    series_mark=f' [vu@{self.MARKED_DAY}]', episode_marks={12: ' [unseen]'}) as plex:
+                out = plex.run(target)
+                self.assertEqual(plex.in_plex(), {12: (0, None), 13: (1, self.MARKED_DAY)}, out)
+                self.assertIn('Nothing to push', plex.run(target))
+            with self.subTest('watched in an unwatched series', target=target), self._plex_with_one_series(
+                    series_mark=' [unseen]', episode_marks={12: ' [vu@2025-03-03]'}, watched_in_plex=(12, 13),
+                    cached=True) as plex:
+                out = plex.run(target)
+                self.assertEqual(plex.in_plex(), {12: (1, self.EARLIER_DAY), 13: (0, None)}, out)
+                self.assertIn('Nothing to push', plex.run(target))
+
+    def test_disk2plex_needs_the_database_for_an_episodes_own_day_too(self):
+        """The folder's marker has no day, an episode's has one: the run
+        stopped after Plex had marked it."""
+        marks: dict[str, Any] = {'series_mark': ' [vu]', 'episode_marks': {12: ' [vu@2025-03-03]'}, 'db_path': ''}
+        with self._plex_with_one_series(**marks) as plex:
+            with self.assertRaises(SystemExit):
+                plex.run('type:series')
+            self.assertEqual(plex.told, [])
+        with self._plex_with_one_series(**marks, watched_in_plex=(12,), cached=True) as plex:
+            plex.run('type:series')
+            self.assertEqual(plex.told, ['watched 13'], "control: no day is written for one watched before")
 
     def test_disk2plex_of_a_marked_series_with_a_failing_episode_is_an_error(self):
         """What was marked before the failure is in the saved cache; the next
@@ -23920,7 +23985,7 @@ class TestPlexDbPathRequired(unittest.TestCase):
         def _one_movie(t: object) -> list[tuple[str, dict[str, object]]]:
             return [('Movie:7', {'type': 'Movie', 'title': 'T', 'item_id': 7})]
 
-        def _unwatched(o: object, k: object) -> dict[str, object]:
+        def _unwatched(o: object, k: object, plex_only: bool = False) -> dict[str, object]:
             return {'WATCHED': False}
 
         def _movie_paths(o: object) -> list[tuple[str, str, str]]:
