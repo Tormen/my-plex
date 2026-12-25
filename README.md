@@ -95,6 +95,8 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     is replaced, its file kept beside
   - An episode's day is its first on TV, the day a recording names; a streaming service's, often some
     days before it, stands only where fernsehserien.de names no other
+  - When a list is read again, what the source says of an episode now stands, its title and its day; what it does
+    not say stays
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
     as `episodes.tsv.<date>`
   - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL; a further
@@ -979,6 +981,13 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-25 10:34  #FROM:https://www.fernsehserien.de/quarks
+
+- One address can hold several series, each with a guide under its own number: the page `quarks` links
+  `episodenguide/0/37681` (the show itself, "bisher 751 Folgen", since 1993), then `40101` (Quarks XL), `48967`
+  (Quarks im Ersten, 275 episodes since 2016) and `45994` (Quarks extra). The show's own comes first.
+- The page of such a guide names both in its title: "Quarks Quarks im Ersten Episodenguide".
 
 ### 2026-12-25 09:35  #FROM:https://www.fernsehserien.de/<SHOW>/episodenguide/staffel-<N>/<ID> (10 pages of 6 shows) and .../<SHOW>/sendetermine/-<N> (14 pages of one show)
 

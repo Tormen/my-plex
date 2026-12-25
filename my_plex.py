@@ -37210,20 +37210,19 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                         'date_local': date_local, 'sender_local': sender_local,
                         'date_original': date_original, 'sender_original': sender_original,
                     }
-                    if key not in existing_by_key or (date and date < (existing_by_key[key].get('date') or 'Z')):
+                    known = existing_by_key.get(key)
+                    if known is None:
                         existing_by_key[key] = ep_data
                         new_count += 1
-                    else:
-                        existing = existing_by_key[key]
-                        if date and key not in read:    # the page's day stands: the list's can be a streaming day
+                    elif key in read:       # the guide has the number twice: the earlier one's
+                        if date and date < (known.get('date') or 'Z'):
+                            existing_by_key[key] = ep_data
+                    else:       # what the guide says of the number now stands, title and day each as a whole
+                        if title:
+                            known['title'], known['original_title'] = title, original_title
+                        if date:
                             for field in ('date', 'date_local', 'sender_local', 'date_original', 'sender_original'):
-                                existing[field] = ep_data[field]
-                        # Update fields that may be missing in existing data
-                        for field in ('original_title', 'date_local', 'sender_local', 'date_original', 'sender_original'):
-                            if not existing.get(field) and ep_data.get(field):
-                                existing[field] = ep_data[field]
-                        if not existing.get('title') and title:
-                            existing['title'] = title
+                                known[field] = ep_data[field]
                     read.add(key)
 
                 # Check for next page link (site uses both formats, and may have sent

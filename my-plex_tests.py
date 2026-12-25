@@ -8698,7 +8698,21 @@ class TestFernsehserienGuide(unittest.TestCase):
         self.assertEqual({at: (row['date'], row.get('sender_local'), row.get('sender_original')) for at, row in rows.items()}, {
             'S16E02': ('2020-11-02', 'RTL', ''), 'S16E03': ('2020-11-02', 'RTL+', ''), 'S16E04': ('2020-11-13', 'Sky One', ''),
             'S16E05': ('2020-11-20', '', 'ORF 1'), 'S16E09': ('2020-12-18', None, None)})
-        self.assertEqual(rows['S16E02']['title'], 'As it was')
+
+    def test_a_number_the_site_gives_to_another_episode_takes_all_of_it(self):
+        """The real case: at the address of a show of 1993 the list was asked for another one's guide, and 294
+        episodes got its days beside their old titles: 'D2 - der teure Flop' of 1993 on 2016-02-13."""
+        old: EpisodeTsvRow = {'season': 1, 'episode': 1, 'date': '1993-04-14', 'title': 'The expensive flop',
+                              'original_title': 'Flop', 'date_local': '1993-04-14', 'sender_local': 'West 3'}
+        page = self._episode(1, 1, ('2016-02-13', 'TV-Premiere', 'WDR'))
+        self.assertEqual([(row['date'], row['title'], row.get('original_title'), row.get('sender_local'))
+                          for row in self._read({'staffel-1/7': page}, [old]).values()],
+                         [('2016-02-13', 'Folge 1', '', 'WDR')])
+        # what the page does not say stays: an episode without a day yet, one without a title
+        undated = self._read({'staffel-1/7': self._episode(1, 1)}, [old])['S01E01']
+        self.assertEqual((undated['date'], undated['title']), ('1993-04-14', 'Folge 1'))
+        untitled = self._read({'staffel-1/7': page.replace('Folge 1</span>', '</span>')}, [old])['S01E01']
+        self.assertEqual((untitled['date'], untitled['title']), ('2016-02-13', 'The expensive flop'))
 
     def test_what_the_page_writes_as_an_entity_is_read_as_its_character(self):
         """The real case: --renumber --fix was about to name a film 'S03E175 Axel
@@ -8848,7 +8862,7 @@ class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
         with self._web(self._guide()):
             _out, errors = self._missing('fernsehserien.de')
         self.assertEqual(errors, '')
-        self.assertEqual(self._titles(), ['Alt 1.1', 'Alt 1.2', 'Alt 2.1', 'Neu 2.2', 'Alt 3.1', 'Neu 3.2'])
+        self.assertEqual(self._titles(), ['Alt 1.1', 'Alt 1.2', 'Neu 2.1', 'Neu 2.2', 'Neu 3.1', 'Neu 3.2'])
 
     def test_an_outage_never_replaces_the_list_by_another_sources(self) -> None:
         """TMDB answers all the while; a list that names its page, and one that does not."""
