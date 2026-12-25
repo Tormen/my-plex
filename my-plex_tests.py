@@ -14,6 +14,7 @@ import argparse
 import os
 import sys
 import ast
+import glob
 import re
 import inspect
 import itertools
@@ -7577,7 +7578,7 @@ class TestRename(unittest.TestCase):
 
 
 class TestRenameShared(unittest.TestCase):
-    """Tests for shared rename subroutines: _build_sxex_prefix, _build_sxex_filename, _rename_episode_file."""
+    """Tests for shared rename subroutines: _build_sxex_prefix, _build_sxex_filename, _new_episode_name."""
 
     def test_build_sxex_prefix_default_padding(self):
         """_build_sxex_prefix with default padding produces S01E02."""
@@ -7603,43 +7604,25 @@ class TestRenameShared(unittest.TestCase):
         result = PLEX_Media._build_sxex_filename(4, 1, 'test.mkv', s_pad=3, e_pad=3)
         self.assertEqual(result, 'S004E001 - test.mkv')
 
-    def test_rename_episode_file_skips_no_file(self):
-        """_rename_episode_file returns 'skipped' when ep has no file."""
-        ep = cast('MediaRecord', {'type': 'Episode'})
-        result = PLEX_Media._rename_episode_file(ep, 'Episode:1', 'new.mkv', dry_run=True)
-        self.assertEqual(result, 'skipped')
+    def test_a_file_named_so_already_or_missing_is_not_renamed(self):
+        for file, entry in (
+                (None, None), ('/media/shows/s01/S01E01 - Pilot.mkv', None),
+                ('/media/shows/s01/old_name.mkv', {'key': 'Episode:1', 'rule': 'RENAME', 'old_path': '/media/shows/s01/old_name.mkv',
+                                                   'new_path': '/media/shows/s01/S01E01 - Pilot.mkv'})):
+            ep = cast('MediaRecord', {'type': 'Episode', **({'file': file} if file else {})})
+            self.assertEqual(PLEX_Media._new_episode_name('Episode:1', ep, 'S01E01 - Pilot.mkv', 'RENAME'), entry)
 
-    def test_rename_episode_file_skips_same_name(self):
-        """_rename_episode_file returns 'skipped' when filename already matches."""
-        ep = cast('MediaRecord', {'type': 'Episode', 'file': '/media/shows/s01/S01E01 - Pilot.mkv'})
-        result = PLEX_Media._rename_episode_file(ep, 'Episode:1', 'S01E01 - Pilot.mkv', dry_run=True)
-        self.assertEqual(result, 'skipped')
-
-    def test_rename_episode_file_dry_run_prints(self):
-        """_rename_episode_file in dry_run mode prints the rename and returns 'renamed'."""
-        ep = cast('MediaRecord', {'type': 'Episode', 'file': '/media/shows/s01/old_name.mkv'})
-        import io, contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = PLEX_Media._rename_episode_file(ep, 'Episode:1', 'S01E01 - Pilot.mkv',
-                                                     dry_run=True, rename_siblings=False)
-        self.assertEqual(result, 'renamed')
-        output = buf.getvalue()
-        self.assertIn('[DRY-RUN]', output)
-        self.assertIn('S01E01 - Pilot.mkv', output)
-        self.assertIn('old_name.mkv', output)
-
-    def test_rename_single_episode_uses_shared_primitive(self):
-        """_rename_single_episode should delegate to _rename_episode_file (code structure check)."""
-        src_path = TOOL_SOURCE
-        with open(src_path, 'r') as f:
+    def test_every_command_that_renames_episodes_does_it_in_one_place(self):
+        """--renumber --fix had a rename of its own, which lost what was watched."""
+        with open(TOOL_SOURCE, encoding='utf-8') as f:
             src = f.read()
-        # Find _rename_single_episode body and verify it calls _rename_episode_file
-        idx = src.index('def _rename_single_episode(')
-        # Search within 3000 chars of the method
-        method_body = src[idx:idx+3000]
-        self.assertIn('_rename_episode_file', method_body,
-                      "_rename_single_episode should delegate to _rename_episode_file")
+        i, j = src.index('    def _rename_planned('), src.index('    def _naming_revert(')
+        for name in ('def rename_episodes(', 'def _fix_renumber_candidates('):
+            at = src.index(name)
+            body = src[at:src.index('\n    @staticmethod', at)]
+            self.assertIn('_rename_episode_files(', body, name)
+        self.assertIn('rename_file(', src[i:j])
+        self.assertNotIn('_rename_episode_file(', src)
 
     def test_sort_new_uses_build_sxex_filename(self):
         """cmd_sort_new should use _build_sxex_filename instead of hardcoded f-strings."""
@@ -10824,6 +10807,7 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.library = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.items = 100
         for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_SERIES_SCRAPED'):
             empty: dict[str, object] = {}
             stack.enter_context(mock.patch.object(self.mp.PLEX_Media, name, empty))
@@ -10831,7 +10815,13 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         stand_ins: dict[str, object] = {
             'PLEX_DB_REMOTE_HOST': None, 'CACHE': {}, 'update_and_save_cache': mock.Mock(),
             'build_media_cache_dict': mock.Mock(), 'EPISODE_NAME_PATTERN': '{{SERIES}} {{S0XE0X}} {{TITLE}}',
-            'RENUMBER_NAME_PATTERN': '{{S0XE0X}} {{TITLE}}'}
+            'RENUMBER_NAME_PATTERN': '{{S0XE0X}} {{TITLE}}', '_write_resolve_log': mock.Mock(return_value=None),
+            'DISK_MAP_FILE': os.path.join(self.library, 'disk_map.json'),
+            '_MOVE_STATE_DIR': os.path.join(self.library, 'state'), 'ensure_plex_api': lambda required=True: mock.Mock(),
+            '_build_playlist_membership_map': mock.Mock(return_value={}),
+            '_snapshot_plex_item_state': mock.Mock(side_effect=self._nothing_known),
+            '_restore_plex_item_state': mock.Mock(return_value=[]),
+            '_trigger_plex_scan_and_refresh_cache': self._scanned}
         for name, value in stand_ins.items():
             stack.enter_context(mock.patch.object(self.mp, name, value))
 
@@ -10839,6 +10829,7 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         """A series KEY with these files, each numbered in Plex as its name says and called 'Pilot' there, and
         with GUIDE, its episodes called TITLE, as its episodes.tsv"""
         media = self.mp.PLEX_Media
+        self.title = title
         series = os.path.join(self.library, key.replace(':', ''))
         media.OBJ_BY_ID[key] = {'type': 'Series', 'id': int(key.split(':')[1]), 'title': 'Quiz Night',
                                 'library': 'library1', 'file': series}
@@ -10851,21 +10842,36 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
             path = os.path.join(folder, name)
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(name)
-            eid = 100 + len(media.OBJ_BY_ID)
-            stated = self.mp._episode_in_name(name)
-            season, episode = stated[1].numbers()[0] if stated else (18, 41)
-            media.OBJ_BY_ID[f'Episode:{eid}'] = _make_episode(eid, 'Pilot', path, key, 'Quiz Night', season, episode,
-                                                              library='library1')
-            media.OBJ_BY_FILEPATH[path] = [f'Episode:{eid}']
-            media.OBJ_BY_SERIES_EPISODES.setdefault(key, {}).setdefault(f'S{season:02d}', {}).setdefault(
-                f'E{episode:02d}', {}).setdefault('', []).append(f'Episode:{eid}')
+            self._in_plex(key, path)
+
+    def _in_plex(self, key: str, path: str, title: str = 'Pilot') -> None:
+        """An episode TITLE of the series KEY for the file PATH, numbered as its name says"""
+        media = self.mp.PLEX_Media
+        self.items += 1
+        stated = self.mp._episode_in_name(os.path.basename(path))
+        season, episode = stated[1].numbers()[0] if stated else (18, 41)
+        media.OBJ_BY_ID[f'Episode:{self.items}'] = _make_episode(self.items, title, path, key, 'Quiz Night', season,
+                                                                 episode, library='library1')
+        media.OBJ_BY_FILEPATH[path] = [f'Episode:{self.items}']
+        media.OBJ_BY_SERIES_EPISODES.setdefault(key, {}).setdefault(f'S{season:02d}', {}).setdefault(
+            f'E{episode:02d}', {}).setdefault('', []).append(f'Episode:{self.items}')
+
+    def _nothing_known(self, *_of: object) -> dict[str, object]:
+        """What Plex knows of an item: nothing"""
+        return {}
+
+    def _scanned(self, _libraries: set[str]) -> None:
+        """Plex's scan: a file the cache does not know is a new item, with the title of its number."""
+        for path in glob.glob(os.path.join(glob.escape(self.library), 'Series*', 'season', '*')):
+            if path not in self.mp.PLEX_Media.OBJ_BY_FILEPATH:
+                self._in_plex(re.sub(r'.*/Series(\d+)/season/.*', r'Series:\1', path), path, self.title)
 
     def _names(self) -> dict[str, str]:
         """The name each file came with -> the one it has"""
         found: dict[str, str] = {}
         for folder, _, names in os.walk(self.library):
             for name in names:
-                if name != 'episodes.tsv':
+                if name not in ('episodes.tsv', 'disk_map.json'):
                     with open(os.path.join(folder, name), encoding='utf-8') as f:
                         found[f.read()] = name
         return found
@@ -10947,7 +10953,8 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         title of the number Plex has it under.  Plex's title stays where the number is Plex's."""
         names = ['Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv', 'S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv',
                  'S18E47 - [D-243.5] Quiz Night.mkv']
-        self._show('Series:5', names, self.GUIDE, title='Finale')
+        self._show('Series:5', names[1:], self.GUIDE, title='Finale')
+        self._show('Series:6', names[:1], self.GUIDE, title='Finale')      # --naming makes no one episode of two files
         self.assertEqual(self._naming(), dict(zip(names, (
             'S26E18 - Finale 2025-02-17.mkv', 'S26E18 - Finale 2025-02-17 [D-600.2].mkv',
             'S18E47 - Pilot [D-243.5].mkv'))))
@@ -14509,7 +14516,8 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
             with self.subTest(kind=kind, index=index), tempfile.TemporaryDirectory() as state_dir:
                 on: list[int] = []
 
-                def restore(_plex: object, rk: int, _snapshot: object, _library: str, on: list[int] = on) -> list[str]:
+                def restore(_plex: object, rk: int, _snapshot: object, _library: str, on: list[int] = on,
+                            replace: bool = False) -> list[str]:
                     on.append(rk)
                     return []
                 with mock.patch.multiple(self.m, _MOVE_STATE_DIR=state_dir, _restore_plex_item_state=restore,
@@ -14540,7 +14548,8 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
             on: list[int] = []
 
             def restore(_plex: object, rk: int, _snapshot: object, _library: str,
-                        on: list[int] = on, refuses: int | None = refuses) -> list[str]:
+                        on: list[int] = on, refuses: int | None = refuses,
+                        replace: bool = False) -> list[str]:
                 on.append(rk)
                 return refused if rk == refuses else []
             with self.subTest(libraries=libraries, refuses=refuses), tempfile.TemporaryDirectory() as state_dir, \
@@ -16623,6 +16632,244 @@ class TestFilepathIndexIsAList(unittest.TestCase):
                           if k in media.OBJ_BY_ID], ['Both'])
 
 
+class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
+    """--renumber --fix and --rename on real files, before a stand-in for Plex that keeps what was watched as Plex
+    does: under the item's guid, and an item is an episode NUMBER of the series.  The user, 2026-12-25: 'The vu
+    status needs to be untouched by this !!'; 1,816 files were to be renumbered, and v57 lost it for each."""
+
+    State = tuple[int, int, int]        # times watched, resume position, when last
+
+    def setUp(self):
+        from unittest import mock
+        self.mp = _main_module()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.show = os.path.join(self.root, 'library1', 'Show')
+        self.season = os.path.join(self.show, 's26')
+        os.makedirs(self.season)
+        self.watched: dict[str, TestARenumberedFileKeepsWhatWasWatched.State] = {}      # guid -> state
+        self.item_at: dict[tuple[int, int], int] = {}                                   # number -> rating key
+        self.plex_number: dict[str, tuple[int, int]] = {}           # a name without a number -> the one Plex gave it
+        for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES',
+                     'OBJ_BY_SERIES_SCRAPED'):
+            empty: dict[str, object] = {}
+            stack.enter_context(mock.patch.object(self.mp.PLEX_Media, name, empty))
+        stack.enter_context(mock.patch.object(self.mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Series'}))
+        stand_ins: dict[str, object] = {
+            'CACHE': {'library_stats': {'locations': {'library1': [os.path.join(self.root, 'library1')]}}},
+            'PLEX_DB_REMOTE_HOST': None, 'DISK_MAP_FILE': os.path.join(self.root, 'disk_map.json'),
+            '_MOVE_STATE_DIR': os.path.join(self.root, 'state'), 'update_and_save_cache': mock.Mock(),
+            'build_media_cache_dict': mock.Mock(), '_write_resolve_log': mock.Mock(return_value=None),
+            '_build_playlist_membership_map': mock.Mock(return_value={}), '_trigger_plex_scan_and_refresh_cache': self._scan,
+            'ensure_plex_api': lambda required=True: self, '_write_view_state': self._write_view_state,
+            'EPISODE_NAME_PATTERN': '{{SERIES}} {{S0XE0X}} {{TITLE}}', 'RENUMBER_NAME_PATTERN': '{{S0XE0X}} {{TITLE}}'}
+        for name, value in stand_ins.items():
+            stack.enter_context(mock.patch.object(self.mp, name, value))
+
+    # ---- Plex
+    def fetchItem(self, rating_key: int) -> object:
+        from types import SimpleNamespace
+        from unittest import mock
+        guid = f'local://{rating_key}'
+        count, offset, last = self.watched.get(guid, (0, 0, 0))
+
+        def now(count: int, offset: int, last: int) -> None:
+            self.watched[guid] = (count, offset, last)
+
+        def update_progress(at: int) -> None:
+            now(count, at, 2_000_000_000)
+        return SimpleNamespace(
+            viewCount=count, viewOffset=offset, lastViewedAt=last or None, labels=(), collections=(), edit=mock.Mock(),
+            markPlayed=lambda: now(count + 1, 0, 2_000_000_000), markUnplayed=lambda: now(0, 0, last),
+            updateProgress=update_progress)
+
+    def _write_view_state(self, rating_key: int, count: int, last: int | None, offset: int) -> bool:
+        """As the UPDATE does: nothing for an item that has no row yet."""
+        if known := f'local://{rating_key}' in self.watched:
+            self.watched[f'local://{rating_key}'] = (count, offset, last or 0)
+        return known
+
+    def _scan(self, _libraries: object = None) -> None:
+        """The scan, and the cache read anew: an item per number that a file has, the one there was when there was one."""
+        media = self.mp.PLEX_Media
+        files: dict[tuple[int, int], list[str]] = {}
+        for name in sorted(os.listdir(self.season)):
+            if name.endswith('.mkv'):
+                stated = self.mp._episode_in_name(name)
+                for number in stated[1].numbers() if stated else [self.plex_number[name]]:
+                    files.setdefault(number, []).append(os.path.join(self.season, name))
+        self.item_at = {number: self.item_at.get(number) or 100 + len(self.watched) + 50 * len(media.OBJ_BY_ID) + i
+                        for i, number in enumerate(files)}
+        for index in (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_SERIES_EPISODES):
+            index.clear()
+        media.OBJ_BY_ID['Series:5'] = {'type': 'Series', 'id': 5, 'title': 'Show', 'library': 'library1', 'file': self.show}
+        for (season, number), paths in files.items():
+            rk = self.item_at[season, number]
+            count, _offset, last = self.watched.get(f'local://{rk}', (0, 0, 0))
+            episode: Any = _make_episode(rk, 'Pilot', paths[0], 'Series:5', 'Show', season, number, library='library1')
+            episode.update(guid=f'local://{rk}', viewCount=count, lastViewedAt=last or None,
+                           files={f'v{i}': {'filepath': path, 'filesize': 5} for i, path in enumerate(paths)})
+            media.OBJ_BY_ID[f'Episode:{rk}'] = episode
+            for path in paths:
+                media.OBJ_BY_FILEPATH.setdefault(path, []).append(f'Episode:{rk}')
+            media.OBJ_BY_SERIES_EPISODES.setdefault('Series:5', {}).setdefault(f'S{season:02d}', {}).setdefault(
+                f'E{number:02d}', {}).setdefault('', []).append(f'Episode:{rk}')
+        for path, keys in media.OBJ_BY_FILEPATH.items():
+            if len(keys) > 1:
+                for key in keys:
+                    media.OBJ_BY_ID[key]['multi_episode_siblings'] = list(keys)
+
+    # ---- the series
+    def _have(self, guide: Mapping[tuple[int, int], str], files: Mapping[str, 'State']) -> None:
+        """The series with GUIDE, the day of each number, and FILES, the state of each file's item."""
+        with open(os.path.join(self.show, 'episodes.tsv'), 'w', encoding='utf-8') as f:
+            f.write('# source: tvdb\n# series_title: Show\nseason\tepisode\tdate\ttitle\n' + ''.join(
+                f'{season}\t{number}\t{day}\tPilot\n' for (season, number), day in guide.items()))
+        for name in files:
+            with open(os.path.join(self.season, name), 'w', encoding='utf-8') as f:
+                f.write(name)
+        self._scan()
+        for name, state in files.items():
+            for key in self.mp.PLEX_Media.OBJ_BY_FILEPATH[os.path.join(self.season, name)]:
+                if any(state):
+                    self.watched[f"local://{self.mp.PLEX_Media.OBJ_BY_ID[key]['id']}"] = state
+        self._scan()
+
+    def _found(self) -> dict[str, tuple[str, list['State']]]:
+        """The name each file came with -> the one it has, and the state of each of its items: what the cache has of
+        it at once, and Plex after its next scan."""
+        in_cache = {o['id']: o['viewCount'] for o in self.mp.PLEX_Media.OBJ_BY_ID.values() if 'viewCount' in o}
+        self._scan()
+        self.assertEqual(in_cache, {rk: self.watched.get(f'local://{rk}', (0, 0, 0))[0] for rk in self.item_at.values()})
+        found: dict[str, tuple[str, list[TestARenumberedFileKeepsWhatWasWatched.State]]] = {}
+        for path, keys in self.mp.PLEX_Media.OBJ_BY_FILEPATH.items():
+            with open(path, encoding='utf-8') as f:
+                found[f.read()] = (os.path.basename(path), [
+                    self.watched.get(f"local://{self.mp.PLEX_Media.OBJ_BY_ID[key]['id']}", (0, 0, 0)) for key in keys])
+        return found
+
+    def _run(self, command: 'Callable[[], object]') -> str:
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            command()
+        self.assertEqual(glob.glob(os.path.join(self.root, 'state', '*')), [], said.getvalue())
+        return said.getvalue()
+
+    def _renumber(self) -> None:
+        self.mp.PLEX_Media._fix_renumber_candidates(list(self.mp.PLEX_Media.OBJ_BY_ID))
+
+    # The list has each day one number later than the names: 10 is 11, 11 is 12 ...
+    SHIFTED: Final = {(26, 1): '2025-01-01', (26, 11): '2025-01-10', (26, 12): '2025-01-11', (26, 13): '2025-01-12',
+                      (26, 14): '2025-01-13'}
+    TWICE, HALF, ONCE, NEVER = (2, 0, 1_700_000_000), (0, 90_000, 1_710_000_000), (1, 0, 1_720_000_000), (0, 0, 0)
+
+    def test_watched_half_watched_and_unwatched_stay_so(self):
+        for state in (self.TWICE, self.HALF, self.ONCE, self.NEVER):
+            with self.subTest(state=state):
+                self.setUp()
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {'S26E019 - 2025-02-17 [D-600.2] x.mkv': state})
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {'S26E019 - 2025-02-17 [D-600.2] x.mkv': (
+                    'S26E18 - 2025-02-17 [D-600.2] x.mkv', [state])}, said)
+
+    def test_a_file_does_not_get_the_state_of_the_one_that_had_its_new_number(self):
+        """Each of a season's files goes one number up, onto the number of the next: Plex keeps what was watched under
+        the number, so each file showed the state of its neighbour."""
+        states = (self.NEVER, self.TWICE, self.HALF, self.NEVER)
+        names = {f'S26E{number} - 2025-01-{number} x{number}.mkv': state for number, state in zip(range(10, 14), states)}
+        for order in (list(names), list(reversed(names))):
+            with self.subTest(order=order[0]):
+                self.setUp()
+                self._have(self.SHIFTED, {name: names[name] for name in order})
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {name: (f'S26E{int(name[4:6]) + 1}{name[6:]}', [state])
+                                                 for name, state in names.items()}, said)
+
+    def test_a_file_that_joins_one_that_stays_takes_no_vu_away(self):
+        for joins, stays, both in ((self.TWICE, self.NEVER, self.TWICE), (self.NEVER, self.TWICE, self.TWICE),
+                                   (self.HALF, self.ONCE, self.ONCE)):
+            with self.subTest(joins=joins, stays=stays):
+                self.setUp()
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'},
+                           {'S26E19 - 2025-02-17 b.mkv': joins, 'S26E18 - 2025-02-17 a.mkv': stays})
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {'S26E19 - 2025-02-17 b.mkv': ('S26E18 - 2025-02-17 b.mkv', [both]),
+                                                 'S26E18 - 2025-02-17 a.mkv': ('S26E18 - 2025-02-17 a.mkv', [both])}, said)
+
+    def test_what_was_watched_since_the_move_is_kept(self):
+        """Plex was slow: the file waited for its state, and the user watched the episode meanwhile."""
+        name = 'S26E19 - 2025-02-17 x.mkv'
+        self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.NEVER})
+        record = self.mp.PLEX_Media.OBJ_BY_ID[f'Episode:{self.item_at[26, 19]}']
+        state = {'type': 'Episode', 'created_at': '2026-12-25T18:00:00', 'guid': 'local://1'}
+        paths = {os.path.join(self.season, name)}
+        for last, others in ((None, True), (1_700_000_000, True), (1_900_000_000, False)):
+            record['lastViewedAt'] = last
+            self.assertIs(self.mp._has_the_state_of_another_file(record, state, paths), others)
+        record['lastViewedAt'] = None
+        self.assertFalse(self.mp._has_the_state_of_another_file(record, {**state, 'guid': record['guid']}, paths))
+        self.assertFalse(self.mp._has_the_state_of_another_file(record, state, set()))
+
+    def test_a_double_file_keeps_what_was_watched_of_either_episode(self):
+        """'S26E19-E20' is two items in Plex, one of them watched; the file's one number is another."""
+        name = 'S26E19-E20 - 2025-02-17 x.mkv'
+        for watched in (19, 20):
+            with self.subTest(watched=watched):
+                self.setUp()
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.NEVER})
+                self.watched[f'local://{self.item_at[26, watched]}'] = self.ONCE
+                self._scan()
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {name: ('S26E18 - 2025-02-17 x.mkv', [self.ONCE])}, said)
+
+    def test_two_files_of_one_episode_keep_its_state_one_run_after_the_other(self):
+        """Renaming the first takes the episode out of the cache: what was watched of the second went with it."""
+        first, second = 'S26E19-E20 - 2025-02-17 a.mkv', 'S26E20 - 2025-02-18 b.mkv'
+        self._have({(26, 1): '2025-01-01', (26, 17): '2025-02-17', (26, 18): '2025-02-18'},
+                   {first: self.NEVER, second: self.TWICE})
+        media = self.mp.PLEX_Media
+
+        def both() -> None:
+            plan = [media._new_episode_name(media.OBJ_BY_FILEPATH[os.path.join(self.season, name)][0],
+                                            {'file': os.path.join(self.season, name)}, new, 'RENUMBER')
+                    for name, new in ((first, 'S26E17 - 2025-02-17 a.mkv'), (second, 'S26E18 - 2025-02-18 b.mkv'))]
+            self.assertEqual(media._rename_episode_files(plan * 2, '--renumber --fix', 'renumbered_files', False), (1, 0))
+        self.assertIn('1 file(s) share their episode with one renamed now: run my-plex --renumber --fix again',
+                      self._run(both))
+        said = self._run(self._renumber)
+        self.assertEqual(self._found(), {first: ('S26E17 - 2025-02-17 a.mkv', [self.TWICE]),
+                                         second: ('S26E18 - 2025-02-18 b.mkv', [self.TWICE])}, said)
+
+    def test_a_name_without_a_number_keeps_its_state_under_the_number_it_gets(self):
+        """Plex had it under a number of its own, the list has its day under another: a new item, for --rename too."""
+        for command, new in ((self._renumber, 'S26E18 Pilot 2025-02-17.mkv'),
+                             (lambda: self.mp.PLEX_Media.rename_episodes(self.mp.PLEX_Media.OBJ_BY_ID['Series:5']),
+                              'Show S26E18 Pilot 2025-02-17.mkv')):
+            with self.subTest(new=new):
+                self.setUp()
+                name = 'Show_25.02.17_20-15_ard_45_TVOON.mkv'
+                self.plex_number = {name: (26, 3)}
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.TWICE})
+                said = self._run(command)
+                self.assertEqual(self._found(), {name: (new, [self.TWICE])}, said)
+
+    def test_naming_revert_takes_a_renumbering_back_with_what_was_watched(self):
+        names = {'S26E10 - 2025-01-10 a.mkv': self.NEVER, 'S26E11 - 2025-01-11 b.mkv': self.TWICE}
+        self._have(self.SHIFTED, names)
+        self._run(self._renumber)
+        said = self._run(lambda: self.mp.PLEX_Media._list_naming(revert=True, yes=True))
+        self.assertEqual(self._found(), {name: (name, [state]) for name, state in names.items()}, said)
+
+    def test_without_plex_nothing_is_renumbered(self):
+        from unittest import mock
+        name = 'S26E19 - 2025-02-17 x.mkv'
+        self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.TWICE})
+        with mock.patch.object(self.mp, 'ensure_plex_api', side_effect=SystemExit(1)), self.assertRaises(SystemExit):
+            self._run(self._renumber)
+        self.assertEqual(os.listdir(self.season), [name])
+
+
 class TestRenameList(unittest.TestCase):
     """--naming --rename-list FILE on real files: library1 below a temporary
     folder holds 'Show' with its season folders.  Plex is a stand-in: its scan
@@ -16665,7 +16912,8 @@ class TestRenameList(unittest.TestCase):
         return SimpleNamespace(viewCount=known.get('viewCount'), viewOffset=known.get('viewOffset'),
                                originallyAvailableAt=_dt.datetime(2001, 1, 1), labels=(), collections=())
 
-    def _restored(self, _plex: object, new_rk: int, snapshot: dict[str, object], library: str) -> list[str]:
+    def _restored(self, _plex: object, new_rk: int, snapshot: dict[str, object], library: str,
+                  replace: bool = False) -> list[str]:
         self.view_states.append((new_rk, snapshot.get('viewCount'), snapshot.get('viewOffset'),
                                  snapshot.get('originallyAvailableAt'), library))
         return []
@@ -17158,20 +17406,30 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         self.assertEqual(self._index().get(fp), ['Movie:9'])
         self.assertNotIn('Movie:1', mp.PLEX_Media.OBJ_BY_ID)
 
-    def test_renaming_an_episode_file_leaves_the_other_key_on_the_old_name(self):
+    def test_renaming_an_episode_file_takes_every_item_of_it_along(self):
         from unittest import mock
         mp = self.mp
         old, new = '/s/Show/Season 1/ep.mkv', '/s/Show/Season 1/S01E01 - Pilot.mkv'
         episode = _make_episode(1, 'Pilot', old, 'Series:5', 'Show', 1, 1)
         self._add('Episode:1', episode, old)
         self._add('Episode:9', _make_episode(9, 'Pilot', old, 'Series:6', 'Show', 1, 1, library='lib9'), old)
-        with mock.patch.object(mp, 'rename_file', return_value=(True, new)), \
-             contextlib.redirect_stdout(io.StringIO()):
-            result = mp.PLEX_Media._rename_episode_file(episode, 'Episode:1', os.path.basename(new),
-                                                        dry_run=False, rename_siblings=False)
-        self.assertEqual(result, 'renamed')
-        self.assertEqual(self._index().get(old), ['Episode:9'])
-        self.assertEqual(self._index().get(new), ['Episode:1'])
+        with mock.patch.multiple(mp, rename_file=mock.Mock(return_value=(True, new)), rename_file_siblings=mock.Mock()):
+            self.assertEqual(self._renamed(episode, os.path.basename(new), dry_run=False)[0], (1, 0))
+        self.assertNotIn(old, self._index())
+        self.assertEqual(self._index().get(new), ['Episode:1', 'Episode:9'])
+
+    def _renamed(self, episode: Any, new_name: str, dry_run: bool) -> tuple[tuple[int, int], str, str]:
+        """EPISODE's file, Episode:1 in the cache, renamed as --rename does it: the counts, stdout and stderr."""
+        from unittest import mock
+        mp = self.mp
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.multiple(mp, PLEX_DB_REMOTE_HOST=None, load_disk_map_sidecar=mock.Mock(return_value={}),
+                                 save_disk_map_sidecar=mock.Mock(), _write_resolve_log=mock.Mock(return_value=None),
+                                 update_and_save_cache=mock.Mock(), build_media_cache_dict=mock.Mock()), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            entry = mp.PLEX_Media._new_episode_name('Episode:1', episode, new_name, 'RENAME')
+            counts = mp.PLEX_Media._rename_episode_files([entry], '--rename', 'renamed_files', dry_run)
+        return counts, out.getvalue(), err.getvalue()
 
     def test_remuxing_one_item_s_file_leaves_the_other_key_on_the_original(self):
         from unittest import mock
@@ -17381,17 +17639,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
 
     def _rename_x(self, folder: str, dry_run: bool) -> tuple[str, str]:
         """'X [a].mkv' in FOLDER renamed to 'S01E01.mkv' as --rename does it; stdout and stderr."""
-        from unittest import mock
-        mp = self.mp
         fp = os.path.join(folder, 'X [a].mkv')
         episode = _make_episode(1, 'Pilot', fp, 'Series:5', 'Show', 1, 1)
         self._add('Episode:1', episode, fp)
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
-             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            result = mp.PLEX_Media._rename_episode_file(episode, 'Episode:1', 'S01E01.mkv', dry_run=dry_run)
-        self.assertEqual(result, 'renamed')
-        return out.getvalue(), err.getvalue()
+        counts, out, err = self._renamed(episode, 'S01E01.mkv', dry_run)
+        self.assertEqual(counts, (1, 0), out + err)
+        return out, err
 
     def test_renaming_an_episode_takes_the_subtitle_without_its_marker_along(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -28402,7 +28655,7 @@ _UNITTEST_SCOPES = {
                    TestBrokenCrossValidation, TestEndToEnd,
                    TestShowInfoSeasonTable, TestMismatched, TestJunk,
                    TestShowDirDerivation, TestPlexConnectNotRequired],
-    'renumber':   [TestRenumber, TestNameSaysItsBroadcast],
+    'renumber':   [TestRenumber, TestNameSaysItsBroadcast, TestARenumberedFileKeepsWhatWasWatched],
     'move':       [TestMove],
     'original-languages': [TestOriginalLanguages, TestSeriesKeepsItsOriginalLanguage],
     'scope':              [TestUniversalScope, TestArgvValueFlags, TestBareLibraryScope, TestUncataloguedFilepathInfo],

@@ -6399,6 +6399,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                       that of the number the name gets.")
             print("                       The file stays in its folder.  Where the season changes,")
             print("                       --sort-new --redo instead gives the number and moves it.")
+            print("                       What was watched of it goes with the file, so Plex must be")
+            print("                       reachable; --naming --revert takes the new names back.")
             print()
             print("  --renumber --fix --try")
             print("                       Dry-run of --fix: show what WOULD be renamed,")
@@ -6779,6 +6781,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  a complete episode list that has that very day under another single episode")
             print("  changes the S0xE0x (--help renumber).")
             print("  Only works for Show, Season, and Episode objects — Movie libraries print an error.")
+            print("  What was watched of a file goes with it, so Plex must be reachable;")
+            print("  --naming --revert takes the new names back.")
             print()
             print("  --dry-run / -n   Show what would be renamed without changing files")
             print()
@@ -14399,8 +14403,15 @@ def _episode_numbers(name: str) -> tuple[int, ...]:
 def _same_plex_item(old_path: str, new_path: str) -> bool:
     """Whether Plex keeps its item, and what was watched of it, when the file
     OLD_PATH becomes NEW_PATH: it stays in its folder, under the episode number
-    its name has.  Else the next scan makes a new item of it."""
+    its name has -- without one, the number Plex gave it.  Else the next scan
+    makes a new item of it."""
     old_numbers, new_numbers = (_episode_numbers(os.path.basename(p)) for p in (old_path, new_path))
+    if not old_numbers:
+        in_plex = [PLEX_Media.OBJ_BY_ID.get(key) or {} for key in PLEX_Media.OBJ_BY_FILEPATH.get(old_path) or []]
+        places = sorted({(season, episode) for obj in in_plex
+                         if (season := obj.get('S_idx')) is not None and (episode := obj.get('E_idx')) is not None})
+        if places:
+            old_numbers = (places[0][0], *(episode for _season, episode in places))
     return (os.path.dirname(old_path) == os.path.dirname(new_path)
             and (not old_numbers or not new_numbers or old_numbers == new_numbers))
 
@@ -27386,10 +27397,11 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                 else:
                     dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
                     print(f"\nRenaming episodes in {len(series_keys)} series in library '{lib_name}'...")
+                    failed = 0
                     for series_key in series_keys:
                         series_obj = PLEX_Media.OBJ_BY_ID.get(series_key)
                         if series_obj:
-                            PLEX_Media.rename_episodes(series_obj, dry_run=dry_run)
+                            failed += PLEX_Media.rename_episodes(series_obj, dry_run=dry_run)
                     # v2.69: parity log per resolve memory rule.
                     import datetime as _dt
                     _write_resolve_log('rename', {
@@ -27397,6 +27409,8 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                         'dry_run': bool(dry_run), 'scope_kind': 'library',
                         'scope':   lib_name, 'series_count': len(series_keys),
                     })
+                    if failed:
+                        sys.exit(1)
 
         # Handle --unmatched: list unmatched items in this library
         if safe_getattr(obj_args, 'unmatched', False):
@@ -28976,10 +28990,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     ###### RENAME:
 
     @staticmethod
-    def rename_episodes(media_identifier: str | MediaRecord | CollectionRecord, dry_run: bool = False) -> None:
+    def rename_episodes(media_identifier: str | MediaRecord | CollectionRecord, dry_run: bool = False) -> int:
         """Rename episode files according to EPISODE_NAME_PATTERN config.
         media_identifier can be a string (title, ID:xxx, cache key) or a dict.
-        Only works for Show and Episode objects."""
+        Only works for Show and Episode objects.  Returns how many renames failed."""
+        if not dry_run:
+            _give_back_moved_states(set())      # what a stopped run left; the plan needs the cache of after it
         # Resolve identifier to cache object(s) — same as --info
         key: str
         obj: MediaRecord | CollectionRecord
@@ -29005,7 +29021,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         for k, o in series_items:
                             print(f"  {k}  {o.get('title', '')}")
                         print("Please specify a more precise identifier.")
-                        return
+                        return 0
                 else:
                     key, obj = series_items[0]
             else:
@@ -29040,9 +29056,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         else:
             err("00132", f"--rename cannot operate on {obj['type']} objects (no episode files)")
 
-        renamed_count = 0
+        plan: list[dict[str, str]] = []
         skipped_count = 0
-        error_count = 0
         multi_ep_skipped = 0
         lists: dict[str, EpisodeList] = {}
         for ep_key in sorted(episode_keys, key=_episode_sort_key):
@@ -29063,16 +29078,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             of_series = ep.get('series_key') or ''
             if of_series not in lists:
                 lists[of_series] = episode_list_of(of_series)
-            result = PLEX_Media._rename_single_episode(ep, ep_key, pattern, lists[of_series], dry_run)
-            if result == 'renamed':
-                renamed_count += 1
-            elif result == 'skipped':
+            if entry := PLEX_Media._renamed_by_pattern(ep, ep_key, pattern, lists[of_series]):
+                plan.append(entry)
+            else:
                 skipped_count += 1
-            elif result == 'error':
-                error_count += 1
-
-        if not dry_run and renamed_count > 0:
-            update_and_save_cache(build_media_cache_dict())
+        renamed_count, error_count = PLEX_Media._rename_episode_files(plan, '--rename', 'renamed_files', dry_run)
 
         pfx = "[DRY-RUN] " if dry_run else ""
         print(
@@ -29080,6 +29090,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             + (f", {error_count} errors" if error_count else "")
             + (f", {multi_ep_skipped} multi-episode files skipped" if multi_ep_skipped else "")
         )
+        return error_count
 
     @staticmethod
     def _collect_episode_keys_for_series(series_key: str) -> list[str]:
@@ -29222,77 +29233,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return f"{prefix} - {original_filename}"
 
     @staticmethod
-    def _rename_episode_file(ep: MediaRecord, ep_key: str, new_filename: str, dry_run: bool,
-                             rename_siblings: bool = True) -> Literal['renamed', 'skipped', 'error']:
-        """Rename an episode's file on disk and update the cache.
-
-        This is the shared rename primitive used by both --rename and
-        --renumber --fix.  It handles:
-          - Actual file rename via rename_file() (SSH-aware)
-          - Cache updates (OBJ_BY_FILEPATH, ep['file'], ep['files'])
-          - Sibling file renaming (.srt, .nfo, etc.)
-
-        Args:
-            ep: Episode object dict from OBJ_BY_ID
-            ep_key: Cache key (e.g. "Episode:12345")
-            new_filename: Target filename (basename only, with extension)
-            dry_run: If True, print what would happen but don't rename
-            rename_siblings: If True, also rename sibling files (.srt, .nfo, etc.)
-
-        Returns:
-            'renamed', 'skipped' (already has that name), or 'error'
-        """
-        filepath = ep.get('file', '')
-        if not filepath:
-            return 'skipped'
-
-        current_filename = os.path.basename(filepath)
-        if current_filename == new_filename:
-            return 'skipped'
-
-        current_dir = os.path.dirname(filepath)
-        new_filepath = os.path.join(current_dir, new_filename)
-
-        pfx = "[DRY-RUN] " if dry_run else ""
-        print(f"  {pfx}{new_filename}  \u2190  {current_filename}")
-
-        if dry_run:
-            if rename_siblings:
-                rename_file_siblings(filepath, new_filepath, PLEX_DB_REMOTE_HOST, dry_run=True, log_prefix=f"  {pfx}")
-            return 'renamed'
-
-        success, actual_new_path = rename_file(filepath, new_filename, remote_host=PLEX_DB_REMOTE_HOST)
-        if not success:
-            print(f"    ERROR: rename failed for {current_filename}", file=sys.stderr)
-            return 'error'
-
-        # Update cache
-        new_actual = actual_new_path if actual_new_path else new_filepath
-
-        # Update OBJ_BY_FILEPATH
-        _unindex_filepath(filepath, ep_key)
-        _index_filepath(new_actual, ep_key)
-
-        # Update files dict
-        files = ep.get('files', {})
-        for version_str, file_info in files.items():
-            vpath = file_info.get('filepath', '')
-            if vpath == filepath:
-                ep['files'][version_str]['filepath'] = new_actual
-                break
-        ep['file'] = new_actual
-
-        if rename_siblings:
-            rename_file_siblings(filepath, new_actual, PLEX_DB_REMOTE_HOST, log_prefix="  ")
-
-        return 'renamed'
-
-    @staticmethod
-    def _rename_single_episode(ep: MediaRecord, ep_key: str, pattern: str, listed: EpisodeList,
-                               dry_run: bool) -> Literal['renamed', 'skipped', 'error']:
-        """Rename a single episode file according to pattern; the episode, the
-        day and the [labels] its name has stay in it (LISTED: the series' list).
-        Returns 'renamed', 'skipped', or 'error'."""
+    def _renamed_by_pattern(ep: MediaRecord, ep_key: str, pattern: str, listed: EpisodeList) -> dict[str, str] | None:
+        """The _carry_out() entry that names an episode's file by PATTERN; the
+        episode, the day and the [labels] its name has stay in it (LISTED: the
+        series' list).  None when it is named so already, or has no file."""
         from datetime import datetime
 
         # Build variable dict for pattern substitution
@@ -29334,7 +29278,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # Build target filename from pattern
         filepath = ep.get('file', '')
         if not filepath:
-            return 'skipped'
+            return None
 
         # Get extension from current file
         old_basename, ext = os.path.splitext(os.path.basename(filepath))
@@ -29354,8 +29298,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # Add extension
         new_filename = f"{new_basename}.{ext}" if ext else new_basename
 
-        # Use shared rename primitive
-        return PLEX_Media._rename_episode_file(ep, ep_key, new_filename, dry_run, rename_siblings=True)
+        return PLEX_Media._new_episode_name(ep_key, ep, new_filename, 'RENAME')
 
     ############################################################
     ###### REENCODE ITEM (force-mark a specific item):
@@ -29436,7 +29379,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         elif fix_mode:
             pfx = "[DRY-RUN] " if dry_run else ""
             print(f"\n--- {pfx}Renumber --fix for '{media_identifier}' ---")
-            PLEX_Media._fix_renumber_candidates(obj_keys, library_name=None, dry_run=dry_run)
+            if PLEX_Media._fix_renumber_candidates(obj_keys, library_name=None, dry_run=dry_run)[1]:
+                sys.exit(1)
         else:
             print(f"\n--- Renumber Candidates for '{media_identifier}' ---")
             PLEX_Media._list_renumber_candidates(obj_keys, library_name=None)
@@ -31402,10 +31346,15 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                   if key in PLEX_Media.OBJ_BY_ID]
         state_files: list[str] = []
         if not same_item:
-            for owner_key in owners:
+            known = {owner_key: known_of(PLEX_Media.OBJ_BY_ID[owner_key]) for owner_key in owners}
+            nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
+            watched_most = max(known.values(), default=nothing, key=lambda snapshot: tuple(
+                int(snapshot.get(name) or 0) for name in ('viewCount', 'viewOffset', 'lastViewedAt')))
+            for owner_key, snapshot in known.items():       # each episode of a double file gets the file's
                 obj = PLEX_Media.OBJ_BY_ID[owner_key]
                 library = obj.get('library', '')
-                state = _state_before_move(obj, library, old_path, library, known_of(obj))
+                snapshot.update({name: watched_most.get(name) for name in ('viewCount', 'viewOffset', 'lastViewedAt')})
+                state = _state_before_move(obj, library, old_path, library, snapshot)
                 state.update(status='moved', new_filepath=new_path)
                 if state['type'] == 'Episode':      # the date of the number it had
                     state['snapshot']['originallyAvailableAt'] = None
@@ -31459,18 +31408,64 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     @staticmethod
     def _apply_naming(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], revert: bool,
                       also: Sequence[str] = ()) -> int:
-        """Carry out PLAN, the renames of --naming --resolve or, with REVERT,
-        those that take them back; ALSO are more lines of the summary.
-        Returns how many were done.
+        """_carry_out() for --naming --resolve or, with REVERT, --naming --revert.
+        Returns how many were done; a rename that failed ends the run with 1."""
+        done, failed = PLEX_Media._carry_out(
+            plan, sidecar, *(('--naming --revert', 'naming_revert') if revert else ('--naming --resolve', 'naming')),
+            revert=revert, also=also)
+        if failed:
+            sys.exit(1)
+        return done
+
+    @staticmethod
+    def _new_episode_name(key: str, obj: MediaRecord, new_filename: str, rule: str) -> dict[str, str] | None:
+        """The _carry_out() entry that gives the file of the episode OBJ, KEY in
+        the cache, the name NEW_FILENAME in its folder; None when it has it, or no file."""
+        old_path = obj.get('file') or ''
+        if not old_path or os.path.basename(old_path) == new_filename:
+            return None
+        return {'key': key, 'rule': rule, 'old_path': old_path,
+                'new_path': os.path.join(os.path.dirname(old_path), new_filename)}
+
+    @staticmethod
+    def _rename_episode_files(plan: Sequence[Mapping[str, str]], command: str, log_name: str,
+                              dry_run: bool) -> tuple[int, int]:
+        """_carry_out() PLAN, _new_episode_name() entries, for COMMAND; a dry run
+        shows them.  Returns how many were, or would be, done, and how many failed.
+
+        A renamed file takes its episodes out of the cache, and with them what was
+        watched of another file of theirs: that one is left to the next run."""
+        if not dry_run:
+            renamed: set[str] = set()       # the cache keys of the episodes that lose a file in this run
+            now: list[Mapping[str, str]] = []
+            plan = list({entry['old_path']: entry for entry in plan}.values())      # a file in two libraries is one
+            for entry in plan:
+                owners = {entry['key'], *PLEX_Media.OBJ_BY_FILEPATH.get(entry['old_path'], [])}
+                if renamed.isdisjoint(owners):
+                    renamed |= owners
+                    now.append(entry)
+            if later := len(plan) - len(now):
+                print(f"  {later} file(s) share their episode with one renamed now: run my-plex {command} again for them")
+            return PLEX_Media._carry_out(now, load_disk_map_sidecar(), command, log_name) if now else (0, 0)
+        for entry in plan:
+            old_path, new_path = entry['old_path'], entry['new_path']
+            print(f"  [DRY-RUN] {os.path.basename(new_path)}  \u2190  {os.path.basename(old_path)}")
+            rename_file_siblings(old_path, new_path, PLEX_DB_REMOTE_HOST, dry_run=True, log_prefix="  [DRY-RUN] ")
+        return len(plan), 0
+
+    @staticmethod
+    def _carry_out(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], command: str, log_name: str,
+                   revert: bool = False, also: Sequence[str] = ()) -> tuple[int, int]:
+        """Carry out PLAN, the renames of COMMAND -- every command that renames
+        episodes does it here --, or, with REVERT, take them back; ALSO are more
+        lines of the summary.  Returns how many were done, and how many failed.
 
         SIDECAR is saved after every rename: it alone knows the name from
-        before.  The cache is saved and the log written once, at the end --
-        also after a Ctrl-C, which ends the loop between two renames and then
-        the run as interrupted.  Plex then gives the files that are new items
-        to it back what it knew of them.  A rename that failed ends the run
-        with 1, after all that."""
+        before.  The cache is saved and the log LOG_NAME written once, at the
+        end -- also after a Ctrl-C, which ends the loop between two renames
+        and then the run as interrupted.  Plex then gives the files that are new
+        items to it back what it knew of them."""
         done_word, not_done = ('reverted', 'not reverted') if revert else ('renamed', 'not applied')
-        command = '--naming --revert' if revert else '--naming --resolve'
         done, failed = 0, 0
         log_entries: list[dict[str, str]] = []
         new_items = [entry for entry in plan if not entry['rule'].endswith('_DIR')
@@ -31506,7 +31501,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             print(f"\n  SUMMARY  {command}")
             for line in (f"{done_word.upper():<10}: {done}", f"FAILED    : {failed}", *also):
                 print(f"  {line}")
-            log_path = _write_resolve_log('naming_revert' if revert else 'naming', {
+            log_path = _write_resolve_log(log_name, {
                 'total_planned': len(plan),
                 f'total_{done_word}': done,
                 'total_failed': failed,
@@ -31517,13 +31512,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if stop_requested():
             ctrl_c_stopped(command, f"{done + failed} rename(s) done are saved and logged, "
                                     f"{len(plan) - done - failed} {not_done}"
-                                    + ("; the next --resolve or --revert gives the moved files their watched state back"
+                                    + (f"; the next my-plex {command} gives the moved files their watched state back"
                                        if new_items else ''))
         if new_items:
             _give_back_moved_states({library_of_path(entry['new_path']) or '' for entry in new_items} - {''})
-        if failed:
-            sys.exit(1)
-        return done
+        return done, failed
 
     @staticmethod
     def _naming_revert(sidecar: dict[str, Any], scope: list[str] | None = None, dry_run: bool = False,
@@ -31934,9 +31927,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         its day and [labels] kept.  Returns (renamed, errors) tuple."""
         from datetime import datetime
 
-        renamed_count = 0
-        error_count = 0
-
+        if not dry_run:
+            _give_back_moved_states(set())      # what a stopped run left; the plan needs the cache of after it
+        plan: list[dict[str, str]] = []
         for candidate in PLEX_Media._renumber_candidates(obj_keys, library_name):
             key, obj, filepath = candidate.key, candidate.obj, candidate.obj.get('file', '')
 
@@ -31987,15 +31980,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, {}))
             new_filename = f"{new_basename}.{ext}" if ext else new_basename
 
-            result = PLEX_Media._rename_episode_file(obj, key, new_filename, dry_run, rename_siblings=True)
-            if result == 'renamed':
-                renamed_count += 1
-            elif result == 'error':
-                error_count += 1
-
-        # Save cache after real renames
-        if not dry_run and renamed_count > 0:
-            update_and_save_cache(build_media_cache_dict())
+            if entry := PLEX_Media._new_episode_name(key, obj, new_filename, 'RENUMBER'):
+                plan.append(entry)
+        renamed_count, error_count = PLEX_Media._rename_episode_files(plan, '--renumber --fix', 'renumbered_files', dry_run)
 
         # Summary
         pfx = "[DRY-RUN] " if dry_run else ""
@@ -42054,9 +42041,28 @@ def _write_view_state(rating_key: int, view_count: int, last_viewed_at: int | No
         f"WHERE account_id = 1 AND guid = (SELECT guid FROM metadata_items WHERE id = {rating_key})")
 
 
+def _has_the_state_of_another_file(record: MediaRecord, state: Mapping[str, Any], moved: set[str]) -> bool:
+    """Whether what was watched of the episode RECORD is another file's than the
+    one STATE is of, a state file's content: Plex keeps it under the number, and
+    the file that had the number moved away.  MOVED are the old and the new paths
+    of all files that wait for their state.  False when in doubt -- another file
+    of the episode stayed, Plex kept the file's item, or it was watched since."""
+    from datetime import datetime
+    snapshot: dict[str, Any] = state.get('snapshot') or {}
+    had, has = str(snapshot.get('guid') or state.get('guid') or ''), record.get('guid') or ''
+    try:
+        moved_at = datetime.fromisoformat(state.get('created_at') or '').timestamp()
+    except ValueError:
+        return False
+    return bool(state.get('type') == 'Episode' and had and has and had != has
+                and moved.issuperset(_get_all_filepaths(record))
+                and (_plex_dt_to_epoch(record.get('lastViewedAt')) or 0) < moved_at)
+
+
 def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, snap: dict[str, Any],
-                             dest_library: str) -> list[str]:
-    """Re-apply snapshot to the new ratingKey.  Returns list of error strings."""
+                             dest_library: str, replace: bool = False) -> list[str]:
+    """Re-apply snapshot to the new ratingKey; with REPLACE its view state is
+    taken for that of the snapshot, "not watched" too.  Returns list of error strings."""
     errors: list[str] = []
     if plex is None or not new_rk:
         return ['plex API unavailable or new_rk missing']
@@ -42081,12 +42087,16 @@ def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, 
     # An item with a view state of its own keeps it: it kept its guid in the
     # move, or the file became one more version of an item watched before.
     view_count, view_offset = int(snap.get('viewCount') or 0), int(snap.get('viewOffset') or 0)
-    if (view_count or view_offset) and not (getattr(item, 'viewCount', 0) or getattr(item, 'viewOffset', 0)):
+    own_count, own_offset = (getattr(item, name, 0) or 0 for name in ('viewCount', 'viewOffset'))
+    has_own = bool(own_count or own_offset)
+    if (view_count or view_offset or has_own) and (replace or not has_own):
         try:
-            if view_count:
+            if view_count and not own_count:
                 item.markPlayed()
-            else:
+            elif view_offset and not view_count:
                 item.updateProgress(view_offset)
+            elif not view_count:
+                item.markUnplayed()
             if not _write_view_state(int(new_rk), view_count, snap.get('lastViewedAt'), view_offset):
                 errors.append(f'view state: {view_count} play(s), last at {snap.get("lastViewedAt")}, not written')
         except PLEX_ERRORS as e:
@@ -42210,6 +42220,9 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
     if not pending:
         return 0, 0
     n_restored = n_failed = 0
+    patched = False                     # the cache in memory got a state its file lacks
+    moved = {str(st[name]) for fn in pending if (st := _move_state_read(os.path.join(d, fn))) and st.get('status') == 'moved'
+             for name in ('old_filepath', 'new_filepath') if st.get(name)}
     for fn in pending:
         path = os.path.join(d, fn)
         st = _move_state_read(path)
@@ -42283,11 +42296,15 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                 print(f"  ⏸ pending {fn}: new ratingKey not yet in cache (try after --update-cache)")
             continue
         errs: list[str] = []
+        replaced: set[str] = set()      # the keys whose view state was another file's
         for _ck in new_keys:
             new_rk = int(PLEX_Media.OBJ_BY_ID[_ck]['id'])
             if not quiet:
                 print(f"  ↺ replaying {fn}: restoring state on new rk={new_rk}")
-            item_errs = _restore_plex_item_state(plex, new_rk, st.get('snapshot') or {}, st.get('dest_library') or '')
+            if (_o := media_record(_ck)) is not None and _has_the_state_of_another_file(_o, st, moved):
+                replaced.add(_ck)
+            item_errs = _restore_plex_item_state(plex, new_rk, st.get('snapshot') or {}, st.get('dest_library') or '',
+                                                 replace=_ck in replaced)
             errs += item_errs
             if item_errs:
                 n_failed += 1
@@ -42316,15 +42333,10 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                             _o['labels'] = sorted(set((_o.get('labels') or []) + list(_snap['labels'])))
                         if _snap.get('userRating'):
                             _o['userRating'] = _snap['userRating']
-                        if (_snap.get('viewCount') or 0) > 0 and not _o.get('viewCount'):
-                            _o['viewCount'] = _snap['viewCount']
+                        if _ck in replaced or (_snap.get('viewCount') or 0) > 0 and not _o.get('viewCount'):
+                            _o['viewCount'] = _snap.get('viewCount') or 0
                             _o['lastViewedAt'] = _snap.get('lastViewedAt')
-                # Persist immediately so a crash before next --update-cache
-                # doesn't drop the in-memory patch.
-                try:
-                    update_and_save_cache(CACHE)
-                except (OSError, pickle.PicklingError) as _se:
-                    if DBG: print(f"{DBGPFX}post-restore cache save: {_se}")
+                patched = True
             except TypeError as _e:
                 if DBG: print(f"{DBGPFX}post-restore cache patch: {_e}")
             # Remember the source library + collection titles so we can
@@ -42340,6 +42352,11 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                 pass
             try: os.remove(path)
             except OSError: pass
+    if patched:     # once for all of them: 1,800 files renumbered, and saving 40 MB takes a moment
+        try:
+            update_and_save_cache(CACHE)
+        except (OSError, pickle.PicklingError) as _se:
+            if DBG: print(f"{DBGPFX}post-restore cache save: {_se}")
     # Auto-cleanup: any source-library Plex Collection that's now empty
     # (because we just moved its last member out) is deleted.  We only
     # delete collections that live-Plex confirms are empty.
@@ -44271,7 +44288,7 @@ def _give_back_moved_states(affected_libs: set[str]) -> None:
     print(f"  WATCHED STATE, labels, ratings: given back to {restored} item(s), {failed} failed")
     if left := len(waiting()):
         print(f"WARNING: {left} moved file(s) are not in Plex yet -- the next --naming --resolve or --revert,"
-              f" --sort-new or --mv-to gives them their watched state back", file=sys.stderr)
+              f" --renumber --fix, --rename, --sort-new or --mv-to gives them their watched state back", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -48703,7 +48720,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         elif fix_mode:
             pfx = "[DRY-RUN] " if dry_run else ""
             print(f"\n--- {pfx}Renumber --fix{scope} ---")
-            PLEX_Media._fix_renumber_candidates(obj_keys, library_name, dry_run=dry_run)
+            failed = PLEX_Media._fix_renumber_candidates(obj_keys, library_name, dry_run=dry_run)[1]
             # v2.69: parity log per resolve memory rule.
             import datetime as _dt
             _write_resolve_log('renumber_fix', {
@@ -48714,6 +48731,8 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                 'library':  library_name,
                 'obj_count': len(obj_keys or []),
             })
+            if failed:
+                sys.exit(1)
         else:
             print(f"\n--- Renumber Candidates{scope} ---")
             PLEX_Media._list_renumber_candidates(obj_keys, library_name)
