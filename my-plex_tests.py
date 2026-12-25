@@ -42,7 +42,7 @@ from my_plex import (
     extract_episode_date, is_special_episode, _BUILTIN_EXTRACTORS,
     scrape_episodes, cmd_missing, EMPTY_LIBRARY_STATS, CONFIG_DEFAULTS,
     _extract_fernsehserien_series_id, _find_fernsehserien_pages, is_episodes_list_of_another_series,
-    _scrape_fernsehserien_de, cmd_sort_new,
+    _scrape_fernsehserien_de, EpisodeSourceFailed, cmd_sort_new,
     write_episodes_err, read_episodes_err, clear_episodes_err,
     get_episodes_err_path, validate_disk_plex_map, compute_markers_dpm,
     read_markers_from_disk, resolve_disk_map_variables, strip_our_markers,
@@ -8356,15 +8356,16 @@ class TestForceTsv(unittest.TestCase):
 class TestTsvScrapersE2E(unittest.TestCase):
     """End-to-end tests for TSV scrapers (TMDB, TVDB, fernsehserien.de).
 
-    These tests call the actual scraper functions via subprocess and verify
-    the results are consistent (episode counts, season counts, data format).
+    They verify the results are consistent (episode counts, season counts, data
+    format).  A site that does not answer skips its tests, naming why; a page that
+    answers without the episodes fails them.
 
     They really FETCH api.themoviedb.org and www.fernsehserien.de, in a
     default run (decided 2026-11-13: no opt-in flag). What makes that safe
     under my-rollout's gate is the firewall rule `--install` writes for each
     of those hosts: a connection held behind an unanswered alert does not
     fail, it hangs, and a gate run was killed at its 600s cap that way on
-    2026-11-05. The "skip gracefully" below covers a fetch that FAILS.
+    2026-11-05. The skip covers a fetch that FAILS.
     """
 
     def _get_tmdb_api_key(self):
@@ -8412,57 +8413,20 @@ except Exception as e:
         except (json.JSONDecodeError, IndexError):
             return {'error': f'parse failed: {result.stderr[:200]}'}
 
-    def _run_scraper_fernsehserien(self, slug: str, series_id: str | None = None) -> dict[str, Any]:
-        """Scrape fernsehserien.de directly and return episode/season count."""
-        import json
-        code = f"""
-import json, sys, re, urllib.request, time
-slug = {slug!r}
-series_id = {series_id!r}
-episodes = {{}}
-if series_id:
-    # Strategy 1: episodenguide
-    consecutive_empty = 0
-    s = 1
-    while consecutive_empty < 2:
-        url = f'https://www.fernsehserien.de/{{slug}}/episodenguide/staffel-{{s}}/{{series_id}}'
-        req = urllib.request.Request(url, headers={{'User-Agent': 'Mozilla/5.0'}})
+    @contextlib.contextmanager
+    def _skipped_when_unanswered(self) -> Generator[None]:
+        """Skip the test when fernsehserien.de does not answer a request, with the reason."""
         try:
-            html = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
-        except Exception:
-            consecutive_empty += 1; s += 1; continue
-        ep_sections = re.split(r'itemprop="episode"', html)[1:]
-        if not ep_sections:
-            consecutive_empty += 1; s += 1; continue
-        consecutive_empty = 0
-        for sec in ep_sections:
-            m = re.search(r'itemprop="episodeNumber" content="(\\d+)"', sec)
-            if m:
-                episodes[(s, int(m.group(1)))] = True
-        s += 1
-        time.sleep(0.3)
-else:
-    # Strategy 2: sendetermine
-    for offset in [0, -1, -2, -3]:
-        url = f'https://www.fernsehserien.de/{{slug}}/sendetermine/{{offset}}'
-        req = urllib.request.Request(url, headers={{'User-Agent': 'Mozilla/5.0'}})
-        try:
-            html = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
-        except Exception:
-            break
-        pairs = re.findall(r'role=rowgroup\\s+href="/' + re.escape(slug) + r'/folgen/(\\d+)-([^\\"]*)".*?datetime="(\\d{{4}}-\\d{{2}}-\\d{{2}})T', html, re.DOTALL)
-        for ep_str, _, _ in pairs:
-            episodes[(0, int(ep_str))] = True
-        time.sleep(0.3)
-max_s = max((k[0] for k in episodes if k[0] > 0), default=0)
-print(json.dumps({{'episodes': len(episodes), 'max_season': max_s}}))
-"""
-        result = subprocess.run([sys.executable, '-c', code],
-            capture_output=True, text=True, timeout=60)
-        try:
-            return json.loads(result.stdout.strip().split('\n')[-1])
-        except (json.JSONDecodeError, IndexError):
-            return {'error': f'parse failed: {result.stderr[:200]}'}
+            yield
+        except EpisodeSourceFailed as failed:
+            self.skipTest(str(failed))
+
+    def _fernsehserien_counts(self, title: str, slug: str, series_id: str) -> tuple[int, int]:
+        """(episodes, last season) the tool's scraper reads of a series on fernsehserien.de."""
+        with self._skipped_when_unanswered():
+            read = _scrape_fernsehserien_de((title,), {'slug': slug, 'series_id': series_id}, [])
+        assert read is not None, f"fernsehserien.de answered, but has no page of '{title}'"
+        return len(read[1]), max((row['season'] for row in read[1]), default=0)
 
     def test_tmdb_friends(self):
         """TMDB API: Friends should return ~228 episodes in 10 seasons."""
@@ -8491,47 +8455,34 @@ print(json.dumps({{'episodes': len(episodes), 'max_season': max_s}}))
 
     def test_fernsehserien_tatortreiniger(self):
         """fernsehserien.de: Der Tatortreiniger should return ~31 episodes in 7 seasons."""
-        data = self._run_scraper_fernsehserien('der-tatortreiniger', '16508')
-        if 'error' in data:
-            self.skipTest(f"fernsehserien.de scraper failed: {data['error']}")
-        self.assertGreaterEqual(data['episodes'], 25, f"Der Tatortreiniger should have >=25 episodes, got {data['episodes']}")
-        self.assertLessEqual(data['episodes'], 50, f"Der Tatortreiniger should have <=50 episodes, got {data['episodes']}")
-        self.assertEqual(data['max_season'], 7, f"Der Tatortreiniger should have 7 seasons, got {data['max_season']}")
+        episodes, last_season = self._fernsehserien_counts('Der Tatortreiniger', 'der-tatortreiniger', '16508')
+        self.assertGreaterEqual(episodes, 25, f"Der Tatortreiniger should have >=25 episodes, got {episodes}")
+        self.assertLessEqual(episodes, 50, f"Der Tatortreiniger should have <=50 episodes, got {episodes}")
+        self.assertEqual(last_season, 7, f"Der Tatortreiniger should have 7 seasons, got {last_season}")
 
     def test_fernsehserien_ted_lasso(self):
         """fernsehserien.de: Ted Lasso should return ~34 episodes in 3 seasons."""
-        data = self._run_scraper_fernsehserien('ted-lasso', '46650')
-        if 'error' in data:
-            self.skipTest(f"fernsehserien.de scraper failed: {data['error']}")
-        self.assertGreaterEqual(data['episodes'], 30, f"Ted Lasso should have >=30 episodes, got {data['episodes']}")
-        self.assertLessEqual(data['episodes'], 50, f"Ted Lasso should have <=50 episodes, got {data['episodes']}")
-        self.assertGreaterEqual(data['max_season'], 3, f"Ted Lasso should have >=3 seasons, got {data['max_season']}")
+        episodes, last_season = self._fernsehserien_counts('Ted Lasso', 'ted-lasso', '46650')
+        self.assertGreaterEqual(episodes, 30, f"Ted Lasso should have >=30 episodes, got {episodes}")
+        self.assertLessEqual(episodes, 50, f"Ted Lasso should have <=50 episodes, got {episodes}")
+        self.assertGreaterEqual(last_season, 3, f"Ted Lasso should have >=3 seasons, got {last_season}")
 
     def test_fernsehserien_different_shows_different_data(self):
         """fernsehserien.de: Different shows must return different episode counts (no data leakage)."""
-        show1 = self._run_scraper_fernsehserien('ted-lasso', '46650')
-        show2 = self._run_scraper_fernsehserien('der-tatortreiniger', '35834')
-        if 'error' in show1 or 'error' in show2:
-            self.skipTest("One or both scrapers failed")
-        same = (show1['episodes'] == show2['episodes'] and show1['max_season'] == show2['max_season'])
-        self.assertFalse(same,
-            f"Ted Lasso and Der Tatortreiniger returned identical data: {show1['episodes']} ep / {show1['max_season']} seasons — likely a bug")
+        self.assertNotEqual(self._fernsehserien_counts('Ted Lasso', 'ted-lasso', '46650'),
+                            self._fernsehserien_counts('Der Tatortreiniger', 'der-tatortreiniger', '16508'),
+                            "Ted Lasso and Der Tatortreiniger returned the same (episodes, last season)")
 
     def test_fernsehserien_seasonless_quiz_champion(self):
         """fernsehserien.de: seasonless game show (Der Quiz-Champion) must
         discover series_id from /episodenguide/0/<id> and scrape episodes
         whose title is 'Folge N' (where itemprop=episodeNumber is omitted)."""
-        try:
+        with self._skipped_when_unanswered():
             slug, series_id = next(_find_fernsehserien_pages(('Der Quiz-Champion',)), (None, None))
-        except Exception as e:
-            self.skipTest(f"fernsehserien.de discovery failed: {e}")
-        if not slug:
-            self.skipTest("fernsehserien.de unreachable or slug not found")
+            res = _scrape_fernsehserien_de(('Der Quiz-Champion',), {}, [])
         self.assertEqual(slug, 'der-quiz-champion')
         self.assertEqual(series_id, '23209')
-        res = _scrape_fernsehserien_de(('Der Quiz-Champion',), {}, [])
-        if res is None:
-            self.skipTest("fernsehserien.de scrape returned None")
+        assert res is not None, "fernsehserien.de answered, but has no page of 'Der Quiz-Champion'"
         meta, episodes = res
         self.assertEqual(meta.get('series_id'), '23209')
         self.assertGreaterEqual(len(episodes), 80, f"expected >=80 episodes, got {len(episodes)}")
@@ -8567,6 +8518,46 @@ def _web_answering(answers: Mapping[str, str | Exception]) -> Callable[..., io.B
             raise answer
         return io.BytesIO(answer.encode('utf-8'))
     return urlopen
+
+
+class TestTsvScrapersE2ESkip(unittest.TestCase):
+    """When the tests of TestTsvScrapersE2E that fetch fernsehserien.de skip, and when they fail."""
+
+    FETCHING = ('test_fernsehserien_different_shows_different_data', 'test_fernsehserien_seasonless_quiz_champion',
+                'test_fernsehserien_tatortreiniger', 'test_fernsehserien_ted_lasso')
+
+    def _run_against(self, web: Callable[..., io.BytesIO], test: str) -> unittest.TestResult:
+        """What TEST comes to when WEB answers its requests."""
+        from unittest import mock
+        result = unittest.TestResult()
+        with mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            TestTsvScrapersE2E(test).run(result)
+        return result
+
+    def test_a_site_that_does_not_answer_skips_them_and_says_why(self):
+        """The real case: a my-ai session's sandbox refuses fernsehserien.de, and three
+        of them failed with 0 episodes."""
+        import urllib.error
+
+        def refused(req: Any, timeout: int = 10) -> io.BytesIO:
+            raise urllib.error.URLError('Tunnel connection failed: 403 user denied')
+        for test in self.FETCHING:
+            with self.subTest(test):
+                result = self._run_against(refused, test)
+                self.assertEqual((result.failures, result.errors), ([], []))
+                self.assertEqual(len(result.skipped), 1)
+                self.assertRegex(result.skipped[0][1], r'fernsehserien\.de did not answer https://.*403 user denied')
+
+    def test_a_page_without_an_episode_list_fails_them(self):
+        """Whether the site answers with a page that lists nothing or that it has no such page."""
+        def empty(req: Any, timeout: int = 10) -> io.BytesIO:
+            return io.BytesIO(b'<html></html>')
+        for answer, web in (('an empty page', empty), ('404', _web_answering({}))):
+            for test in self.FETCHING:
+                with self.subTest(test, answer=answer):
+                    result = self._run_against(web, test)
+                    self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
 
 
 class TestFernsehserienSeasonless(unittest.TestCase):
@@ -28672,7 +28663,7 @@ _UNITTEST_SCOPES = {
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,
-                   TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless, TestFernsehserienGuide,
+                   TestForceTsv, TestTsvScrapersE2E, TestTsvScrapersE2ESkip, TestFernsehserienSeasonless, TestFernsehserienGuide,
                    TestFernsehserienOtherSeries,
                    TestEpisodesListOutlivesAFailedRequest,
                    TestEpisodeNumberingIssues, TestObjByShowScraped,

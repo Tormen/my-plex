@@ -888,9 +888,11 @@ my-plex --run-tests TestTsvScrapersE2E
 
 **Seven scraper tests reach the network**, in every run: they fetch
 api.themoviedb.org and www.fernsehserien.de for real (the TMDB ones skip
-without a `TMDB_API_KEY` in your config). Behind an interactive firewall an
-unapproved connection does not fail — it **hangs** — so run `--install` first
-on a machine with one: the rules it writes name exactly these hosts.
+without a `TMDB_API_KEY` in your config). A site that does not answer skips
+its tests, and the skip names why; one that answers without the episodes fails
+them. Behind an interactive firewall an unapproved connection does not fail —
+it **hangs** — so run `--install` first on a machine with one: the rules it
+writes name exactly these hosts.
 
 **Its temp files live in one private directory**, removed when the run ends,
 under the first of `$TMPDIR`, macOS's per-user temp dir and
