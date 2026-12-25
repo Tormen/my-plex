@@ -8628,6 +8628,62 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         self.assertEqual(by_key[(0, 79)]['date'], '2026-09-26')
 
 
+class TestFernsehserienGuide(unittest.TestCase):
+    """The pages of a show's episode guide, as the site writes them."""
+
+    SITE = 'https://www.fernsehserien.de/'
+
+    @staticmethod
+    def _episode(season: int, number: int, *days: tuple[str, str, str]) -> str:
+        """An episode, with DAYS as (day, what the site calls it, sender)"""
+        return (f'<div itemprop="episode"><a itemprop="url" href="/quiz-night-d/folgen/{season}x{number:02d}-folge-{number}-9">'
+                f'<span itemprop="name">Folge {number}</span></a><div itemprop="episodeNumber" content="{number}">x</div>'
+                + ''.join(f'<ea-angabe data-sort="{int(what.startswith("Original"))}-{day}"><ea-angabe-titel>{what}</ea-angabe-titel> '
+                          f'<ea-angabe-datum>x</ea-angabe-datum> <ea-angabe-sender>{sender}</ea-angabe-sender></ea-angabe>'
+                          for day, what, sender in days) + '</div>')
+
+    def _read(self, pages: Mapping[str, str], on_disk: list[EpisodeTsvRow]) -> dict[str, EpisodeTsvRow]:
+        """The list ON_DISK once the show's guide, PAGES by season, was read: by episode"""
+        from unittest import mock
+        title = '<title>Quiz Night (D) Episodenguide – fernsehserien.de</title>'
+        web = _web_answering({f'{self.SITE}quiz-night/episodenguide/{at}': title + page for at, page in pages.items()})
+        with mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            read = _scrape_fernsehserien_de(('Quiz Night',), {'slug': 'quiz-night', 'series_id': '7'}, on_disk)
+        assert read is not None
+        return {f"S{row['season']:02d}E{row['episode']:02d}": row for row in read[1]}
+
+    def test_an_episode_s_day_is_the_one_on_tv(self):
+        """The real case: the guide said 2020-10-30, when RTL+ had the episode, and
+        the recording of 2020-11-02, when RTL had it, was of no episode; where the
+        next one was streamed on that day, it became that one."""
+        rows = self._read({'staffel-16/7': (
+            self._episode(16, 2, ('2020-10-30', 'Deutsche Streaming-Premiere', 'RTL+'), ('2020-11-02', 'Deutsche TV-Premiere', 'RTL'))
+            + self._episode(16, 3, ('2020-11-02', 'Deutsche Streaming-Premiere', 'RTL+'))
+            + self._episode(16, 4, ('2020-11-16', 'Deutsche Free-TV-Premiere', 'One'), ('2020-11-13', 'Deutsche TV-Premiere', 'Sky One'))
+            + self._episode(16, 5, ('2020-11-20', 'Original-TV-Premiere', 'ORF 1')))}, [
+            {'season': 16, 'episode': 2, 'date': '2020-10-30', 'title': 'As it was', 'date_local': '2020-10-30', 'sender_local': 'RTL+'},
+            {'season': 16, 'episode': 9, 'date': '2020-12-18', 'title': 'Not in the guide'}])
+        self.assertEqual({at: (row['date'], row.get('sender_local'), row.get('sender_original')) for at, row in rows.items()}, {
+            'S16E02': ('2020-11-02', 'RTL', ''), 'S16E03': ('2020-11-02', 'RTL+', ''), 'S16E04': ('2020-11-13', 'Sky One', ''),
+            'S16E05': ('2020-11-20', '', 'ORF 1'), 'S16E09': ('2020-12-18', None, None)})
+        self.assertEqual(rows['S16E02']['title'], 'As it was')
+
+    def test_a_guide_with_no_season_between_the_first_and_the_14th_is_read_whole(self):
+        """The real case: 1 episode of 430, as two seasons without a page ended the
+        reading.  Its links name the seasons, and the address the site sends on to."""
+        seasons = ''.join(f'<a href="/quiz-night-d/episodenguide/staffel-{n}/7">{n}</a>' for n in (1, 14, 15))
+        other = '<a href="/other-show/episodenguide/staffel-99/8">99</a>'
+        rows = self._read({
+            'staffel-1/7': seasons + other + self._episode(1, 1, ('2000-05-29', 'Original-TV-Premiere', 'ORF 1')),
+            'staffel-14/7': seasons + '<a href="/quiz-night-d/episodenguide/14/7/2">2</a>'
+                            + self._episode(14, 1, ('2013-09-16', 'Original-TV-Premiere', 'ORF 2')),
+            '14/7/2': seasons + self._episode(14, 2, ('2013-09-23', 'Original-TV-Premiere', 'ORF 2')),
+            'staffel-15/7': seasons + self._episode(15, 1, ('2014-09-15', 'Original-TV-Premiere', 'ORF 2'))}, [])
+        self.assertEqual({at: row['date'] for at, row in rows.items()}, {
+            'S01E01': '2000-05-29', 'S14E01': '2013-09-16', 'S14E02': '2013-09-23', 'S15E01': '2014-09-15'})
+
+
 class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
     """A page the source did not answer with was read as "no more episodes": the
     refresh of a quiz show's list wrote the season without the rest of its pages,
@@ -28207,7 +28263,8 @@ _UNITTEST_SCOPES = {
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestEpisodesErr, TestEpisodesErrClassification,
-                   TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless, TestFernsehserienOtherSeries,
+                   TestForceTsv, TestTsvScrapersE2E, TestFernsehserienSeasonless, TestFernsehserienGuide,
+                   TestFernsehserienOtherSeries,
                    TestEpisodesListOutlivesAFailedRequest,
                    TestEpisodeNumberingIssues, TestObjByShowScraped,
                    TestS0XE0XPadding, TestMultiEpisodeSiblings,

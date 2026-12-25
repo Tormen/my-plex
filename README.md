@@ -93,6 +93,8 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - **fernsehserien.de** (web scraping, German TV, no key needed) -- searched by Plex's title, then by
     its original title: a page of neither, or of another year, is refused, and a list that came from one
     is replaced, its file kept beside
+  - An episode's day is its first on TV, the day a recording names; a streaming service's, often some
+    days before it, stands only where fernsehserien.de names no other
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
     as `episodes.tsv.<date>`
   - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL; a further
@@ -977,6 +979,13 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-25 09:35  #FROM:https://www.fernsehserien.de/<SHOW>/episodenguide/staffel-<N>/<ID> (10 pages of 6 shows) and .../<SHOW>/sendetermine/-<N> (14 pages of one show)
+
+- An episode can have several first days, each an `<ea-angabe data-sort="0-<DAY>">` (`1-` for the original) whose `<ea-angabe-titel>` says which: `Deutsche TV-Premiere`, `Deutsche Free-TV-Premiere`, `Deutsche Streaming-Premiere`, `Original-TV-Premiere`. Of 21 episodes with both, 2 had them on one day; the streaming one came 1 to 3 days before the TV one for 13, and 333 days before it for 6.
+- Every page of a guide with `staffel-<N>` links names all seasons, and an old show can have season 1 (one episode) and then nothing before season 14. Guides without them (`/episodenguide/<N>/<ID>`) link the season itself and the one before.
+- An address may be sent on to a newer one of the same show (`<SHOW>` to `<SHOW>-d`); the links on the page name the newer.
+- The broadcast pages hold 120 broadcasts each and go back to a show's first years. They name season and episode only where the guide has the episode: before that, a day and a title and no link.
 
 ### 2026-12-24 09:45  #FROM:the Plex database (`metadata_item_views`, `metadata_item_settings`; Plex Media Server v1.43.6.11212-fa660d0cd), read only
 

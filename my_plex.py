@@ -6740,7 +6740,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  EPISODE-DATA-SOURCE column in --list-libraries) if older than 24 hours,")
             print("  once per series when an unsorted dated file is missing from a cached TSV,")
             print("  or when --force-tsv is passed.  If the source changes (e.g. due to")
-            print("  config update), the TSV is re-scraped.")
+            print("  config update), the TSV is re-scraped.  An episode's day in it is its first")
+            print("  on TV; a streaming service's only where the source names no other.")
             print()
             print("EXAMPLES:")
             print()
@@ -37062,6 +37063,16 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
     return without_episodes
 
 
+def _first_day(days: Sequence[tuple[str, str, str, str]], kind: str) -> tuple[str, str]:
+    """The day an episode was first shown, and by whom, among DAYS, each as (kind,
+    day, what it says, sender): KIND '0' in German, '1' in the original.  On TV
+    where it was, as that is the day a recording names; a streaming service has
+    many an episode some days before.  ('', '') when none is named."""
+    shown = [(day, sender.strip(), 'TV-Premiere' in what) for sort, day, what, sender in days if sort == kind]
+    return min([(day, sender) for day, sender, on_tv in shown if on_tv]
+               or [(day, sender) for day, sender, _on_tv in shown], default=('', ''))
+
+
 def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: str | None,
                                existing_episodes: list[EpisodeTsvRow], year: int | None
                                ) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
@@ -37107,13 +37118,17 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         # Split HTML by itemprop="episode" sections — each section contains all data
         # for one episode, avoiding cross-episode regex mismatches.
         # Start from season 0 (or last known - 1 for updates) and keep going until
-        # two consecutive empty pages (some shows skip season numbers).
+        # two consecutive empty pages (some shows skip season numbers), past them
+        # up to the last season a page of the guide links: an old show's guide
+        # can have its first season and then nothing before the 14th.
         max_existing = max((ep['season'] for ep in existing_episodes), default=0)
         start_season = 0 if FORCE_TSV else max(0, max_existing - 1)
         consecutive_empty = 0
+        last_linked = 0
+        read: set[tuple[int, int]] = set()
 
         s = start_season
-        while consecutive_empty < 2:
+        while consecutive_empty < 2 or s <= last_linked:
             # Paginate within each season: page 1 = no suffix, page 2+ = /2, /3, ...
             season_had_episodes = False
             page = 1
@@ -37127,6 +37142,8 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                     break  # no more pages for this season
 
                 note_series_title(html)
+                last_linked = max([last_linked, *(int(linked) for linked in re.findall(
+                    rf'href="/[^/"]+/episodenguide/staffel-(\d+)/{series_id}"', html))])
 
                 # Split by episode sections — first split chunk is before any episode
                 ep_sections = re.split(r'itemprop="episode"', html)[1:]
@@ -37143,7 +37160,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                         # fernsehserien.de omits itemprop="episodeNumber" when the
                         # episode title is literally "Folge N"; the /folgen/ URL
                         # still starts with the episode number.
-                        m_href = re.search(rf'href="/{re.escape(slug)}/folgen/(?:\d+x)?(\d+)-', section)
+                        m_href = re.search(r'href="/[^/"]+/folgen/(?:\d+x)?(\d+)-', section)
                         if not m_href:
                             continue
                         ep_num = int(m_href.group(1))
@@ -37159,28 +37176,15 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
 
                     # Air dates: <ea-angabe data-sort="0-YYYY-MM-DD">...<ea-angabe-sender>SENDER
                     # sort prefix 0 = local (German), 1 = original
-                    dates = re.findall(
+                    dates: list[tuple[str, str, str, str]] = re.findall(
                         r'<ea-angabe data-sort="(\d+)-(\d{4}-\d{2}-\d{2})">'
-                        r'<ea-angabe-titel>[^<]*</ea-angabe-titel>\s*'
+                        r'<ea-angabe-titel>([^<]*)</ea-angabe-titel>\s*'
                         r'<ea-angabe-datum>[^<]*</ea-angabe-datum>\s*'
                         r'<ea-angabe-sender>([^<]*)</ea-angabe-sender>',
                         section
                     )
-                    date_local = ''
-                    date_original = ''
-                    sender_local = ''
-                    sender_original = ''
-                    for sort_idx, date_val, sender in dates:
-                        if sort_idx == '0':     # local (German) premiere
-                            if not date_local or date_val < date_local:
-                                date_local = date_val
-                                sender_local = sender.strip()
-                        elif sort_idx == '1':   # original premiere
-                            if not date_original or date_val < date_original:
-                                date_original = date_val
-                                sender_original = sender.strip()
-
-                    # Use earliest date available (prefer local, fall back to original)
+                    date_local, sender_local = _first_day(dates, '0')
+                    date_original, sender_original = _first_day(dates, '1')
                     date = date_local or date_original
 
                     ep_data: EpisodeTsvRow = {
@@ -37193,18 +37197,21 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                         existing_by_key[key] = ep_data
                         new_count += 1
                     else:
-                        # Update fields that may be missing in existing data
                         existing = existing_by_key[key]
+                        if date and key not in read:    # the page's day stands: the list's can be a streaming day
+                            for field in ('date', 'date_local', 'sender_local', 'date_original', 'sender_original'):
+                                existing[field] = ep_data[field]
+                        # Update fields that may be missing in existing data
                         for field in ('original_title', 'date_local', 'sender_local', 'date_original', 'sender_original'):
                             if not existing.get(field) and ep_data.get(field):
                                 existing[field] = ep_data[field]
                         if not existing.get('title') and title:
                             existing['title'] = title
+                    read.add(key)
 
-                # Check for next page link (site uses both formats)
-                next_page_url_a = f"/{slug}/episodenguide/staffel-{s}/{series_id}/{page + 1}"
-                next_page_url_b = f"/{slug}/episodenguide/{s}/{series_id}/{page + 1}"
-                if next_page_url_a in html or next_page_url_b in html:
+                # Check for next page link (site uses both formats, and may have sent
+                # SLUG on to a newer address, which its links then name)
+                if re.search(rf'/episodenguide/(?:staffel-)?{s}/{series_id}/{page + 1}\b', html):
                     page += 1
                     time.sleep(0.3)
                 else:
