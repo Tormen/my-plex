@@ -6646,6 +6646,15 @@ class TestGetEpisodeInfos(unittest.TestCase):
         with open(cache_file, 'wb') as f:
             pickle.dump(cache, f)
 
+    def _locations(self, **folders: list[str]) -> None:
+        """The folders of the libraries, as Plex told them"""
+        cache_file = os.path.join(self.dir, 'cache.pkl')
+        with open(cache_file, 'rb') as f:
+            cache = pickle.load(f)
+        cache['library_stats']['locations'] = folders
+        with open(cache_file, 'wb') as f:
+            pickle.dump(cache, f)
+
     def _state(self) -> dict[str, tuple[int, bytes]]:
         """Every file of the series and the cache: its time and content"""
         state: dict[str, tuple[int, bytes]] = {}
@@ -6882,6 +6891,38 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 r = self._run(name)
                 self.assertEqual((r.returncode, r.stdout.splitlines()[-1].split('\t')[2]), (0, name), r.stderr)
                 self.assertNotIn('# result', r.stdout)
+
+    def test_a_show_plex_has_no_video_of_is_found_by_its_folder(self):
+        """The real case: a show new to the library has its folder and episode
+        list, but its first video waits for the number asked for here, and the
+        answer was ERROR 00168.  --sort-new finds it too."""
+        self.series = os.path.join(self.dir, 'lib', 'neue.sendung_[show]')
+        os.makedirs(os.path.join(self.series, ',new'))
+        self._write('episodes.tsv', '# source: fernsehserien.de\n# slug: neue-sendung\n# series_title: Neue Sendung (D)\n'
+                    'season\tepisode\tdate\ttitle\toriginal_title\n3\t7\t2017-01-23\tFolge 7\t\n3\t8\t2017-01-30\tFolge 8\t\n')
+        self._write(',new/sendung_17.01.23_20-15_ard_90.mkv', 'video')
+        self._locations(library_fr=[os.path.join(self.dir, 'lib'), os.path.join(self.dir, 'not mounted')],
+                        library1=[self.dir])     # no library of series
+        r = self._run('Neue Sendung', b'1/01\t2017-01-30\t-\t-\t-\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            f'# guide \tcomplete\t{self.series}/episodes.tsv\tNeue Sendung (D)',
+            '2017-01-23\tS03E07\tFolge 7\t-', '2017-01-30\tS03E08\tFolge 8\t-',
+            f'2017-01-23\t-\t-\t{self.series}/,new/sendung_17.01.23_20-15_ard_90.mkv',
+            '# result \t1/01\tlist\tS03E08\t8', '# end \t3\tNeue Sendung'])
+        sorting = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, 'neue sendung', '--sort-new',
+                                  '--dry-run'], capture_output=True, text=True, timeout=E2E_TIMEOUT, env=_fake_ssh_env(),
+                                 cwd=self.dir)
+        self.assertIn('2017-01-23 -> S03E07: sendung_17.01.23_20-15_ard_90.mkv', sorting.stdout, sorting.stderr)
+        for name in ('Neue Sendungen', 'lib', 'series', 'not mounted'):
+            with self.subTest(name):
+                r = self._run(name)
+                self.assertEqual((r.returncode, r.stdout), (1, ''))
+                self.assertIn(f"ERROR 00168 [1]: --get-episode-infos: no series of the library is called '{name}'", r.stderr)
+        # Plex has it, under another title: the numbers it has for its files count
+        self._write('episodes.tsv', '# source: tmdb\nseason\tepisode\tdate\ttitle\toriginal_title\n3\t7\t2017-01-23\tFolge 7\t\n')
+        self._in_cache(file=self.series)
+        self.assertIn('\tS01E01\tEpisode 1\t', self._run('Neue Sendung').stdout)
 
     def test_a_failure_prints_no_reply(self):
         """A program that reads the reply must never take half of one, or that

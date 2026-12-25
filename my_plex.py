@@ -8073,7 +8073,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("second rule.  --sort-new numbers its files by the same rule.  Reads the cache,")
             print("the series' episodes.tsv and its folder; writes nothing, asks no website.")
             print()
-            print("  <SERIES>   its title or original title in Plex, or its key (Series:12345).")
+            print("  <SERIES>   its title or original title in Plex, or its key (Series:12345);")
+            print("             when Plex has none, the name of its folder in a library of series,")
+            print("             as a new show has its episode list before its first video.")
             print("             Letter case, umlauts (ae for ä), punctuation, a [...] and a (year)")
             print("             at the end make no difference.  Never a filter.")
             print()
@@ -37790,25 +37792,58 @@ def _plain_series_name(name: str) -> tuple[str, int | None]:
         name = bare
 
 
+def _series_folders() -> list[tuple[str, MediaRecord, str]]:
+    """The folders of the libraries of series, each as a series of that library
+    with its path for a key and, for a title, its name in words; its record
+    holds what a folder tells, no more.  A library whose disk is away gives none."""
+    locations: dict[str, list[str]] = CACHE.get('library_stats', {}).get('locations', {}) or {}
+    folders: list[tuple[str, MediaRecord, str]] = []
+    for library, kind in PLEX_Library.OBJ_DICT_TYPE.items():
+        if kind != 'Series':
+            continue
+        for root in locations.get(library, []):
+            try:
+                names = sorted(os.listdir(get_local_path(root)))
+            except OSError:
+                continue
+            for name in names:
+                title, year = _plain_series_name(name)
+                path = os.path.join(root, name)
+                record = cast(MediaRecord, {'title': re.sub(r'[._\s]+', ' ', title).strip(), 'year': year or 0,
+                                            'file': path, 'library': library})
+                folders.append((path, record, library))
+    return folders
+
+
 def _series_named(name: str, asked_by: str) -> tuple[str, MediaRecord, str]:
     """The one series, with its library, whose cache key, title or original title is
     NAME; letter case, umlauts ('ae' for 'ä'), punctuation, a '[...]' and a year at
     the end make no difference -- the year only picks between two that fit.
+    When Plex has none, the one whose folder is called so: a new show has its
+    folder and episode list before its first video.
     ASKED_BY is the option whose error it is when none fits, or several do."""
     def alike(title: str) -> str:
         plain = _plain_series_name(title)[0]
         return _fernsehserien_slug(plain).replace('-', '') or plain.casefold()
 
     wanted, year = alike(name), _plain_series_name(name)[1]
-    fits = [(key, record, library) for key, record, library in get_all_series_in_series_libraries()
-            if name == key or wanted and wanted in map(alike, series_titles(record.get('title') or '',
-                                                                            record.get('originalTitle')))]
+    in_plex = get_all_series_in_series_libraries()
+
+    def called_so(series: list[tuple[str, MediaRecord, str]]) -> list[tuple[str, MediaRecord, str]]:
+        return [(key, record, library) for key, record, library in series
+                if name == key or wanted and wanted in map(alike, series_titles(record.get('title') or '',
+                                                                                record.get('originalTitle')))]
+
+    fits = called_so(in_plex)
+    if not fits:
+        by_folder = {one[1].get('file'): one for one in in_plex}     # there under another title
+        fits = [by_folder.get(one[0], one) for one in called_so(_series_folders())]
     if len(fits) > 1 and year:
         fits = [fit for fit in fits if fit[1].get('year') == year] or fits
     if not fits:
         err("00168", f"{asked_by}: no series of the library is called '{name}'\n"
-                     "  Its title or original title in Plex is what counts; my-plex --update-cache"
-                     " reads a series new in Plex.")
+                     "  Its title or original title in Plex is what counts, or the name of its folder;"
+                     " my-plex --update-cache reads a series new in Plex.")
     if len(fits) > 1:
         both = '\n'.join(f"  {key}: [{library}] {record.get('title')} ({record.get('year') or 'no year'})"
                          for key, record, library in fits)
