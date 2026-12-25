@@ -10470,22 +10470,6 @@ class TestRenumber(unittest.TestCase):
         content = self._read_script()
         self.assertIn('def renumber_item(media_identifier', content)
 
-    def test_renumber_skips_multi_ep_non_leader(self):
-        """_list_renumber_candidates must skip multi-episode non-leaders."""
-        content = self._read_script()
-        idx = content.index('def _list_renumber_candidates(')
-        end = content.index('\n    @staticmethod', idx + 1)
-        section = content[idx:end]
-        self.assertIn('_is_multi_ep_non_leader', section)
-
-    def test_renumber_uses_scraped_data(self):
-        """_list_renumber_candidates must check OBJ_BY_SERIES_SCRAPED."""
-        content = self._read_script()
-        idx = content.index('def _list_renumber_candidates(')
-        end = content.index('\n    @staticmethod', idx + 1)
-        section = content[idx:end]
-        self.assertIn('OBJ_BY_SERIES_SCRAPED', section)
-
     def test_renumber_regex_exists(self):
         """_RE_SXEX regex must exist for extracting S0xE0x from filenames."""
         content = self._read_script()
@@ -10668,27 +10652,149 @@ class TestRenumber(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertNotIn('NOT YET IMPLEMENTED', result.stdout)
 
-    def test_scraped_padding_method_exists(self):
-        """_scraped_padding must exist as a static method on PLEX_Media."""
-        self.assertTrue(hasattr(PLEX_Media, '_scraped_padding'))
-        self.assertTrue(callable(getattr(PLEX_Media, '_scraped_padding')))
 
-    def test_scraped_padding_uses_scraped_data(self):
-        """_scraped_padding must derive padding from scraped episode numbers, not Plex E_idx."""
-        src = self._read_script()
-        idx = src.index('def _scraped_padding(')
-        method_body = src[idx:idx+1500]
-        self.assertIn('OBJ_BY_SERIES_SCRAPED', method_body,
-                       "_scraped_padding must read from OBJ_BY_SERIES_SCRAPED")
+class TestNameSaysItsBroadcast(unittest.TestCase):
+    """What a file's name says -- its episode, its day, its [labels] -- through
+    --rename, --renumber --fix and --naming, on real files.  (--sort-new --redo:
+    TestSidecarsGoWithTheirVideo.)  The names: those of films from a DVD."""
 
-    def test_renumber_uses_scraped_padding(self):
-        """_list_renumber_candidates and _fix_renumber_candidates must use _scraped_padding."""
-        src = self._read_script()
-        for method_name in ('_list_renumber_candidates', '_fix_renumber_candidates'):
-            idx = src.index(f'def {method_name}(')
-            method_body = src[idx:idx+5000]
-            self.assertIn('_scraped_padding', method_body,
-                          f"{method_name} must use _scraped_padding for correct padding")
+    GUIDE = [*((season, 1, f'{1999 + season}-09-01') for season in range(18, 27)),
+             (18, 41, '2017-01-23'), (18, 46, '2017-02-27'), (18, 47, '2017-02-27'), (26, 18, '2025-02-17')]
+    # name today -> the number it is to state; what follows the number is never to change
+    KNOWN = {'S18E41 - 2017-01-23 [D-243.2] [Folge 1291] Quiz Night.mkv': 'S18E41',
+             'S18E46-E47 - 2017-02-27 [D-243.5] Quiz Night.mkv': 'S18E46-E47',
+             'S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv': 'S26E18',       # the list has that day as S26E18
+             'S26E552 - [D-209.2] Quiz Night.mkv': 'S26E552'}
+
+    def setUp(self):
+        from unittest import mock
+        self.mp = _main_module()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.library = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
+        for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_SERIES_SCRAPED'):
+            empty: dict[str, object] = {}
+            stack.enter_context(mock.patch.object(self.mp.PLEX_Media, name, empty))
+        stack.enter_context(mock.patch.object(self.mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Series'}))
+        stand_ins: dict[str, object] = {
+            'PLEX_DB_REMOTE_HOST': None, 'CACHE': {}, 'update_and_save_cache': mock.Mock(),
+            'build_media_cache_dict': mock.Mock(), 'EPISODE_NAME_PATTERN': '{{SERIES}} {{S0XE0X}} {{TITLE}}',
+            'RENUMBER_NAME_PATTERN': '{{S0XE0X}} {{TITLE}}'}
+        for name, value in stand_ins.items():
+            stack.enter_context(mock.patch.object(self.mp, name, value))
+
+    def _show(self, key: str, names: Iterable[str], guide: Iterable[tuple[int, int, str]]) -> None:
+        """A series KEY with these files, each numbered in Plex as its name says"""
+        listed: dict[str, dict[str, dict[str, str]]] = {}
+        for season, episode, day in guide:
+            listed.setdefault(f'S{season:02d}', {})[f'E{episode:02d}'] = {'title': 'Pilot', 'date': day,
+                                                                         'original_title': ''}
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_SERIES_SCRAPED[key] = {'title': 'Quiz Night', 'source': 'tvdb', 'episodes': listed,
+                                            'numbering_issues': []}
+        media.OBJ_BY_ID[key] = {'type': 'Series', 'id': int(key.split(':')[1]), 'title': 'Quiz Night',
+                                'library': 'library1'}
+        folder = os.path.join(self.library, key.replace(':', ''), 'season')
+        os.makedirs(folder)
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(name)
+            eid = 100 + len(media.OBJ_BY_ID)
+            stated = self.mp._episode_in_name(name)
+            season, episode = stated[1].numbers()[0] if stated else (18, 41)
+            media.OBJ_BY_ID[f'Episode:{eid}'] = _make_episode(eid, 'Pilot', path, key, 'Quiz Night', season, episode,
+                                                              library='library1')
+            media.OBJ_BY_FILEPATH[path] = [f'Episode:{eid}']
+            media.OBJ_BY_SERIES_EPISODES.setdefault(key, {}).setdefault(f'S{season:02d}', {}).setdefault(
+                f'E{episode:02d}', {}).setdefault('', []).append(f'Episode:{eid}')
+
+    def _names(self) -> dict[str, str]:
+        """The name each file came with -> the one it has"""
+        found: dict[str, str] = {}
+        for folder, _, names in os.walk(self.library):
+            for name in names:
+                with open(os.path.join(folder, name), encoding='utf-8') as f:
+                    found[f.read()] = name
+        return found
+
+    def _twice(self, run: 'Callable[[], object]') -> str:
+        """What RUN prints the first time; the second time changes no name"""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            run()
+            once = self._names()
+            run()
+        self.assertEqual(self._names(), once, said.getvalue())
+        return said.getvalue()
+
+    def _rename(self) -> None:
+        for key in [key for key in self.mp.PLEX_Media.OBJ_BY_ID if key.startswith('Series:')]:
+            self.mp.PLEX_Media.rename_episodes(self.mp.PLEX_Media.OBJ_BY_ID[key])
+
+    def _renumber(self) -> None:
+        self.mp.PLEX_Media._fix_renumber_candidates(list(self.mp.PLEX_Media.OBJ_BY_ID))
+
+    def _naming(self) -> dict[str, str]:
+        """What --naming makes of each name"""
+        rules = {'EPISODE_FILE': {'template': 'S{{S.pad2}}E{{E.pad2}} - {{TITLE}}'}}
+        plan = self.mp.build_naming_plan(list(self.mp.PLEX_Media.OBJ_BY_ID.items()), rules, {}, {self.library})
+        self.assertEqual({entry['reason'] for entry in plan}, {''})
+        return {os.path.basename(entry['old_path']): os.path.basename(entry['new_path']) for entry in plan}
+
+    def test_renumber_changes_only_the_number_a_complete_list_has_for_that_day(self):
+        self._show('Series:5', self.KNOWN, self.GUIDE)
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), {name: number + name[name.index(' - '):]
+                                         for name, number in self.KNOWN.items()}, said)
+
+    def test_rename_and_naming_keep_episode_day_and_labels(self):
+        self._show('Series:5', self.KNOWN, self.GUIDE)
+        kept = {name: ' '.join(re.findall(r'\d{4}-\d\d-\d\d|\[.*?\]', name)) for name in self.KNOWN}
+        self.assertEqual(self._naming(), {name: f'{number} - Pilot {kept[name]}.mkv'
+                                          for name, number in self.KNOWN.items()})
+        said = self._twice(self._rename)
+        self.assertEqual(self._names(), {name: f'Quiz Night {number} Pilot {kept[name]}.mkv'
+                                         for name, number in self.KNOWN.items()}, said)
+
+    def test_a_list_that_is_not_complete_changes_no_number(self):
+        """The day is in the list under another number, but it may have had two
+        broadcasts: a list with an undated episode, and a series without one."""
+        self._show('Series:5', ['S03E07 - 2005-11-02 [D-12.1] Quiz Night.mkv'], [(1, 1, ''), (1, 5, '2005-11-02')])
+        self._show('Series:6', ['S01E02 - 2006-01-01 [D-7.1] Quiz Night.mkv'], [])
+        names = {name: name for name in self._names()}
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), names, said)
+        self.assertEqual(self._naming(), {
+            'S03E07 - 2005-11-02 [D-12.1] Quiz Night.mkv': 'S03E07 - Pilot 2005-11-02 [D-12.1].mkv',
+            'S01E02 - 2006-01-01 [D-7.1] Quiz Night.mkv': 'S01E02 - Pilot 2006-01-01 [D-7.1].mkv'})
+
+    def test_a_missing_episode_moves_no_number(self):
+        """Episode 3 is not on the disk: 4 is no third one.  In a real library
+        1747 right numbers were to change like that."""
+        names = ['Quiz Night - 1x02 - b.mkv', 'S01E04 - d.mkv', 'S01E06-E07.mkv', 'Quiz Night [1x08] h.mkv']
+        self._show('Series:5', names, [(1, episode, f'2020-01-{episode:02d}') for episode in range(1, 10)])
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), {name: name for name in names}, said)
+        self.assertIn('0 renamed', said)
+
+    def test_a_name_without_a_number_gets_one_and_keeps_the_rest(self):
+        """By its day; else the one Plex gave the file (S18E41 here), when the list has it"""
+        self._show('Series:5', ['Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv', 'Quiz Night [D-3.1].mkv'], self.GUIDE)
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), {
+            'Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv': 'S26E18 Pilot 2025-02-17.mkv',
+            'Quiz Night [D-3.1].mkv': 'S18E41 Pilot [D-3.1].mkv'}, said)
+
+    def test_a_label_the_pattern_shows_is_not_there_twice(self):
+        self.mp.EPISODE_NAME_PATTERN = '{{S0XE0X}} {{TITLE}} [{{WATCHED}}@2026-02-14]'
+        self._show('Series:5', ['S01E02 Pilot [vu@2026-01-01] [HD].mkv', '1x03 [1x03] b.mkv'], [])
+        for episode in (o for o in self.mp.PLEX_Media.OBJ_BY_ID.values() if o['type'] == 'Episode'):
+            episode['viewCount'] = 1
+        said = self._twice(self._rename)
+        self.assertEqual(self._names(), {
+            'S01E02 Pilot [vu@2026-01-01] [HD].mkv': 'S01E02 Pilot [vu@2026-02-14] [HD].mkv',
+            '1x03 [1x03] b.mkv': 'S01E03 Pilot [vu@2026-02-14].mkv'}, said)
 
 
 class TestEpisodeNumberingIssues(unittest.TestCase):
@@ -16591,13 +16697,16 @@ class TestRenameList(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
 
-    def test_a_template_that_gives_a_taken_number_is_a_conflict(self):
-        """The rule is --naming's, whatever the names come from."""
-        self._cache(1, 'Show/s16/x1 S16E01.mkv')
+    def test_a_template_with_a_number_that_is_taken_is_a_conflict(self):
+        """The rule is --naming's, whatever the names come from.  The number
+        is the episode list's, for the day in the name."""
+        from unittest import mock
+        self._cache(1, 'Show/s16/x1 S16E01 2014-11-03.mkv')
         self._cache(2, 'Show/s16/x2 S16E02.mkv')
-        number_two = self.mp.PLEX_Media.OBJ_BY_ID['Episode:1']
-        plan = self.mp.build_naming_plan([('Episode:1', number_two)], {'EPISODE_FILE': {'template': 'S16E02'}}, {},
-                                         {self.library})
+        listed = {'Series:5': {'episodes': {'S16': {'E02': {'title': 'Pilot', 'date': '2014-11-03'}}}}}
+        with mock.patch.object(self.mp.PLEX_Media, 'OBJ_BY_SERIES_SCRAPED', listed):
+            plan = self.mp.build_naming_plan([('Episode:1', self.mp.PLEX_Media.OBJ_BY_ID['Episode:1'])],
+                                             {'EPISODE_FILE': {'template': '{{S0XE0X}}'}}, {}, {self.library})
         self.assertEqual([(e['status'], e['key']) for e in plan], [('conflict', 'Episode:1')])
         self.assertIn("S16E02 is Episode:2's there", plan[0]['reason'])
 
@@ -25764,17 +25873,63 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
 
     # -- --sort-new --redo
 
+    def _episodes(self, *rows: tuple[int, int, str]) -> None:
+        """The series' episode list: season, episode, day"""
+        with open(os.path.join(self.lib, 'tagesschau', 'episodes.tsv'), 'w') as f:
+            f.write('# source: tvdb\nseason\tepisode\tdate\ttitle\toriginal_title\n'
+                    + ''.join(f'{season}\t{episode}\t{day}\tx\t\n' for season, episode, day in rows))
+
+    def _recordings(self) -> dict[str, str]:
+        """_tree() without the episode list"""
+        return {path: text for path, text in self._tree().items() if not path.endswith('/episodes.tsv')}
+
+    def test_redo_gives_a_number_anew_only_where_the_list_proves_another(self):
+        """Names of films from a DVD: --redo took the number
+        off each, and read season 2, episode 9 out of [D-209.2]."""
+        right = ['s18/S18E41 - 2017-01-23 [D-243.2] [Folge 1291] Quiz Night.mkv',
+                 's18/S18E46-E47 - 2017-02-27 [D-243.5] Quiz Night.mkv', 's19/S19E77 - [D-209.2] Quiz Night.mkv',
+                 's19/S19E78 - 2018-05-05 [D-300.1] Quiz Night.mkv']      # a day the list does not have
+        right.append('s18/._S18E19-E20 - 2018-03-05 [D-600.2] Quiz Night.mkv')     # macOS's, no film
+        self._series(*right, 's18/S18E19-E20 - 2018-03-05 [D-600.2] Quiz Night.mkv')
+        self._episodes((18, 1, '2016-09-05'), (18, 41, '2017-01-23'), (18, 46, '2017-02-27'), (18, 47, '2017-02-27'),
+                       (19, 22, '2018-03-05'), (19, 30, '2018-06-04'))
+        wanted = {f'tagesschau/{name}': f'tagesschau/{name}' for name in right}
+        wanted['tagesschau/s19/S19E22 - 2018-03-05 [D-600.2] Quiz Night.mkv'] = (
+            'tagesschau/s18/S18E19-E20 - 2018-03-05 [D-600.2] Quiz Night.mkv')
+        for un_sorted in (1, 0):
+            said = self._sort_new('Series:1', redo=True)
+            self.assertIn(f'{un_sorted} file(s) to un-sort.', said)
+            self.assertEqual(self._recordings(), wanted, said)
+
+    def test_redo_un_sorts_nothing_by_a_list_that_is_cut_off(self):
+        self._series('s18/S18E19 - 2017-01-23 Quiz Night.mkv')
+        self._episodes((18, 1, '2016-09-05'), (18, 41, '2017-01-23'))
+        with open(os.path.join(self.lib, 'tagesschau', 'episodes.tsv'), 'a') as f:
+            f.write('18\t42')
+        said = self._sort_new('Series:1', redo=True)
+        self.assertEqual(list(self._recordings()), ['tagesschau/s18/S18E19 - 2017-01-23 Quiz Night.mkv'], said)
+
+    def test_no_number_is_read_inside_a_label(self):
+        """[D-209.2] was season 2, episode 9, and [720p] season 7, episode 20."""
+        self._series('Quiz Night [D-209.2].mkv', 'Quiz Night [720p].mkv', 'Quiz Night 209 [720p].mkv')
+        said = self._sort_new('Series:1')
+        self.assertEqual(self._recordings(), {
+            'tagesschau/Quiz Night [D-209.2].mkv': 'tagesschau/Quiz Night [D-209.2].mkv',
+            'tagesschau/Quiz Night [720p].mkv': 'tagesschau/Quiz Night [720p].mkv',
+            'tagesschau/s02/S02E09 - Quiz Night 209 [720p].mkv': 'tagesschau/Quiz Night 209 [720p].mkv'}, said)
+
     def test_redo_leaves_the_name_of_a_placeholder_alone(self):
         """The placeholder's own name holds an S01E02: it is no sorted file."""
         for host in ('', 'fixture-server'):
             with self.subTest(host=host):
                 self._touch('touch', host)
-                self._series('s01/S01E02 - X S01E02.mkv')
-                with open(os.path.join(self.lib, 'tagesschau', 'X S01E02.mkv'), 'w'):
+                self._series('s01/S01E02 - 2020-01-05 X S01E02.mkv')
+                self._episodes((1, 5, '2020-01-05'))
+                with open(os.path.join(self.lib, 'tagesschau', '2020-01-05 X S01E02.mkv'), 'w'):
                     pass
                 said = self._sort_new('Series:1', redo=True)
                 self.assertIn('1 file(s) to un-sort.', said)
-                self.assertEqual(self._tree().get('tagesschau/X S01E02.mkv'), '', said)
+                self.assertEqual(self._tree().get('tagesschau/2020-01-05 X S01E02.mkv'), '', said)
                 self.assertNotIn('ERROR', said)
                 shutil.rmtree(self.lib)
 
@@ -25783,25 +25938,28 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         for host in ('', 'fixture-server'):
             with self.subTest(host=host):
                 self.mp.PLEX_DB_REMOTE_HOST = host
-                self._series('s01/S01E02 - X.mkv')
-                with open(os.path.join(self.lib, 'tagesschau', 'X.mkv'), 'w'):
+                self._series('s01/S01E02 - 2020-01-05 X.mkv')
+                self._episodes((1, 5, '2020-01-05'))
+                with open(os.path.join(self.lib, 'tagesschau', '2020-01-05 X.mkv'), 'w'):
                     pass
                 said = self._sort_new('Series:1', redo=True)
-                self.assertIn('✓ un-sorted: S01E02 - X.mkv → root', said)
-                self.assertEqual(list(self._tree().values()), ['tagesschau/s01/S01E02 - X.mkv'], said)
+                self.assertIn('✓ un-sorted: S01E02 - 2020-01-05 X.mkv → root', said)
+                self.assertEqual(self._recordings(), {
+                    'tagesschau/s01/S01E05 - 2020-01-05 X.mkv': 'tagesschau/s01/S01E02 - 2020-01-05 X.mkv'}, said)
                 shutil.rmtree(os.path.join(self.lib, 'tagesschau'))
 
     def test_redo_keeps_both_of_two_files_that_would_get_one_name(self):
         from unittest import mock
-        self._series('s01/S01E02 - X.mkv', 's02/S02E03 - X.mkv')
+        self._series('s01/S01E02 - 2020-01-05 X.mkv', 's02/S02E03 - 2020-01-05 X.mkv')
+        self._episodes((1, 5, '2020-01-05'))
         logs: list[dict[str, Any]] = []   # Any: a log's fields, as JSON holds them
 
         def keep(_command: str, log: dict[str, Any]) -> None:
             logs.append(log)
         with mock.patch.object(self.mp, '_write_resolve_log', keep):
             said = self._sort_new('Series:1', redo=True)
-        self.assertEqual(sorted(self._tree().values()),
-                         ['tagesschau/s01/S01E02 - X.mkv', 'tagesschau/s02/S02E03 - X.mkv'], said)
+        self.assertEqual(sorted(self._recordings().values()),
+                         ['tagesschau/s01/S01E02 - 2020-01-05 X.mkv', 'tagesschau/s02/S02E03 - 2020-01-05 X.mkv'], said)
         self.assertEqual(said.count('✗ FAILED: '), 1, said)
         self.assertEqual((logs[0]['total_unsorted'], len(logs[0]['entries'])), (1, 1), "the log names what moved")
 
@@ -28019,7 +28177,7 @@ _UNITTEST_SCOPES = {
                    TestBrokenCrossValidation, TestEndToEnd,
                    TestShowInfoSeasonTable, TestMismatched, TestJunk,
                    TestShowDirDerivation, TestPlexConnectNotRequired],
-    'renumber':   [TestRenumber],
+    'renumber':   [TestRenumber, TestNameSaysItsBroadcast],
     'move':       [TestMove],
     'original-languages': [TestOriginalLanguages, TestSeriesKeepsItsOriginalLanguage],
     'scope':              [TestUniversalScope, TestArgvValueFlags, TestBareLibraryScope, TestUncataloguedFilepathInfo],
