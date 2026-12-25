@@ -718,7 +718,7 @@ if not _AS_ROOT:
 
 from abc import ABC, abstractmethod
 import argparse
-from collections.abc import Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import contextlib
 import csv
@@ -739,6 +739,7 @@ import shlex
 import shutil
 import signal
 import socket
+import tempfile
 import time
 
 # Force unbuffered output for all print statements (important when redirecting to file)
@@ -6614,7 +6615,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    already contain an s<NN>/ subdir (the layer is stripped).")
             print("  - Several wrappers of the same series merge into ONE series dir")
             print("    (s01 + s02 wrappers → <series>/s01/ + <series>/s02/).")
-            print("  - Moves never clobber (mv -n); stale fake-series artifacts at wrapper")
+            print("  - A move never replaces a file; stale fake-series artifacts at wrapper")
             print("    level (episodes.tsv*, episodes.err) are TRASHED (recoverable); the")
             print("    emptied wrapper goes via non-recursive rmdir.")
             print("  - Guard: a real series whose title merely contains '.sNN' is left")
@@ -6710,6 +6711,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  one: a WARNING names it, ~/.my-plex/owed-scans keeps it, and the next")
             print("  non-dry --sort-new triggers it, with files to sort or without.  So it")
             print("  is when a run is stopped between its first move and the scan.")
+            print()
+            print("  One at a time: a second --sort-new for the same server, from another machine")
+            print("  too, waits until the first has ended, and says so.  --dry-run waits for none.")
             print()
             print("  Exit status: 1 when a file could not be moved; the others are sorted.")
             print()
@@ -11481,6 +11485,55 @@ def _path_taken_sh(src_path: str, dst_path: str, over_placeholder: bool) -> str:
     return taken
 
 
+def _move_unless_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
+    """Move a file or folder; False, with nothing done, when another one is at
+    dst_path -- one that came there after the look too: a file gets its new name
+    as a second link, which a taken name refuses in the same step.  Where that
+    cannot be (a folder, a link, another disk, a disk without hard links) the
+    look has to do.  Raises OSError when the move fails."""
+    if _path_taken(src_path, dst_path, over_placeholder):
+        return False
+    if os.path.isfile(src_path) and not os.path.islink(src_path):
+        try:
+            os.link(src_path, dst_path)
+        except OSError:
+            if _path_taken(src_path, dst_path, over_placeholder):
+                return False
+        else:
+            try:
+                os.unlink(src_path)
+            except OSError:
+                os.unlink(dst_path)
+                raise
+            return True
+    shutil.move(src_path, dst_path)
+    return True
+
+
+def _move_unless_taken_sh(src_path: str, dst_path: str, over_placeholder: bool) -> str:
+    """_move_unless_taken() for the server's shell; it prints MOVED, TAKEN or FAILED."""
+    src, dst = shlex.quote(src_path), shlex.quote(dst_path)
+    taken = _path_taken_sh(src_path, dst_path, over_placeholder)
+    return (f"if {taken}; then echo TAKEN\n"
+            f"elif [ -f {src} ] && ! [ -L {src} ] && ln {src} {dst} 2>/dev/null; then\n"
+            f"  if rm -f {src}; then echo MOVED; else rm -f {dst}; echo FAILED; fi\n"
+            f"elif {taken}; then echo TAKEN\n"
+            f"elif [ -e {src} ] && mv {src} {dst}; then echo MOVED\n"
+            f"else echo FAILED; fi")
+
+
+def _leave_placeholder(path: str, remote_host: str) -> None:
+    """An empty file at PATH on the server, for a program that takes a name it
+    finds there for one it has already; a file that came there since stays."""
+    name = os.path.basename(path)
+    done = subprocess.run([*_ssh_args(remote_host), f"set -C; : > {shlex.quote(path)}"],
+                          capture_output=True, text=True, start_new_session=True)
+    if done.returncode == 0:
+        print(f"      · touch placeholder: {name}")
+    else:
+        print(f"      ⚠ touch placeholder failed: {name} ({done.stderr.strip()})")
+
+
 def _report_path_taken(refused: str, src_path: str, there: str) -> None:
     """Say why a RENAME or MOVE was refused: THERE is another file's."""
     print(f"ERROR: {refused}: {src_path} -- there is a {there} already, both stay as they are", file=sys.stderr)
@@ -11624,19 +11677,16 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'RENAME':
-            # Rename file/dir in ONE shot: check exists && name free && move && echo success
+            # Rename file/dir in ONE shot, unless another one has the name
             new_filename = kwargs.get('new_filename')
             if not new_filename: err("00072", "RENAME operation requires kwargs['new_filename']")
             src_dir = os.path.dirname(filepath)
             dst_path = os.path.join(src_dir, new_filename)
-            escaped_dst = shlex.quote(dst_path)
 
-            cmd = [*_ssh_args(remote_host),
-                   f"if {_path_taken_sh(filepath, dst_path, False)}; then echo TAKEN; exit 0; fi\n"
-                   f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo RENAMED || echo FAILED"]
+            cmd = [*_ssh_args(remote_host), _move_unless_taken_sh(filepath, dst_path, False)]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
-            if result.returncode == 0 and result.stdout.strip() == 'RENAMED':
+            if result.returncode == 0 and result.stdout.strip() == 'MOVED':
                 if VRB: print(f"{VRBPFX}Renamed on {remote_host}: {os.path.basename(filepath)} -> {new_filename}")
                 return (True, dst_path)
             elif result.returncode == 0 and result.stdout.strip() == 'TAKEN':
@@ -11651,14 +11701,10 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'MOVE':
-            # Move file/dir in ONE shot: check exists && path free && move && echo success
+            # Move file/dir in ONE shot, unless another one is there
             dest_path = kwargs['dest_path']
-            over_placeholder = kwargs.get('over_placeholder', False)
-            escaped_dst = shlex.quote(dest_path)
-
             cmd = [*_ssh_args(remote_host),
-                   f"if {_path_taken_sh(filepath, dest_path, over_placeholder)}; then echo TAKEN; exit 0; fi\n"
-                   f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo MOVED || echo FAILED"]
+                   _move_unless_taken_sh(filepath, dest_path, kwargs.get('over_placeholder', False))]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'MOVED':
@@ -11756,10 +11802,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             dst_path = os.path.join(src_dir, new_filename)
 
             try:
-                if _path_taken(filepath, dst_path, False):
+                if not _move_unless_taken(filepath, dst_path, False):
                     _report_path_taken("Not renamed", filepath, new_filename)
                     return (False, None)
-                shutil.move(filepath, dst_path)
                 if VRB: print(f"{VRBPFX}Renamed: {os.path.basename(filepath)} -> {new_filename}")
                 return (True, dst_path)
             except OSError as e:
@@ -11770,10 +11815,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             dest_path = kwargs.get('dest_path')
             if not dest_path: err("00074", "MOVE operation requires kwargs['dest_path']")
             try:
-                if _path_taken(filepath, dest_path, kwargs.get('over_placeholder', False)):
+                if not _move_unless_taken(filepath, dest_path, kwargs.get('over_placeholder', False)):
                     _report_path_taken("Not moved", filepath, dest_path)
                     return (False, None)
-                shutil.move(filepath, dest_path)
                 if VRB: print(f"{VRBPFX}Moved: {filepath} -> {dest_path}")
                 return (True, dest_path)
             except OSError as e:
@@ -44150,7 +44194,55 @@ def _give_back_moved_states(affected_libs: set[str]) -> None:
               f" --sort-new or --mv-to gives them their watched state back", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def _one_sort_at_a_time(remote_host: str) -> Generator[bool, None, None]:
+    """While this holds, no other --sort-new of that server's library moves a
+    file, on this machine or another: two at once could give one episode number
+    to two files.  A second one waits and says so.  False: no lock, as the
+    server was not reached.
+
+    The lock is the server's and is held by a command there that ends with this
+    process, however that ends, so none is ever left behind."""
+    script = """f=$HOME/.my-plex/sort-new.lock; held='echo HELD; cat > /dev/null'
+mkdir -p "$HOME/.my-plex" || exit 1
+if command -v flock > /dev/null; then
+  flock -n "$f" sh -c "$held" || { echo WAITING; flock "$f" sh -c "$held"; }
+else
+  lockf -k -s -t 0 "$f" sh -c "$held" || { echo WAITING; lockf -k -s "$f" sh -c "$held"; }
+fi"""
+    cmd = [*_ssh_args(remote_host), script]
+    with tempfile.TemporaryFile('w+') as said, \
+            subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, text=True,
+                             start_new_session=True) as holder:
+        assert holder.stdin and holder.stdout
+        held = False
+        try:
+            for line in holder.stdout:
+                held = line.strip() == 'HELD'
+                if held:
+                    break
+                if line.strip() == 'WAITING':
+                    print(f"Another --sort-new is at work on {remote_host}: this one waits for its end"
+                          " (Ctrl-C ends the wait).", flush=True)
+            if not held:
+                said.seek(0)
+                print_ssh_error(remote_host, "keep other --sort-new runs waiting", cmd=cmd, stderr=said.read())
+            yield held
+        finally:
+            holder.stdin.close()
+            if not held:
+                holder.terminate()
+
+
 def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None) -> int:
+    """_sort_new(), one at a time; a dry run moves nothing and waits for none."""
+    if dry_run:
+        return _sort_new(args, dry_run, target)
+    with _one_sort_at_a_time(PLEX_DB_REMOTE_HOST) as held:
+        return _sort_new(args, dry_run, target) if held else 1
+
+
+def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
     """Sort unsorted recordings into season directories for all series.
 
     Scans all series directories in series-type libraries for unsorted video files
@@ -44431,13 +44523,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                 if _current_touch_mode == 'all':
                     touch_paths += moved_sidecar_src_paths
                 for tp in touch_paths:
-                    escaped_tp = shlex.quote(tp)
-                    touch_cmd = [*_ssh_args(remote_host), f": > {escaped_tp}"]
-                    tr = subprocess.run(touch_cmd, capture_output=True, text=True, start_new_session=True)
-                    if tr.returncode == 0:
-                        print(f"      · touch placeholder: {os.path.basename(tp)}")
-                    else:
-                        print(f"      ⚠ touch placeholder failed: {os.path.basename(tp)} ({tr.stderr.strip()})")
+                    _leave_placeholder(tp, remote_host)
             return True
 
         # Sort files by name (chronological for TVOON dates)
@@ -44879,13 +44965,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                                 for src_path, is_main in moved_paths:
                                     if touch_mode == 'main' and not is_main:
                                         continue
-                                    escaped_tp = shlex.quote(src_path)
-                                    touch_cmd = [*_ssh_args(remote_host), f": > {escaped_tp}"]
-                                    tr = subprocess.run(touch_cmd, capture_output=True, text=True, start_new_session=True)
-                                    if tr.returncode == 0:
-                                        print(f"      · touch placeholder: {os.path.basename(src_path)}")
-                                    else:
-                                        print(f"      ⚠ touch placeholder failed: {os.path.basename(src_path)} ({tr.stderr.strip()})")
+                                    _leave_placeholder(src_path, remote_host)
                         else:
                             _nonfatal_err("00213", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
                             movie_failed += 1

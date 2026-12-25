@@ -6390,14 +6390,14 @@ class TestSortNew(unittest.TestCase):
                       "--create-config template must document the default")
 
     def test_consolidation_phase_wired_into_sort_new(self):
-        """cmd_sort_new must run the consolidation phase and exclude its results."""
+        """_sort_new must run the consolidation phase and exclude its results."""
         src = self._read_script()
         self.assertIn('def _sort_new_consolidate_season_wrappers(', src)
-        idx = src.index('def cmd_sort_new(')
+        idx = src.index('def _sort_new(')
         end = src.index('\ndef ', idx + 1)
         body = src[idx:end]
         self.assertIn('_sort_new_consolidate_season_wrappers(', body,
-                      'cmd_sort_new must invoke the consolidation phase')
+                      '_sort_new must invoke the consolidation phase')
         self.assertIn('k not in _consolidated', body,
                       'consolidated series must leave the per-series sort loop')
 
@@ -6463,7 +6463,7 @@ class TestSortNew(unittest.TestCase):
     def test_sort_new_absolute_numbering(self):
         """--sort-new must support absolute numbering (e.g., 101 → S01E01)."""
         content = self._read_script()
-        sort_start = content.find('def cmd_sort_new(')
+        sort_start = content.find('def _sort_new(')
         sort_end = content.find('\ndef ', sort_start + 1)
         sort_body = content[sort_start:sort_end]
         self.assertIn('abs_match', sort_body)
@@ -6474,7 +6474,7 @@ class TestSortNew(unittest.TestCase):
     def test_sort_new_year_matching(self):
         """--sort-new must support year-based matching from (YYYY) or [YYYY]."""
         content = self._read_script()
-        sort_start = content.find('def cmd_sort_new(')
+        sort_start = content.find('def _sort_new(')
         sort_end = content.find('\ndef ', sort_start + 1)
         sort_body = content[sort_start:sort_end]
         self.assertIn('year_match', sort_body)
@@ -6484,7 +6484,7 @@ class TestSortNew(unittest.TestCase):
     def test_sort_new_leading_number(self):
         """--sort-new must support bare leading episode numbers (e.g., 1.manimal.avi)."""
         content = self._read_script()
-        sort_start = content.find('def cmd_sort_new(')
+        sort_start = content.find('def _sort_new(')
         sort_end = content.find('\ndef ', sort_start + 1)
         sort_body = content[sort_start:sort_end]
         self.assertIn('bare_num_match', sort_body)
@@ -6708,6 +6708,41 @@ class TestGetEpisodeInfos(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called 'emission grosse'", r.stderr)
 
+    def _server_is_here(self, before_each: str = ':') -> dict[str, str]:
+        """An environment in which a shell here does what is meant for the
+        server, its home the test's folder, after BEFORE_EACH has seen it as $command."""
+        ssh = os.path.join(self.dir, 'bin', 'ssh')
+        os.makedirs(os.path.dirname(ssh))
+        with open(ssh, 'w') as f:
+            f.write(f'#!/bin/dash\nfor command; do :; done\n{before_each}\n'
+                    f'HOME={shlex.quote(self.dir)} exec /bin/sh -c "$command"\n')
+        os.chmod(ssh, 0o755)
+        env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
+        env[_main_module().TEST_HOME_ENV] = self.dir
+        return env
+
+    def test_two_sorts_at_once_give_two_numbers(self):
+        """Each has one film whose day the list does not have, and both looked
+        for the next free number before either had moved its film: both films
+        became S26E552.  The second waits now, and says so."""
+        env = self._server_is_here('case $command in "mkdir -p "*s26*) sleep 1.5 ;; esac')
+        runs: list[subprocess.Popen[str]] = []
+        for folder, name in ((',new', 'serie_20.01.27_20-15_ard_90.mkv'), ('s0x', 'serie_20.02.03_20-15_ard_90.mkv')):
+            os.makedirs(os.path.join(self.series, folder))
+            self._write(f'{folder}/{name}', name)
+            conf = f'{self.conf}.{folder}'
+            shutil.copy(self.conf, conf)
+            with open(conf, 'a') as f:
+                f.write(f"PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [{folder!r}]\n")
+            runs.append(subprocess.Popen([sys.executable, MAIN_SCRIPT, '-O', '--config', conf, 'Series:10', '--sort-new'],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                                         cwd=self.dir))
+        said = [run.communicate(timeout=E2E_TIMEOUT)[0] for run in runs]
+        self.assertEqual([run.returncode for run in runs], [0, 0], said)
+        new = [name for name in sorted(os.listdir(os.path.join(self.series, 's26'))) if name.startswith('S26E55')]
+        self.assertEqual([name[:7] for name in new], ['S26E552', 'S26E553'], said)
+        self.assertEqual(''.join(said).count('this one waits for its end'), 1, said)
+
     def test_sort_new_ends_with_1_when_a_file_could_not_be_moved(self):
         """Two films wait, the season folder of the second can not be written:
         the first is sorted, the second is named and stays, exit status 1 --
@@ -6722,15 +6757,9 @@ class TestGetEpisodeInfos(unittest.TestCase):
             self._write(f',new/{name}', name)
         with open(self.conf, 'a') as f:
             f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [',new']\n")
-        ssh = os.path.join(self.dir, 'bin', 'ssh')      # what is meant for the server, a shell here does
-        os.makedirs(os.path.dirname(ssh))
-        with open(ssh, 'w') as f:
-            f.write('#!/bin/dash\nfor command; do :; done\nexec /bin/sh -c "$command"\n')
-        os.chmod(ssh, 0o755)
         os.chmod(season, 0o555)
         self.addCleanup(os.chmod, season, 0o755)
-        env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
-        env[_main_module().TEST_HOME_ENV] = self.dir
+        env = self._server_is_here()
         for command in (['--sort-new'], ['--unsorted', '--fix']):
             with self.subTest(command):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, 'emission groesse', *command],
@@ -9157,7 +9186,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
                                    return_value=(True, 0.2)) as wait_mock, \
                  mock.patch.object(self.mp, 'update_cache_for_library') as cache_mock, \
                  contextlib.redirect_stdout(buf):
-                cmd_sort_new(args, dry_run=dry_run, target='Series:3295')
+                self.mp._sort_new(args, dry_run, 'Series:3295')
             return buf.getvalue(), plex_mock, mock_plex, mock_sec, wait_mock, cache_mock
 
         # 1. Real run that sorts a file triggers Plex scan + wait + cache refresh for affected lib
@@ -9237,7 +9266,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
                                return_value=mock.MagicMock(returncode=0, stdout='', stderr='')), \
              self._plex_as(plex, owed_file), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_out):
-            cmd_sort_new(args, dry_run=False, target='Series:3295')
+            self.mp._sort_new(args, False, 'Series:3295')
         return out.getvalue(), err_out.getvalue()
 
     def test_sort_new_scan_trigger_failed_is_owed_and_triggered_next_run(self):
@@ -9374,7 +9403,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         with mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), mock.patch.object(self.mp, '_write_resolve_log'), \
              mock.patch.object(self.mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
              contextlib.redirect_stdout(buf):
-            cmd_sort_new(mock.MagicMock(redo=False, yes=False, force=False), dry_run=dry_run, target='Series:3295')
+            self.mp._sort_new(mock.MagicMock(redo=False, yes=False, force=False), dry_run, 'Series:3295')
         return buf.getvalue()
 
     def test_same_number_as_the_command(self):
@@ -21433,6 +21462,39 @@ class TestMoveKeepsWhatIsThere(_RealFiles):
                 self.assertEqual(result, (True, os.path.join(self.files, 'B/X.mkv')), said)
                 self.assertEqual(self._tree()['B/X.mkv'], 'one')
 
+    def test_a_file_that_came_after_the_look_stays(self):
+        """Another program writes X.mkv between the look at that path and the
+        move there: it was replaced, by MOVE and by RENAME, here and on the
+        server."""
+        from unittest import mock
+        main = _main_module()
+        look, look_sh = main._path_taken, main._path_taken_sh
+
+        def then_one_comes(src: str, dst: str, over_placeholder: bool) -> bool:
+            taken = look(src, dst, over_placeholder)
+            if not os.path.exists(dst):
+                with open(dst, 'w') as f:
+                    f.write('two')
+            return taken
+
+        def then_one_comes_sh(src: str, dst: str, over_placeholder: bool) -> str:
+            there = shlex.quote(dst)
+            return (f"{{ {look_sh(src, dst, over_placeholder)}; free=$?; [ -e {there} ] || printf two > {there};"
+                    " [ $free = 0 ]; }")
+        for host in self.HOSTS:
+            for operation, there in (('MOVE', 'B/X.mkv'), ('RENAME', 'A/X.mkv')):
+                with self.subTest(operation), self._on(host), \
+                        mock.patch.object(main, '_path_taken', then_one_comes), \
+                        mock.patch.object(main, '_path_taken_sh', then_one_comes_sh):
+                    self._write('A/new.mkv', 'one')
+                    self._write('B/Y.mkv', 'three')
+                    result, said = self._said(lambda mp, there=there, operation=operation: mp.my_plex_file_operation(
+                        operation, os.path.join(self.files, 'A/new.mkv'), host, skip_alternatives=True,
+                        dest_path=os.path.join(self.files, there), new_filename=os.path.basename(there)))
+                    self.assertEqual(self._tree(), {'A/new.mkv': 'one', there: 'two', 'B/Y.mkv': 'three'}, said)
+                    self.assertEqual(result, (False, None))
+                    self.assertIn('already, both stay as they are', said)
+
     def test_the_undo_of_a_trashing_keeps_the_file_that_came_since(self):
         for host in self.HOSTS:
             with self._on(host):
@@ -25352,12 +25414,16 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         def no_routes(*_a: object, **_k: object) -> tuple[int, int, int]:
             return 0, 0, 0
 
+        def no_lock(*_a: object) -> 'contextlib.AbstractContextManager[bool]':
+            return contextlib.nullcontext(True)
+
         stand_ins: list[tuple[object, str, object]] = [
             (self.mp, '_ssh_args', ssh_args),
             (self.mp, 'PLEX_DB_REMOTE_HOST', ''),
             (self.mp, '_write_resolve_log', nothing),
             (self.mp, 'update_and_save_cache', nothing),
             (self.mp, '_owe_scan', nothing),
+            (self.mp, '_one_sort_at_a_time', no_lock),
             (self.mp, '_trigger_plex_scan_and_refresh_cache', nothing),
             (self.mp, '_sort_new_movies', no_routes),
             (self.mp, 'SORT_NEW_SCAN_LOCATIONS', ['.']),
@@ -25480,6 +25546,24 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         self.assertNotEqual(os.path.dirname(holds['X S01E02.srt']), 'tagesschau', said)
         self.assertNotIn('+ sidecar: X S01E03.cut.mkv', said)
         self.assertEqual(len(holds), 4, said)
+
+    def test_the_placeholder_leaves_a_file_that_came_there_since(self):
+        """The downloader writes the same name again while the film is being
+        sorted: the placeholder emptied that file."""
+        from unittest import mock
+        self.mp.SORT_NEW_SCAN_LOCATIONS = [('.', 'touch')]
+        self._series('X S01E02.mkv')
+        path = os.path.join(self.lib, 'tagesschau', 'X S01E02.mkv')
+        follow = self.mp.siblings_that_follow
+
+        def one_comes(*args: Any) -> list[tuple[str, str]]:
+            with open(path, 'w') as f:
+                f.write('downloaded again')
+            return follow(*args)
+        with mock.patch.object(self.mp, 'siblings_that_follow', one_comes):
+            said = self._sort_new('Series:1')
+        self.assertEqual(self._tree(), {'tagesschau/X S01E02.mkv': 'downloaded again',
+                                        'tagesschau/s01/S01E02 - X S01E02.mkv': 'tagesschau/X S01E02.mkv'}, said)
 
     def test_sort_new_of_an_episode_keeps_both_of_its_subtitles(self):
         """'X S01E02.srt' and 'X S01E02 [a].srt' beside 'X S01E02 [a].mkv'
