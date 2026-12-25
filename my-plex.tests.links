@@ -51,3 +51,6 @@ _fail_suite_temp_dir	TestRunTestsTAP.test_stops_with_an_error_when_no_private_te
 _use_a_private_temp_dir	TestRunTestsTAP.test_stops_with_an_error_when_no_private_temp_dir_is_writable	stops with ERROR when no private temp base is writable
 install_reencode_daemon	TestReencodeDaemonInstall.test_reload_retries_transient_bootstrap_refusal_and_fails_on_persistent	runs my-plex --install as root
 main	TestReencodeResolve.test_cpu_budget_end_to_end_the_run_my_load_starts_is_my_plex	main() dispatches --cpu-budget before init()
+main	TestGetEpisodeInfos.test_sort_new_of_one_word_is_that_series_alone	main() makes a word before a command its scope
+main	TestUniversalScope.test_a_pipeline_s_scope_is_one_word_too	main() makes a word before a command its scope
+main	TestUniversalScope.test_a_scope_counts_wherever_it_stands	main() makes a word before a command its scope

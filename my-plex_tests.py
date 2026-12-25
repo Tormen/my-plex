@@ -6723,6 +6723,37 @@ class TestGetEpisodeInfos(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called 'emission grosse'", r.stderr)
 
+    def test_sort_new_of_one_word_is_that_series_alone(self):
+        """The real case: my-plex Charité --sort-new --dry-run sorted the files of
+        Quarks: one word before a command became a --list filter that --sort-new
+        never read, so it worked on every library -- and --redo on none."""
+        waiting = 'serie_17.01.23_20-15_ard_90.mkv'
+        os.makedirs(os.path.join(self.series, ',new'))
+        self._write(f',new/{waiting}', 'video')
+        self._in_cache(originalTitle='Größe')
+        with open(self.conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [',new']\n")
+
+        def sort(*command: str) -> tuple[int, str]:
+            before = self._state()
+            r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, *command, '--dry-run'],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT, env=_fake_ssh_env(), cwd=self.dir)
+            self.assertEqual(self._state(), before)
+            return r.returncode, r.stdout + r.stderr
+        for command in (('groesse', '--sort-new'), ('--sort-new', 'groesse'), ('--sort', 'groesse')):
+            with self.subTest(command):
+                rc, said = sort(*command)
+                self.assertEqual(rc, 0, said)
+                self.assertIn(f'2017-01-23 -> S18E41: {waiting}', said)
+        for command in (('grosse', '--sort-new'), ('--sort-new', 'grosse'), ('year:2001', '--sort-new'),
+                        ('grosse', '--sort-new', '--redo')):
+            with self.subTest(command):
+                rc, said = sort(*command)
+                self.assertEqual(rc, 1, said)
+                self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called '"
+                              f"{[word for word in command if word[0] != '-'][0]}'", said)
+                self.assertNotIn(waiting, said)
+
     def _server_is_here(self, before_each: str = ':') -> dict[str, str]:
         """An environment in which a shell here does what is meant for the
         server, its home the test's folder, after BEFORE_EACH has seen it as $command."""
@@ -12679,6 +12710,20 @@ class TestUniversalScope(unittest.TestCase):
                 with self.subTest(scope=scope, command=command):
                     self.assertEqual((before, last), (after, after))
                     self.assertNotEqual(after, alone)
+
+    def test_a_pipeline_s_scope_is_one_word_too(self):
+        """As with --sort-new: `my-plex Serie --cleanup` trashed the junk of every
+        library.  The pipeline here is one of the user's, and does nothing."""
+        d = tempfile.mkdtemp(prefix='my-plex-pipeline-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = os.path.join(d, 'my-plex.conf')
+        with open(_fixture_conf()) as shared, open(conf, 'w') as f:
+            f.write(shared.read() + "PIPELINES = {'--tidy': [['--version']]}\n")
+        for words in (['Serie', '--tidy'], ['--tidy', 'Serie']):
+            with self.subTest(words):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', conf, *words],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+                self.assertIn(">>> PIPELINE --tidy  (1 phase(s)) scope=Serie ", r.stdout, r.stderr)
 
     def test_universal_scope_helper_exists(self):
         """_get_universal_scope() must exist and accept a list of tokens."""

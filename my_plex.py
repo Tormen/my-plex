@@ -49350,11 +49350,11 @@ def main():
         # a series' name, whatever is in it: never a filter
         '--get-episode-infos',
     }
-    # Those of them that take a SCOPE and read no --list: a word that would
+    # The commands that take a SCOPE and read no --list: a word that would
     # become a --list filter, wherever it stands, is their scope too.
     _READS_NO_LIST = _VARIADIC_SCOPE_FLAGS - {
         '--mv-to', '--move-to', '--add-label', '--remove-label', '--add-to', '--remove-from',
-        '--create-playlist', '--search', '--get-episode-infos'}
+        '--create-playlist', '--search', '--get-episode-infos'} | {'--sort', '--sort-new', *PIPELINES}
     _typed: dict[str, str] = {}   # a --list expression -> the word it was typed as, where that is a scope
     _in_variadic_window = False
     _i = 1
