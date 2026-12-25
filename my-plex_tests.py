@@ -12562,6 +12562,27 @@ class TestUniversalScope(unittest.TestCase):
         with open(TOOL_SOURCE, 'r') as f:
             return f.read()
 
+    def test_a_scope_counts_wherever_it_stands(self):
+        """`my-plex heute-show --renumber --fix --try` listed every series of the
+        library: one word, or a filter, before a command became a --list filter
+        that the command never read.  Two words were its scope."""
+        import concurrent.futures
+
+        def said(words: list[str]) -> tuple[int, str]:
+            r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', _fixture_conf(), *words],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+            return r.returncode, r.stdout + r.stderr
+        cases = [(scope, command) for command in (['--renumber', '--fix', '--try'], ['--broken'], ['--remux', '--try'],
+                                                  ['--reencode'], ['--uncollected']) for scope in ('Serie', 'year:2001')]
+        _fixture_conf()
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for scope, command in cases:
+                before, last, after, alone = pool.map(said, (
+                    [scope, *command], [*command, scope], [command[0], scope, *command[1:]], command))
+                with self.subTest(scope=scope, command=command):
+                    self.assertEqual((before, last), (after, after))
+                    self.assertNotEqual(after, alone)
+
     def test_universal_scope_helper_exists(self):
         """_get_universal_scope() must exist and accept a list of tokens."""
         src = self._read_script()

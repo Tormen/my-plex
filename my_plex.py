@@ -49302,11 +49302,18 @@ def main():
         '--library-language-mismatch',
         '--bad-structure', '--nested-media',
         '--missing', '--reencode', '--problems',
+        '--uncollected', '--episode-numbering-issues', '--renumber-title-mismatch',
         # several items, all consumed by the flag (only the first was protected)
         '--add-to', '--remove-from', '--create-playlist', '--search',
         # a series' name, whatever is in it: never a filter
         '--get-episode-infos',
     }
+    # Those of them that take a SCOPE and read no --list: a word that would
+    # become a --list filter, wherever it stands, is their scope too.
+    _READS_NO_LIST = _VARIADIC_SCOPE_FLAGS - {
+        '--mv-to', '--move-to', '--add-label', '--remove-label', '--add-to', '--remove-from',
+        '--create-playlist', '--search', '--get-episode-infos'}
+    _typed: dict[str, str] = {}   # a --list expression -> the word it was typed as, where that is a scope
     _in_variadic_window = False
     _i = 1
     while _i < len(sys.argv):
@@ -49480,6 +49487,7 @@ def main():
             op_norm = '=' if op in (':', '==') else op
             expr = f"{field}{op_norm}{val}"
             _filter_exprs.append(expr)
+            _typed[expr] = arg
             _translations.append((arg, f"--list filter: {expr}"))
             _filter_cols.append((len(_translations) - 1, _field_cols(field)))
             if DBG: print(f" ~~~ Filter token '{arg}' → expr '{expr}'", file=sys.stderr)
@@ -49563,6 +49571,7 @@ def main():
             if _is_search and not arg.startswith('-'):
                 # v2.56: avoid double-prefix when user already typed `title~…`.
                 _filter_exprs.append(arg if arg.startswith(('title~','title:','title=','originaltitle~','originaltitle:','originaltitle=','~')) else f"title~{arg}")
+                _typed[_filter_exprs[-1]] = arg
                 _translations.append((arg, f"--list search: title~{arg}"))
                 if DBG: print(f" ~~~ Search token '{arg}' → title~{arg}", file=sys.stderr)
             else:
@@ -49576,6 +49585,17 @@ def main():
                 _remove_cols |= _hidden
                 _orig, _dest = _translations[_ti]
                 _translations[_ti] = (_orig, f"{_dest}  (and hide {', '.join(sorted(_hidden))})")
+    # `Show --renumber --fix`, or `--renumber --fix Show`: its command
+    # never reads the --list filter that the word became, and worked on the whole
+    # library.  So the word goes behind the command's flag, where its scope stands.
+    _scoped = next((_n for _n, _a in enumerate(_new_argv) if _a in _READS_NO_LIST), None)
+    if _scoped is not None and not {'--list', '--filter'}.intersection(_new_argv):
+        _scope_words = [_typed.get(_e, _e) for _e in _filter_exprs if not _e.startswith('+')]
+        _new_argv[_scoped + 1:_scoped + 1] = _scope_words
+        _filter_exprs = [_e for _e in _filter_exprs if _e.startswith('+')]
+        if _scope_words:
+            sys.argv = _new_argv
+            if DBG: print(f" ~~~ Scope of {_new_argv[_scoped]}: {_scope_words}", file=sys.stderr)
     # Store negative columns globally for _list_filtered to use
     PLEX_Media._REMOVE_COLS = _remove_cols
     _ARGV_REWRITTEN[:] = _translations   # for the commands that read no --list
