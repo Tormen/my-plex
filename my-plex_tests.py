@@ -6589,9 +6589,15 @@ class TestAssignEpisodes(unittest.TestCase):
         self.assertEqual(self._ask('a 2020-01-27 - - guide-yes', rows=lists['a season missing']), ['next S26E552'])
         self.assertEqual(self._ask('a 2017-01-23', rows=lists['a season missing']), ['list S18E41 1291'])
 
-    def test_a_broadcast_past_the_list_s_days_says_the_list_is_not_complete(self):
-        self.assertEqual(self._ask('a 2025-12-01', 'b 2020-01-27'), ['unavailable', 'unavailable'])
-        self.assertEqual(self._ask('b 2020-01-27', held=[*self.held, self._file('S27E40', '2025-12-01')]), ['unavailable'])
+    def test_a_day_outside_the_list_keeps_only_its_own_broadcast_from_a_number(self):
+        """The real case: one disc's day was typed as 1971, and no broadcast of
+        the show got the next number any more, asked for or held."""
+        self.assertEqual(self._ask('243/02 2017-01-23', '240/01 1971-01-23', 'next', 'b 2020-01-27'),
+                         ['list S18E41 1291', 'unavailable', 'next S26E553', 'next S26E552'])
+        self.assertEqual(self._ask('240/01 1971-01-23', 'a 2025-12-01'), ['unavailable', 'unavailable'])
+        self.assertEqual(self._ask('240/01 1971-01-23 - - guide-yes'), ['next S26E552'])
+        held = [*self.held, self._file('S26E100', '1971-01-23'), self._file('S27E40', '2025-12-01')]
+        self.assertEqual(self._ask('b 2020-01-27', held=held), ['next S26E552'])
 
     def test_a_broadcast_without_a_day_comes_last(self):
         self.assertEqual(self._ask('a', 'b 2020-01-27'), ['next S26E553', 'next S26E552'])
@@ -6720,6 +6726,104 @@ class TestGetEpisodeInfos(unittest.TestCase):
         env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
         env[_main_module().TEST_HOME_ENV] = self.dir
         return env
+
+    def _sort_new_films(self, *names: str) -> 'subprocess.CompletedProcess[str]':
+        """--sort-new of a folder ,new with these films, whose content is their name"""
+        os.makedirs(os.path.join(self.series, ',new'), exist_ok=True)
+        for name in names:
+            self._write(f',new/{name}', name)
+        conf = f'{self.conf}.new'
+        shutil.copy(self.conf, conf)
+        with open(conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = ['.', ',new']\n")
+        env = self._server_is_here()
+        return subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', conf, 'Series:10', '--sort-new'],
+                              capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
+
+    def _films(self) -> dict[str, str]:
+        """Each film of the series: where it is, and the name it came with"""
+        found: dict[str, str] = {}
+        for folder, _, names in os.walk(self.series):
+            for path in (os.path.join(folder, name) for name in names if name.endswith(('.mkv', '.mp4'))):
+                with open(path) as f:
+                    found[os.path.relpath(path, self.series)] = f.read()
+        return found
+
+    def test_a_new_recording_s_name_begins_with_its_episode(self):
+        """Names as a program that knows the episode writes them.  They were
+        passed over, and '[D-209.2]' was read as season 2, episode 9."""
+        old = {'S02E19 - Better Than the Real Thing.mp4': 'old', 's26/s26e100.serie.1971-01-23.mkv': 'old'}
+        for name, text in old.items():
+            self._write(name, text)
+        with open(self.tsv, 'a') as f:
+            f.write('18\t46\t2017-02-27\tone\t\n18\t47\t2017-02-27\ttwo\t\n19\t22\t2018-02-26\tthree\t\n')
+        before = self._films()
+        goes_to = {'S18E41 - 2017-01-23 [D-243.2] [Folge 1291] Quiz Night.mkv': 's18/S18E41',
+                   'S18E46-E47 - 2017-02-27 [D-243.5] Quiz Night.mkv': 's18/S18E46-E47',
+                   'SxxExx - [D-209.2] Quiz Night [vu@2026-06-08].mkv': 's26/S26E552',
+                   'SxxExx - [D-210.1] Quiz Night.mkv': 's26/S26E553',
+                   'S19E22 - [D-268.3] Quiz Night.mkv': 's19/S19E22', 'S19E22 - [D-269.2] Quiz Night.mkv': 's19/S19E22'}
+        r = self._sort_new_films(*goes_to)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wanted = before | {place + name[name.index(' - '):]: name for name, place in goes_to.items()}
+        self.assertEqual(self._films(), wanted, r.stdout)
+        shutil.rmtree(os.path.join(self.dir, 'bin'))
+        r = self._sort_new_films()
+        self.assertEqual((r.returncode, self._films()), (0, wanted), r.stdout + r.stderr)
+
+    def test_a_number_that_is_another_day_s_is_refused(self):
+        """The real case: a film of 2008-03-03 lies under S26E018, and S26E18 is
+        the episode of 2025-02-17.  And no next number: the film stays."""
+        self._write('s26/S26E018 - 2008-03-03 [D-9.1] Quiz Night.mkv', 'old')
+        os.remove(self.tsv)
+        taken, no_next = 'S26E18 - 2025-02-17 [D-600.1] Quiz Night.mkv', 'SxxExx - [D-209.2] Quiz Night.mkv'
+        r = self._sort_new_films(taken, no_next, 'S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.series, ',new'))), [taken, no_next])
+        self.assertIn(f'ERROR: {self.series}/,new/{taken} is not sorted:\n'
+                      f'      S26E18 is held by a file of another day, 2008-03-03:\n'
+                      f'      {self.series}/s26/S26E018 - 2008-03-03 [D-9.1] Quiz Night.mkv\n', r.stderr)
+        self.assertIn(f'{no_next} is not sorted:\n      the broadcast has no date, and that proves nothing:'
+                      ' the series has no episode list\n', r.stderr)
+        self.assertIn('s26/S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv', self._films())
+
+    def test_no_number_from_a_list_with_a_cut_line(self):
+        """The line of 2017-01-23 cut behind its day: the day looked like one the
+        list does not have, and its film got the next number."""
+        with open(self.tsv) as f:
+            lines = f.read().splitlines()
+        number = next(n for n, line in enumerate(lines, 1) if '2017-01-23' in line)
+        lines[number - 1] = '18\t41\t2017-01-23'
+        self._write('episodes.tsv', '\n'.join(lines) + '\n')
+        says = f'{self.tsv}:\n  line {number} is cut off, 3 of 5 columns: 18 41 2017-01-23\n'
+        r = self._run('Series:10', b'a\t2017-01-23\t-\t-\t-\n')
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        self.assertIn(says, r.stderr)
+        r = self._sort_new_films(film := 'serie_17.01.23_20-15_ard_90.mkv')
+        self.assertEqual((r.returncode, os.listdir(os.path.join(self.series, ',new'))), (1, [film]))
+        self.assertIn(says, r.stderr)
+
+    def test_a_film_sorted_during_the_look_is_found_once(self):
+        """The folders were read in the disk's order: a film moved from ,new to
+        s26 between the two was in neither, or in both."""
+        from unittest import mock
+        mp, is_empty = _main_module(), _main_module()._is_empty_file
+        film = 'S26E552 - [D-209.2] Quiz Night.mkv'
+        for folder in (',new', 's26'):
+            os.makedirs(os.path.join(self.series, folder), exist_ok=True)
+            self._write(f'{folder}/other.{folder}.mkv', 'video')
+        self._write(f',new/{film}', 'video')
+
+        def sorted_now(path: str) -> bool:
+            """The first look at a file of either folder: its folder is listed by then"""
+            if os.path.basename(path).startswith('other.') and os.path.exists(os.path.join(self.series, ',new', film)):
+                os.rename(os.path.join(self.series, ',new', film), os.path.join(self.series, 's26', film))
+            return is_empty(path)
+        with mock.patch.object(mp, 'SORT_NEW_SCAN_LOCATIONS', ['.', ',new']), \
+             mock.patch.object(mp, '_SORT_NEW_LOCATIONS_COMPILED', None), \
+             mock.patch.object(mp, '_is_empty_file', sorted_now):
+            held = mp.held_files('Series:none', self.series, None)
+        self.assertEqual([os.path.relpath(file.path, self.series) for file in held if film in file.path], [f's26/{film}'])
 
     def test_two_sorts_at_once_give_two_numbers(self):
         """Each has one film whose day the list does not have, and both looked

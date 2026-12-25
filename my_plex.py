@@ -6659,6 +6659,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Series-type libraries — for each unsorted video in a scanned location:")
             print("    1. If filename contains S##E## (e.g. 'Show S01E05 - Title.mp4'):")
             print("       → use season/episode directly, move to s##/ directory.")
+            print("       In a location for new recordings (any but '.') a name may begin with it:")
+            print("         S18E41 - ... and S18E46-E47 - ...  keep their name and number, unless a file")
+            print("                                            of another day has that number")
+            print("         SxxExx - ...                       the one after the last, put in for SxxExx")
+            print("       One that cannot be placed stays, an ERROR says why, and the run ends with 1.")
+            print("       In '.' a name that begins with it is a sorted file, and passed over.")
             print("    2. Otherwise extract air date from filename (TVOON: YY.MM.DD_HH-MM_, else")
             print("       YYYY-MM-DD, else '19. Januar 2015'; the day in a [vu@...] mark never counts):")
             print("       → look up date in episodes.tsv → get season + episode number.")
@@ -8073,9 +8079,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("     season (the list has a later one) whose files run past the list's last")
             print("     number; with none or several, 'season' must name it.  Never season 0, nor")
             print("     the list's last season.")
-            print("  Rule 4 takes a complete list.  It is partial when it holds specials only, an")
-            print("  episode has no date, a whole season is missing between two others, or a")
-            print("  broadcast -- asked for or held -- lies outside the days it covers.")
+            print("  Rule 4 takes a complete list and a day between its first and its last.  It is")
+            print("  partial when it holds specials only, an episode has no date, or a whole season")
+            print("  is missing between two others.")
             print()
             print("OUTPUT, a tab between the columns, - for unknown:")
             print("  # guide    complete, partial or missing; the list's path; its title")
@@ -35708,7 +35714,8 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
         episodes_list: [{'season': int, 'episode': int, 'date': str, 'title': str,
                          'original_title': str, 'date_local': str, 'sender_local': str,
                          'date_original': str, 'sender_original': str}, ...]
-    Returns (None, None) if file doesn't exist.
+    Returns (None, None) if file doesn't exist.  A line with too few columns is in
+    no list: metadata['_cut_line'] names the first one, see refuse_cut_list().
     """
     import os, subprocess
     lines_iter: io.TextIOWrapper | list[str] | None = None
@@ -35738,7 +35745,7 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
     header_cols: list[str] | None = None
 
     try:
-        for line in lines_iter:
+        for line_number, line in enumerate(lines_iter, 1):
             line = line.rstrip('\n')
             if not line:
                 continue
@@ -35763,7 +35770,10 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
 
             # Parse data row
             parts = line.split('\t')
-            if header_cols and len(parts) >= len(header_cols):
+            if len(parts) < len(header_cols):
+                metadata.setdefault('_cut_line', f"line {line_number} is cut off, {len(parts)} of"
+                                                 f" {len(header_cols)} columns: {' '.join(parts)}")
+            else:
                 row: dict[str, str] = {}
                 for i, col in enumerate(header_cols):
                     row[col] = parts[i].strip() if i < len(parts) else ''
@@ -35784,6 +35794,13 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
             _close()
 
     return metadata, episodes
+
+
+def refuse_cut_list(metadata: dict[str, str] | None, tsv_path: str) -> None:
+    """Raise OSError when the episode list read from TSV_PATH has a cut line: the
+    broadcast in it would look like one the list lacks, and get a new number."""
+    if metadata and (cut := metadata.get('_cut_line')):
+        raise OSError(f"{tsv_path}:\n  {cut}\n  Put the line right, or let --sort-new --force-tsv fetch the list anew.")
 
 
 def _episodes_tsv_backup_suffix(updated: str) -> str:
@@ -36711,6 +36728,7 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     # Merge metadata; the name the old list gave is that of its own source
     if metadata.get('source') != source:
         metadata.pop('series_title', None)
+    metadata.pop('_cut_line', None)     # the list is written whole below
     metadata.update(new_metadata)
     metadata['source'] = source
 
@@ -37670,10 +37688,10 @@ def _guide_rows_by_date(guide: Iterable[EpisodeTsvRow]) -> dict[str, list[Episod
     return by_date
 
 
-def _guide_state(guide: Sequence[EpisodeTsvRow], known_dates: Iterable[str]) -> tuple[GuideState, str]:
-    """Whether an episode list is complete -- a day it does not name had no
-    episode then -- and why it is not.  A gap in a season's episode numbers
-    says nothing: the sites leave numbers out."""
+def _guide_state(guide: Sequence[EpisodeTsvRow]) -> tuple[GuideState, str]:
+    """Whether an episode list is complete -- a day between its first and its
+    last that it does not name had no episode then -- and why it is not.  A gap
+    in a season's episode numbers says nothing: the sites leave numbers out."""
     if not guide:
         return 'missing', 'the series has no episode list'
     regular = [row for row in guide if row['season'] > 0]
@@ -37686,10 +37704,6 @@ def _guide_state(guide: Sequence[EpisodeTsvRow], known_dates: Iterable[str]) -> 
     for season in range(min(seasons), max(seasons)):
         if season not in seasons:
             return 'partial', f"the episode list lacks season {season}"
-    first, last = min(row['date'] for row in regular), max(row['date'] for row in regular)
-    for day in sorted(known_dates):
-        if not first <= day <= last:
-            return 'partial', f"the episode list runs from {first} to {last}, and there is a broadcast of {day}"
     return 'complete', ''
 
 
@@ -37731,8 +37745,10 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
     A day the list does not name keeps the number reserved for it while no
     other broadcast has it, or gets the one after the last: past every
     episode listed, held or reserved in the season the series goes on in.
-    That takes a list that is complete, and a season that is certain or named;
-    else the answer is 'unavailable', with the reason."""
+    That takes a list that is complete and has the day between its first and
+    its last, and a season that is certain or named; else the answer is
+    'unavailable', with the reason.  One day outside the list -- a mistyped
+    year -- keeps only its own broadcast from a number."""
     by_date = _guide_rows_by_date(guide)
     by_number: dict[tuple[int, int], list[EpisodeTsvRow]] = {}
     days_of: dict[tuple[int, int], set[str]] = {}     # number -> the days of what has it, '' unknown
@@ -37744,9 +37760,9 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
         for number in file.numbers:
             days_of.setdefault(number, set()).add(file.date)
 
-    state, incomplete = _guide_state(
-        guide, [request.date for request in requests if request.date]
-        + [file.date for file in held if file.date and any(season for season, _ in file.numbers)])
+    state, incomplete = _guide_state(guide)
+    first_day, last_day = ((min(days), max(days)) if (days := [row['date'] for row in guide if row['season'] > 0])
+                           else ('', ''))
     continued, no_season = _continued_season(guide, held)
     last_listed = max((row['season'] for row in guide), default=0)
 
@@ -37795,6 +37811,8 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
         missed = f"{request.date} is not in the episode list" if request.date else "the broadcast has no date"
         if state != 'complete' and not request.guide_yes:
             refuse(index, f"{missed}, and that proves nothing: {incomplete}")
+        elif request.date and not request.guide_yes and not first_day <= request.date <= last_day:
+            refuse(index, f"{missed}, and that proves nothing: the list runs from {first_day} to {last_day}")
         elif request.season is None and continued is None:
             refuse(index, f"{missed}, and {no_season}")
         elif request.season is not None and request.season in (0, last_listed):
@@ -37812,7 +37830,9 @@ def held_files(series_key: str, series_dir: str, remote_host: str | None) -> lis
     REMOTE_HOST, None here) and those Plex has for it.  Both, as a file moved
     while Plex was out of reach is in no cache yet.  An empty file is a
     placeholder and not counted, nor is one Plex has in that folder and that
-    is gone; one it has elsewhere counts, its disk may be away.  Raises
+    is gone; one it has elsewhere counts, its disk may be away.  A file that
+    --sort-new moves meanwhile is found, and once: the folders for new
+    recordings are read before the seasons their files go to.  Raises
     OSError when the folder cannot be read: never an empty answer for a
     library nobody looked at."""
     def in_folder(path: str) -> str:
@@ -37833,13 +37853,23 @@ def held_files(series_key: str, series_dir: str, remote_host: str | None) -> lis
     else:
         def cannot_read(error: OSError) -> NoReturn:
             raise error
-        for folder, subfolders, names in os.walk(series_dir, onerror=cannot_read):
-            subfolders[:] = [name for name in subfolders if not name.startswith('.')]
-            for path in (os.path.join(folder, name) for name in names):
-                if _is_empty_file(path):
-                    empty.add(in_folder(path))
-                else:
-                    found[in_folder(path)] = path
+        for_new = {location.split('/')[0] for location, _touch_mode in _parse_sort_new_locations()}
+        for _look in range(3):      # again when a file left while the seasons were read
+            found, empty = {}, set()
+            new_files: list[str] = []      # those --sort-new may move meanwhile
+            for folder, subfolders, names in os.walk(series_dir, onerror=cannot_read):
+                subfolders[:] = sorted((name for name in subfolders if not name.startswith('.')),
+                                       key=lambda name: name not in for_new)
+                for path in (os.path.join(folder, name) for name in names):
+                    place = in_folder(path)
+                    if _is_empty_file(path):
+                        empty.add(place)
+                        continue
+                    found[place] = path
+                    if place.split('/')[0] in for_new or '/' not in place:
+                        new_files.append(path)
+            if all(os.path.lexists(path) for path in new_files):
+                break
 
     record = media_record(series_key)
     folder_in_plex = (record.get('file') if record else '') or series_dir
@@ -37983,6 +38013,7 @@ def cmd_get_episode_infos(name: str, request_text: str) -> None:
                      f" series, '{metadata['series_title']}':\n  {tsv_path}\n"
                      f"  my-plex --missing {series_key} replaces it.")
     try:
+        refuse_cut_list(metadata, tsv_path)
         held = held_files(series_key, series_dir, None)
     except OSError as e:
         err("00173", f"--get-episode-infos: the files of {series_key} ({series.get('title')}) cannot be read: {e}")
@@ -44009,19 +44040,37 @@ def _episode_in_name(name: str) -> tuple[str, EpisodeSpan] | None:
     return None
 
 
+# What the name of a sorted file begins with: its episode, S18E41 or S18E46-E47.
+# A new recording's may begin with it too, or with SxxExx for "the next one".
+_LEADING_EPISODE = re.compile(r'S\d{1,4}E\d{1,4}(?:-?E\d{1,4})*|SxxExx')
+
+
+def _held_on_another_day(name: str, span: EpisodeSpan, held: Iterable[HeldFile]) -> HeldFile | None:
+    """A file that holds a number of SPAN and shows another day than NAME does.
+    None when there is none, or when one of the two shows no day."""
+    day = extract_episode_date(name)
+    return next((file for file in held if day and file.date and file.date != f"{day:%Y-%m-%d}"
+                 and not set(file.numbers).isdisjoint(span.numbers())), None)
+
+
 def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], guide: Iterable[EpisodeTsvRow],
                        held: Sequence[HeldFile], specials_pattern: str | None,
                        ) -> tuple[list[EpisodeRequest], dict[str, str]]:
     """The UNSORTED files whose episode assign_episodes is to say, each under
-    its path: those whose name states it (so that no other gets that number)
-    and the dated ones.  And those that may only repeat a broadcast -- not in
-    the list, but the day before is, or another file has the same day -- with
-    what they may repeat: a new number would be wrong, and only a person knows.
-    A dated special the list does not name goes its own way and is in neither."""
+    its path: those whose name begins with SxxExx, for the next one (nothing
+    else in it counts), those whose name states it (so that no other gets that
+    number) and the dated ones.  And those that may only repeat a broadcast --
+    not in the list, but the day before is, or another file has the same day --
+    with what they may repeat: a new number would be wrong, and only a person
+    knows.  A dated special the list does not name goes its own way and is in
+    neither."""
     by_date = _guide_rows_by_date(guide)
     requests: list[EpisodeRequest] = []
     repeats: dict[str, str] = {}
     for name, path, _touch_mode, _location in unsorted:
+        if name.startswith('SxxExx'):
+            requests.append(EpisodeRequest(path, ''))
+            continue
         if stated := _episode_in_name(name):
             requests.append(EpisodeRequest(path, '', confirmed=stated[1]))
             continue
@@ -44047,9 +44096,11 @@ def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], gui
 
 def _has_unmatched_dated_unsorted(unsorted: Iterable[tuple[str, str, str | None, str]],
                                   guide: Iterable[EpisodeTsvRow]) -> bool:
-    """Return True if any unsorted file has an air date that GUIDE does not name."""
+    """Return True if any unsorted file has an air date that GUIDE does not name,
+    and no episode in its name."""
     by_date = _guide_rows_by_date(guide)
-    days = (extract_episode_date(name) for name, _path, _touch_mode, _location in unsorted)
+    days = (extract_episode_date(name) for name, _path, _touch_mode, _location in unsorted
+            if not name.startswith('SxxExx') and not _episode_in_name(name))
     return any(day.strftime('%Y-%m-%d') not in by_date for day in days if day)
 
 
@@ -44411,8 +44462,8 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                 ext = os.path.splitext(fn)[1].lower()
                 if ext not in VIDEO_EXTENSIONS:
                     continue
-                if _re.match(r'^S\d+E\d+', fn):
-                    continue
+                if location_path == '.' and _LEADING_EPISODE.match(fn):
+                    continue    # sorted already: the series' own folder, not one for new recordings
                 if fn.endswith('.sh') or fn.endswith('.tsv'):
                     continue
                 if src_server in seen_files:
@@ -44450,6 +44501,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
 
         # Which episode each file is: the one rule, assign_episodes
         try:
+            refuse_cut_list(metadata, tsv_path)
             held = (held_files(series_key, series_dir_local, None) if use_local
                     else held_files(series_key, series_dir_server, remote_host or None))
         except OSError as e:
@@ -44563,8 +44615,31 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
 
         for fn, fp, _touch_mode, _loc_path in unsorted:
             _current_touch_mode = _touch_mode  # read by _sort_move closure
-            # 1. An episode the name states, or that its air date has
             answer = answers.get(fp)
+            # 0. A name that begins with its episode, or with SxxExx for the next
+            #    one: whoever made it knows.  It is kept, the number put in for SxxExx.
+            if leading := _LEADING_EPISODE.match(fn):
+                is_next = leading[0] == 'SxxExx'
+                span = answer.spans[0] if answer and answer.spans else None
+                other = _held_on_another_day(fn, span, held) if span and not is_next else None
+                if span is None or other:
+                    why = (f"{span} is held by a file of another day, {other.date}:\n      {other.path}" if other
+                           else answer.why if answer else '')
+                    print(f"    ERROR: {fp} is not sorted:\n      {why}", file=sys.stderr)
+                    failed_count += 1
+                    continue
+                tag, new_name = ('next', f"{span}{fn[leading.end():]}") if is_next else ('filename', fn)
+                if dry_run:
+                    dry_run_lines.append((span.season, span.first, f"    [dry-run] [{tag}] {span}: {fn}"))
+                elif _sort_move(fp, os.path.join(series_dir, f"s{span.season:02d}"), new_name):
+                    print(f"    [{tag}] {fn} -> s{span.season:02d}/{new_name}")
+                else:
+                    failed_count += 1
+                    continue
+                sorted_count += 1
+                continue
+
+            # 1. An episode the name states, or that its air date has
             if answer and answer.state in ('list', 'next'):
                 span = answer.spans[0]
                 stated = _episode_in_name(fn)
