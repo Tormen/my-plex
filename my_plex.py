@@ -36898,12 +36898,17 @@ def _fernsehserien_slug(title: str) -> str:
     return re.sub(r'[\s-]+', '-', slug).strip('-')
 
 
+def _fernsehserien_text(html: str) -> str:
+    """A text of one of the site's pages as a browser shows it: '&amp;' is '&', a space single."""
+    from html import unescape
+    return ' '.join(unescape(html).replace('\u200b', '').split())
+
+
 def _fernsehserien_series_name(page_title: str) -> str:
     """The series' name in a page's title, without what the site puts behind it:
     "Tagesschau (1952) Staffel 2 Episodenguide" -> "Tagesschau (1952)".
     A name alone comes back as it is."""
-    from html import unescape
-    title = ' '.join(unescape(page_title).replace('\u200b', '').split())
+    title = _fernsehserien_text(page_title)
     m = re.match(r'(.+?)(?:\s*[:–-]\s*|\s+)'
                  r'(?:Sendetermine\b'
                  r'|(?:(?:Staffel \d+|(?:bisher )?\d+ Folgen?|\d{4}(?:/\d{4})?)\s+)?Episodenguide\b)', title)
@@ -37168,21 +37173,22 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
 
                     # German title (itemprop="name")
                     m_title = re.search(r'itemprop="name">([^<]*)<', section)
-                    title = m_title.group(1).strip() if m_title else ''
+                    title = _fernsehserien_text(m_title.group(1)) if m_title else ''
 
                     # Original title (in parentheses after originaltitel class)
                     m_orig = re.search(r'episode-output-originaltitel[^>]*>\(([^)]+)\)', section)
-                    original_title = m_orig.group(1).strip() if m_orig else ''
+                    original_title = _fernsehserien_text(m_orig.group(1)) if m_orig else ''
 
                     # Air dates: <ea-angabe data-sort="0-YYYY-MM-DD">...<ea-angabe-sender>SENDER
                     # sort prefix 0 = local (German), 1 = original
-                    dates: list[tuple[str, str, str, str]] = re.findall(
+                    found: list[tuple[str, str, str, str]] = re.findall(
                         r'<ea-angabe data-sort="(\d+)-(\d{4}-\d{2}-\d{2})">'
                         r'<ea-angabe-titel>([^<]*)</ea-angabe-titel>\s*'
                         r'<ea-angabe-datum>[^<]*</ea-angabe-datum>\s*'
                         r'<ea-angabe-sender>([^<]*)</ea-angabe-sender>',
                         section
                     )
+                    dates = [(sort, day, what, _fernsehserien_text(sender)) for sort, day, what, sender in found]
                     date_local, sender_local = _first_day(dates, '0')
                     date_original, sender_original = _first_day(dates, '1')
                     date = date_local or date_original

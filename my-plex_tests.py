@@ -8700,6 +8700,16 @@ class TestFernsehserienGuide(unittest.TestCase):
             'S16E05': ('2020-11-20', '', 'ORF 1'), 'S16E09': ('2020-12-18', None, None)})
         self.assertEqual(rows['S16E02']['title'], 'As it was')
 
+    def test_what_the_page_writes_as_an_entity_is_read_as_its_character(self):
+        """The real case: --renumber --fix was about to name a film 'S03E175 Axel
+        Schulz &amp; Henry Maske ...', and 1385 titles of ten lists held such text."""
+        page = self._episode(1, 175, ('2017-08-11', 'Deutsche TV-Premiere', 'RTL &amp; ORF')).replace(
+            'Folge 175</span></a>', 'Axel Schulz &amp; Henry&nbsp;Maske </span></a>'
+                                    '<span class="episode-output-originaltitel">(Salt &#38; Pepper)</span>')
+        rows = self._read({'staffel-1/7': page}, [])
+        self.assertEqual([(row['title'], row.get('original_title'), row.get('sender_local')) for row in rows.values()],
+                         [('Axel Schulz & Henry Maske', 'Salt & Pepper', 'RTL & ORF')])
+
     def test_a_guide_with_no_season_between_the_first_and_the_14th_is_read_whole(self):
         """The real case: 1 episode of 430, as two seasons without a page ended the
         reading.  Its links name the seasons, and the address the site sends on to."""
