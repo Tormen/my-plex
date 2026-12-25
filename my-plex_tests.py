@@ -6414,7 +6414,7 @@ class TestSortNew(unittest.TestCase):
         self.assertIn('move_to_trash(', body, 'stale artifacts must be TRASHED, never rm')
         self.assertNotIn('rm -r', body, 'consolidation must never rm recursively')
         self.assertIn('rmdir', body, 'emptied wrapper goes via non-recursive rmdir')
-        self.assertIn('_update_cache_filepath(', body, 'per-file cache update required')
+        self.assertIn('keeping.move(', body, 'what was watched of a file must go with it')
         self.assertIn('update_and_save_cache(build_media_cache_dict())', body)
         self.assertIn("_write_resolve_log('sort_new_season_wrappers'", body)
         self.assertIn('episodes.tsv', body, 'stale fake-series TSVs must be handled')
@@ -16635,7 +16635,7 @@ class TestFilepathIndexIsAList(unittest.TestCase):
 class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
     """--renumber --fix and --rename on real files, before a stand-in for Plex that keeps what was watched as Plex
     does: under the item's guid, and an item is an episode NUMBER of the series.  The user, 2026-12-25: 'The vu
-    status needs to be untouched by this !!'; 1,816 files were to be renumbered, and v57 lost it for each."""
+    status needs to be untouched by this !!'; 1,814 files were to be renumbered, and v57 lost it for each."""
 
     State = tuple[int, int, int]        # times watched, resume position, when last
 
@@ -16646,8 +16646,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
         self.show = os.path.join(self.root, 'library1', 'Show')
-        self.season = os.path.join(self.show, 's26')
-        os.makedirs(self.season)
+        self.season = self.show
         self.watched: dict[str, TestARenumberedFileKeepsWhatWasWatched.State] = {}      # guid -> state
         self.item_at: dict[tuple[int, int], int] = {}                                   # number -> rating key
         self.plex_number: dict[str, tuple[int, int]] = {}           # a name without a number -> the one Plex gave it
@@ -16694,16 +16693,16 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
         """The scan, and the cache read anew: an item per number that a file has, the one there was when there was one."""
         media = self.mp.PLEX_Media
         files: dict[tuple[int, int], list[str]] = {}
-        for name in sorted(os.listdir(self.season)):
-            if name.endswith('.mkv'):
-                stated = self.mp._episode_in_name(name)
-                for number in stated[1].numbers() if stated else [self.plex_number[name]]:
-                    files.setdefault(number, []).append(os.path.join(self.season, name))
+        for path in sorted(glob.glob(os.path.join(glob.escape(self.show), '**', '*.mkv'), recursive=True)):
+            stated = self.mp._episode_in_name(os.path.basename(path))
+            for number in stated[1].numbers() if stated else [self.plex_number[os.path.basename(path)]]:
+                files.setdefault(number, []).append(path)
         self.item_at = {number: self.item_at.get(number) or 100 + len(self.watched) + 50 * len(media.OBJ_BY_ID) + i
                         for i, number in enumerate(files)}
         for index in (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_SERIES_EPISODES):
             index.clear()
         media.OBJ_BY_ID['Series:5'] = {'type': 'Series', 'id': 5, 'title': 'Show', 'library': 'library1', 'file': self.show}
+        media.OBJ_BY_LIBRARY['library1'] = {'Series': ['Series:5']}
         for (season, number), paths in files.items():
             rk = self.item_at[season, number]
             count, _offset, last = self.watched.get(f'local://{rk}', (0, 0, 0))
@@ -16721,8 +16720,10 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                     media.OBJ_BY_ID[key]['multi_episode_siblings'] = list(keys)
 
     # ---- the series
-    def _have(self, guide: Mapping[tuple[int, int], str], files: Mapping[str, 'State']) -> None:
-        """The series with GUIDE, the day of each number, and FILES, the state of each file's item."""
+    def _have(self, guide: Mapping[tuple[int, int], str], files: Mapping[str, 'State'], folder: str = 's26') -> None:
+        """The series with GUIDE, the day of each number, and FILES in its FOLDER, the state of each file's item."""
+        self.season = os.path.join(self.show, folder)
+        os.makedirs(self.season, exist_ok=True)
         with open(os.path.join(self.show, 'episodes.tsv'), 'w', encoding='utf-8') as f:
             f.write('# source: tvdb\n# series_title: Show\nseason\tepisode\tdate\ttitle\n' + ''.join(
                 f'{season}\t{number}\t{day}\tPilot\n' for (season, number), day in guide.items()))
@@ -16796,6 +16797,49 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                 said = self._run(self._renumber)
                 self.assertEqual(self._found(), {'S26E19 - 2025-02-17 b.mkv': ('S26E18 - 2025-02-17 b.mkv', [both]),
                                                  'S26E18 - 2025-02-17 a.mkv': ('S26E18 - 2025-02-17 a.mkv', [both])}, said)
+
+    def _sort_new(self, redo: bool) -> None:
+        from unittest import mock
+
+        def the_list(_title: str, _folder: str, tsv: str, *_of_the_series: object) -> object:
+            return self.mp.read_episodes_tsv(tsv)
+        with mock.patch.multiple(
+                self.mp, _load_sort_new_episodes=the_list, _sort_new_movies=mock.Mock(return_value=(0, 0, 0)),
+                _owe_scan=mock.Mock(), _ssh_args=mock.Mock(return_value=['/bin/sh', '-c']),
+                SORT_NEW_SCAN_LOCATIONS=['.', ',new'], _SORT_NEW_LOCATIONS_COMPILED=None):
+            self.assertEqual(self.mp._sort_new(mock.MagicMock(redo=redo, yes=True, force=False), False, 'Series:5'), 0)
+
+    def test_sort_new_redo_moves_every_file_with_its_own_state(self):
+        """It takes the number out of the name in one move and gives the new one in a second."""
+        states = {'S26E10 - 2025-01-10 a.mkv': self.NEVER, 'S26E11 - 2025-01-11 b.mkv': self.TWICE,
+                  'S26E12 - 2025-01-12 c.mkv': self.HALF}
+        self._have({**self.SHIFTED, (27, 1): '2025-01-12', (26, 13): ''}, states)
+        with open(os.path.join(self.show, 'episodes.tsv'), encoding='utf-8') as f:
+            rows = [line for line in f if '\t13\t' not in line]
+        with open(os.path.join(self.show, 'episodes.tsv'), 'w', encoding='utf-8') as f:
+            f.writelines(rows)
+        said = self._run(lambda: self._sort_new(redo=True))
+        new = ('S26E11 - 2025-01-10 a.mkv', 'S26E12 - 2025-01-11 b.mkv', 'S27E01 - 2025-01-12 c.mkv')
+        self.assertEqual(self._found(), {old: (name, [state]) for (old, state), name in zip(states.items(), new)}, said)
+
+    def test_a_new_recording_watched_before_it_is_sorted_stays_watched(self):
+        name = 'Show_25.01.11_20-15_ard_45_TVOON.mkv'
+        for state in (self.TWICE, self.HALF, self.NEVER):
+            with self.subTest(state=state):
+                self.setUp()
+                self.plex_number = {name: (26, 3)}
+                self._have(self.SHIFTED, {name: state}, folder=',new')
+                said = self._run(lambda: self._sort_new(redo=False))
+                (new, states), = self._found().values()
+                self.assertEqual((new[:6], states), ('S26E12', [state]), said)
+
+    def test_a_file_that_can_not_be_moved_leaves_no_state_behind(self):
+        name = 'S26E10 - 2025-01-10 a.mkv'
+        self._have(self.SHIFTED, {name: self.TWICE})
+        path = os.path.join(self.season, name)
+        moves = self.mp.MovesThatKeepStates()
+        self._run(lambda: self.assertFalse(moves.move(path, path + '.new', lambda: False)))
+        self.assertEqual(self._found(), {name: (name, [self.TWICE])})
 
     def test_what_was_watched_since_the_move_is_kept(self):
         """Plex was slow: the file waited for its state, and the user watched the episode meanwhile."""

@@ -6639,6 +6639,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    ~/.my-plex/logs/sort_new_season_wrappers_<TS>.json.")
             print("  - On non-dry runs, triggers a Plex scan + cache refresh automatically.")
             print()
+            print("WHAT WAS WATCHED of a file that Plex lists already goes with it, in every phase, and")
+            print("so do its rating, labels and playlists.  Without Plex such a file is not moved.")
+            print()
             print("WHAT IS SCANNED — SORT_NEW_SCAN_LOCATIONS:")
             print()
             print("  --sort-new visits every library and, inside each library, scans the")
@@ -31344,21 +31347,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # One file can be two episodes, or be in two libraries.
         owners = [key for key in dict.fromkeys([*PLEX_Media.OBJ_BY_FILEPATH.get(old_path, []), entry['key']])
                   if key in PLEX_Media.OBJ_BY_ID]
-        state_files: list[str] = []
-        if not same_item:
-            known = {owner_key: known_of(PLEX_Media.OBJ_BY_ID[owner_key]) for owner_key in owners}
-            nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
-            watched_most = max(known.values(), default=nothing, key=lambda snapshot: tuple(
-                int(snapshot.get(name) or 0) for name in ('viewCount', 'viewOffset', 'lastViewedAt')))
-            for owner_key, snapshot in known.items():       # each episode of a double file gets the file's
-                obj = PLEX_Media.OBJ_BY_ID[owner_key]
-                library = obj.get('library', '')
-                snapshot.update({name: watched_most.get(name) for name in ('viewCount', 'viewOffset', 'lastViewedAt')})
-                state = _state_before_move(obj, library, old_path, library, snapshot)
-                state.update(status='moved', new_filepath=new_path)
-                if state['type'] == 'Episode':      # the date of the number it had
-                    state['snapshot']['originallyAvailableAt'] = None
-                state_files.append(_move_state_write(state))
+        state_files = [] if same_item else _keep_what_plex_knows(owners, old_path, new_path, known_of)
         # Never clobber: the plan checked the cache, the rename checks the
         # disk -- where a change of case only finds the file itself.
         if os.path.dirname(old_path) == os.path.dirname(new_path):
@@ -42019,6 +42008,75 @@ def _state_before_move(obj: ScopeRecord, old_library: str, old_filepath: str, de
     }
 
 
+def _keep_what_plex_knows(owners: Iterable[str], old_path: str, new_path: str,
+                          known_of: Callable[[ScopeRecord], dict[str, Any]]) -> list[str]:
+    """Write a state file for each of OWNERS, the cache keys of the items of the
+    file OLD_PATH that is about to become NEW_PATH in its library: KNOWN_OF(item)
+    is what Plex knows of it.  Returns them, for _give_back_moved_states(), or
+    to be removed when the file does not move after all."""
+    known = {key: known_of(PLEX_Media.OBJ_BY_ID[key]) for key in owners}
+    nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
+    watched_most = max(known.values(), default=nothing, key=lambda snapshot: tuple(
+        int(snapshot.get(name) or 0) for name in ('viewCount', 'viewOffset', 'lastViewedAt')))
+    state_files: list[str] = []
+    for key, snapshot in known.items():     # each episode of a double file gets the file's
+        obj = PLEX_Media.OBJ_BY_ID[key]
+        library = obj.get('library', '')
+        snapshot.update({name: watched_most.get(name) for name in ('viewCount', 'viewOffset', 'lastViewedAt')})
+        state = _state_before_move(obj, library, old_path, library, snapshot)
+        state.update(status='moved', new_filepath=new_path)
+        if state['type'] == 'Episode':      # the date of the number it had
+            state['snapshot']['originallyAvailableAt'] = None
+        state_files.append(_move_state_write(state))
+    return state_files
+
+
+class MovesThatKeepStates:
+    """The moves of one --sort-new run: a file that Plex lists becomes a new item
+    where it goes, and what was watched of it is kept until the scan has found
+    it there -- _give_back_moved_states() gives it back."""
+
+    def __init__(self) -> None:
+        self._playlists: dict[int, list[str]] | None = None     # read with the first file that needs it
+        self._states_at: dict[str, list[str]] = {}  # a file moved in this run -> its state files
+        self._left: set[str] = set()                # the other files of the items that lost one in this run
+
+    def move(self, old_path: str, new_path: str, carry_out: Callable[[], bool]) -> bool:
+        """CARRY_OUT the move of OLD_PATH to NEW_PATH; whether it moved.
+
+        A moved file takes its items out of the cache, and with them what was
+        watched of another file of theirs: that one is left to the next run.
+        Without Plex a file that it lists is not moved: the run ends there."""
+        if old_path in self._left:
+            print(f"  ⚠ {os.path.basename(old_path)} stays for the next run: another file of its episode moved in this one")
+            return False
+        state_files = self._states_at.get(old_path)
+        owners: list[str] = []
+        if state_files is None:
+            owners = [key for key in PLEX_Media.OBJ_BY_FILEPATH.get(old_path) or [] if key in PLEX_Media.OBJ_BY_ID]
+            state_files = self._keep(owners, old_path, new_path) if owners else []
+        if not carry_out():
+            for state_file in state_files if owners else ():
+                os.remove(state_file)
+            return False
+        self._states_at.pop(old_path, None)
+        self._states_at[new_path] = state_files
+        for state_file in state_files if not owners else ():       # moved before in this run: it is elsewhere now
+            if state := _move_state_read(state_file):
+                state['new_filepath'] = new_path
+                _move_state_write(state)
+        for key in owners:
+            self._left.update(set(_get_all_filepaths(PLEX_Media.OBJ_BY_ID[key])) - {old_path})
+            PLEX_Media._drop_from_cache(key)
+        return True
+
+    def _keep(self, owners: list[str], old_path: str, new_path: str) -> list[str]:
+        plex = ensure_plex_api(required=True)
+        playlists = self._playlists = _build_playlist_membership_map(plex) if self._playlists is None else self._playlists
+        return _keep_what_plex_knows(owners, old_path, new_path,
+                                     lambda obj: _snapshot_plex_item_state(plex, obj, playlists))
+
+
 def _state_in_words(snapshot: Mapping[str, Any]) -> str:
     """What a snapshot holds that a user gave the item: 'labels=2, watched=1x'; '' = nothing."""
     parts = [f"{name}={len(snapshot[name])}" for name in ('labels', 'collections', 'playlists') if snapshot.get(name)]
@@ -43711,7 +43769,8 @@ def _season_token_match(name: str) -> tuple[str, int] | None:
 
 
 def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, MediaRecord | CollectionRecord, str]],
-                                          dry_run: bool = False, yes: bool = False) -> tuple[set[str], int]:
+                                          dry_run: bool = False, yes: bool = False,
+                                          moves_of_run: MovesThatKeepStates | None = None) -> tuple[set[str], int]:
     """--sort-new phase 0: consolidate season-token release wrappers.
 
     A release wrapper is a SERIES directory whose basename carries a
@@ -43846,6 +43905,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
             print("  Skipped — no wrappers consolidated.")
             return set(), 0
 
+    keeping = moves_of_run or MovesThatKeepStates()
     sidecar = load_disk_map_sidecar()
     consolidated_keys: set[str] = set()
     log_entries: list[dict[str, str | None]] = []
@@ -43877,16 +43937,8 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
         wrapper_failed = 0
         _owe_scan(library_name)
         for src_path, dest_path in moves:
-            if _move_one(src_path, dest_path):
+            if keeping.move(src_path, dest_path, functools.partial(_move_one, src_path, dest_path)):
                 moved_total += 1
-                # Per-file cache + sidecar integrity (layered wrappers strip
-                # the sNN component, so a plain prefix rewrite cannot cover this).
-                for owner_key in PLEX_Media.OBJ_BY_FILEPATH.get(src_path, []):
-                    owner_obj = PLEX_Media.OBJ_BY_ID.get(owner_key)
-                    if owner_obj is not None:
-                        _update_cache_filepath(owner_obj, src_path, dest_path)
-                if src_path in PLEX_Media.OBJ_BY_FILEPATH:
-                    PLEX_Media.OBJ_BY_FILEPATH[dest_path] = PLEX_Media.OBJ_BY_FILEPATH.pop(src_path)
                 if src_path in sidecar:
                     sidecar[dest_path] = sidecar.pop(src_path)
                 status = 'moved'
@@ -44268,25 +44320,26 @@ def _trigger_plex_scan_and_refresh_cache(affected_libs: set[str]) -> None:
     print("Cache refreshed; ready for next command.")
 
 
+def _libraries_of_waiting_states() -> list[str]:
+    """The library of each state file that is still to be given back."""
+    folder = _move_state_dir()
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    states = [_move_state_read(os.path.join(folder, name)) for name in names if name.endswith('.json')]
+    return [st.get('dest_library') or '' for st in states if st and st.get('status') == 'moved']
+
+
 def _give_back_moved_states(affected_libs: set[str]) -> None:
     """Have Plex scan AFFECTED_LIBS, and each library a state file still waits
     for, then give the items of moved files what those files hold.  What can
     not be given back now stays for the next run."""
-    def waiting() -> list[str]:
-        """The library of each state file that is still to be given back."""
-        folder = _move_state_dir()
-        names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
-        states = [_move_state_read(os.path.join(folder, name)) for name in names if name.endswith('.json')]
-        return [st.get('dest_library') or '' for st in states if st and st.get('status') == 'moved']
-
-    libs = (affected_libs | set(waiting())) - {''}
+    libs = (affected_libs | set(_libraries_of_waiting_states())) - {''}
     if not libs:
         return
     _trigger_plex_scan_and_refresh_cache(libs)
     plex = ensure_plex_api(required=False)
     restored, failed = _replay_pending_move_state(plex) if plex is not None else (0, 0)
     print(f"  WATCHED STATE, labels, ratings: given back to {restored} item(s), {failed} failed")
-    if left := len(waiting()):
+    if left := len(_libraries_of_waiting_states()):
         print(f"WARNING: {left} moved file(s) are not in Plex yet -- the next --naming --resolve or --revert,"
               f" --renumber --fix, --rename, --sort-new or --mv-to gives them their watched state back", file=sys.stderr)
 
@@ -44378,13 +44431,18 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
     # <library_root>/<series>/s<NN>/.  Consolidated series leave the
     # per-series sort loop — their directories are gone.
     affected_libs: set[str] = set()
+    keeping = MovesThatKeepStates()
 
     def moves_a_file_in(library: str) -> None:
         affected_libs.add(library)
         _owe_scan(library)
 
+    def move_on_server(old_path: str, new_path: str, over_placeholder: bool = False) -> bool:
+        return keeping.move(old_path, new_path, lambda: my_plex_file_operation(
+            'MOVE', old_path, PLEX_DB_REMOTE_HOST, dest_path=new_path, over_placeholder=over_placeholder)[0])
+
     _consolidated, moves_failed = _sort_new_consolidate_season_wrappers(
-        all_series_list, dry_run=dry_run, yes=bool(safe_getattr(args, 'yes', False)))
+        all_series_list, dry_run=dry_run, yes=bool(safe_getattr(args, 'yes', False)), moves_of_run=keeping)
     if _consolidated:
         if not dry_run:
             for _k, _d, _lib in all_series_list:
@@ -44464,8 +44522,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                 for src, dst, parent in unsort_planned:
                     # Where the root is a 'touch' location, the file's own placeholder is at dst.
                     moves_a_file_in(library_name)
-                    success, _ = my_plex_file_operation('MOVE', src, remote_host, dest_path=dst, over_placeholder=True)
-                    if not success:
+                    if not move_on_server(src, dst, over_placeholder=True):
                         print(f"  ✗ FAILED: {src}")
                         moves_failed += 1
                         continue
@@ -44598,8 +44655,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                 return False
             dst_server = os.path.join(target_dir_server, new_name)
             moves_a_file_in(library_name)
-            success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
-            if not success:
+            if not move_on_server(src_server, dst_server):
                 _nonfatal_err("00210", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
             src_dir = os.path.dirname(src_server)
@@ -45075,8 +45131,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                             if f != fn and my_plex_file_operation('CHECK', dst_server, remote_host)[0]:
                                 stays.append(f"{src_server} -- {dst_server} is there already")
                                 continue
-                            success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
-                            if success:
+                            if move_on_server(src_server, dst_server):
                                 moved_paths.append((src_server, f == fn))  # (src, is_main_video)
                             else:
                                 not_moved.append(f)
@@ -45143,8 +45198,11 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
     else:
         print("\nNothing to sort.")
 
-    if not dry_run:  # with no affected library too: an earlier run's owed scan
-        _trigger_plex_scan_and_refresh_cache(affected_libs)
+    if not dry_run:
+        if _libraries_of_waiting_states():
+            _give_back_moved_states(affected_libs)
+        else:       # with no affected library too: an earlier run's owed scan
+            _trigger_plex_scan_and_refresh_cache(affected_libs)
 
     # v2.24: after series sorting, also run MOVIE routing if the user has
     # SORT_NEW_MOVIE_ROUTES configured (default empty → no-op).
