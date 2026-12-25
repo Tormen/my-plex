@@ -6595,6 +6595,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex --unsorted --fix [--dry-run] [--force]          (equivalent)")
             print("       my-plex [SCOPE] --unsorted --fix [--dry-run] [--force]  (equivalent)")
             print()
+            print("SCOPE is a library, or one series: its cache key, its title or its original title;")
+            print("letter case, umlauts ('ae' for 'ä'), punctuation, a '[...]' and a year at the end")
+            print("make no difference.  A name that fits no series, or several, is an error.")
+            print()
             print("PHASE 0 — SEASON-TOKEN WRAPPER CONSOLIDATION (v3):")
             print()
             print("  Release wrappers carrying a season token in the DIRECTORY name")
@@ -37860,10 +37864,11 @@ def _plain_series_name(name: str) -> tuple[str, int | None]:
         name = bare
 
 
-def _series_named(name: str) -> tuple[str, MediaRecord]:
-    """The one series of the library whose cache key, title or original title is NAME;
-    letter case, umlauts ('ae' for 'ä'), punctuation, a '[...]' and a year at
-    the end make no difference -- the year only picks between two that fit."""
+def _series_named(name: str, asked_by: str) -> tuple[str, MediaRecord, str]:
+    """The one series, with its library, whose cache key, title or original title is
+    NAME; letter case, umlauts ('ae' for 'ä'), punctuation, a '[...]' and a year at
+    the end make no difference -- the year only picks between two that fit.
+    ASKED_BY is the option whose error it is when none fits, or several do."""
     def alike(title: str) -> str:
         plain = _plain_series_name(title)[0]
         return _fernsehserien_slug(plain).replace('-', '') or plain.casefold()
@@ -37875,14 +37880,14 @@ def _series_named(name: str) -> tuple[str, MediaRecord]:
     if len(fits) > 1 and year:
         fits = [fit for fit in fits if fit[1].get('year') == year] or fits
     if not fits:
-        err("00168", f"--get-episode-infos: no series of the library is called '{name}'\n"
+        err("00168", f"{asked_by}: no series of the library is called '{name}'\n"
                      "  Its title or original title in Plex is what counts; my-plex --update-cache"
                      " reads a series new in Plex.")
     if len(fits) > 1:
         both = '\n'.join(f"  {key}: [{library}] {record.get('title')} ({record.get('year') or 'no year'})"
                          for key, record, library in fits)
-        err("00169", f"--get-episode-infos: '{name}' fits {len(fits)} series:\n{both}")
-    return fits[0][0], fits[0][1]
+        err("00169", f"{asked_by}: '{name}' fits {len(fits)} series:\n{both}")
+    return fits[0]
 
 
 def _parse_episode_span(text: str) -> EpisodeSpan | None:
@@ -37935,7 +37940,7 @@ def cmd_get_episode_infos(name: str, request_text: str) -> None:
     Writes nothing and asks no website; what it cannot read is an error,
     printed before any line of the reply."""
     requests = _parse_episode_requests(request_text)
-    series_key, series = _series_named(name)
+    series_key, series, _library = _series_named(name, '--get-episode-infos')
     in_plex = series.get('file') or ''
     series_dir = get_local_path(in_plex)
     if not in_plex or not os.path.isdir(series_dir):
@@ -44156,7 +44161,8 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     (files in the series root, not in season subdirs, without S##E## prefix).
     Matches file dates to episodes.tsv, renames with S##E## prefix, moves to season dir.
 
-    If target is a library name, only process that library.
+    If target is a library name, only process that library; else it is one
+    series, found as --get-episode-infos finds it, and none is an error.
 
     --redo flag (read off args): un-sort first (strip SORT_NEW_SXXEYY_REGEX
     from filenames, move back to series root), then sort fresh.  Requires
@@ -44171,10 +44177,10 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
         return
 
     all_series_list = get_all_series_in_series_libraries()
-    if target:
-        # target can be a library name, a series cache key (e.g. "Series:12345"), or a series title
-        all_series_list = [(k, d, lib) for k, d, lib in all_series_list
-                 if lib == target or k == target or d.get('title', '').lower() == target.lower()]
+    if target in PLEX_Library.OBJ_DICT:
+        all_series_list = [(k, d, lib) for k, d, lib in all_series_list if lib == target]
+    elif target:
+        all_series_list = [_series_named(target, '--sort-new')]
     if not all_series_list and not target:
         print("No series found in series-type libraries.")
         # Fall through to movie section below
@@ -48229,14 +48235,15 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         return
 
     # Handle --unsorted [SCOPE]: list series with episodes in series dir without season subdirs
-    unsorted_val = safe_getattr(cmd_args, 'unsorted', None)
+    unsorted_val: VariadicArg = safe_getattr(cmd_args, 'unsorted', None)
     if unsorted_val is not None:
         fix_mode = safe_getattr(cmd_args, 'fix', False)
         if fix_mode:
             # --unsorted --fix = sort unsorted recordings into season directories
             dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
-            target = None if unsorted_val is True else unsorted_val
-            cmd_sort_new(args, dry_run=dry_run, target=target)
+            scopes = unsorted_val if isinstance(unsorted_val, list) else [] if isinstance(unsorted_val, bool) else [unsorted_val]
+            for target in scopes or [None]:
+                cmd_sort_new(args, dry_run=dry_run, target=target)
             return
         media_type = safe_getattr(cmd_args, 'type', None) or safe_getattr(args, 'type', None)
         obj_keys, library_name, scope = resolve_scope_to_keys(unsorted_val, media_type=media_type)

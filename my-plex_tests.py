@@ -6696,6 +6696,32 @@ class TestGetEpisodeInfos(unittest.TestCase):
             f'# end \t{len(rows) + 3}\t{self.ODD_NAME}'])
         self.assertIn('310/03: ambiguous: the list has S15E01-E02 on 2013-08-26', r.stderr)
 
+    def test_sort_new_finds_the_series_the_same_way(self):
+        """The real case: my-plex '<title in other words>' --sort-new --dry-run said
+        'Nothing to sort.' and ended with 0, though --get-episode-infos finds the
+        show under that name -- and so it did for any misspelt one."""
+        waiting = 'serie_17.01.23_20-15_ard_90.mkv'
+        os.makedirs(os.path.join(self.series, ',new'))
+        self._write(f',new/{waiting}', 'video')
+        with open(self.conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [',new']\n")
+
+        def sort(*command: str) -> 'subprocess.CompletedProcess[str]':
+            before = self._state()
+            r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, *command, '--dry-run'],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT, env=_fake_ssh_env(), cwd=self.dir)
+            self.assertEqual(self._state(), before)
+            return r
+        for command in (('emission groesse', '--sort-new'), ('Émission Größe [de] (2020)', '--sort-new'),
+                        ('Series:10', '--sort-new'), ('--unsorted', 'emission groesse', '--fix')):
+            with self.subTest(command):
+                r = sort(*command)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f'2017-01-23 -> S18E41: {waiting}', r.stdout)
+        r = sort('emission grosse', '--sort-new')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called 'emission grosse'", r.stderr)
+
     def test_a_series_is_found_by_any_way_of_writing_its_title(self):
         """And nothing asked is no error: the episodes alone."""
         for name in ('emission groesse', 'Émission Größe [de] (2020)', 'Series:10'):
