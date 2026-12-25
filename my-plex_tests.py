@@ -6437,20 +6437,6 @@ class TestSortNew(unittest.TestCase):
         self.assertIn("Shortcut for: --unsorted --fix", src,
                        "--sort-new must print shortcut message")
 
-    def test_sort_new_in_media_argparser(self):
-        """--sort-new must be in PLEX_Media argparser."""
-        import re
-        src = self._read_script()
-        match = re.search(r"TYPE_STR = 'media'.*?argparser\.add_argument\('--sort-new'", src, re.DOTALL)
-        self.assertIsNotNone(match, "Must define --sort-new in media argparser")
-
-    def test_sort_new_in_library_argparser(self):
-        """--sort-new must be in PLEX_Library argparser."""
-        import re
-        src = self._read_script()
-        match = re.search(r"class PLEX_Library.*?argparser\.add_argument\('--sort-new'", src, re.DOTALL)
-        self.assertIsNotNone(match, "Must define --sort-new in library argparser")
-
     def test_sort_new_help_mentions_unsorted_fix(self):
         """--help sort-new must mention --unsorted --fix equivalence."""
         result = subprocess.run(
@@ -6721,6 +6707,40 @@ class TestGetEpisodeInfos(unittest.TestCase):
         r = sort('emission grosse', '--sort-new')
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called 'emission grosse'", r.stderr)
+
+    def test_sort_new_ends_with_1_when_a_file_could_not_be_moved(self):
+        """Two films wait, the season folder of the second can not be written:
+        the first is sorted, the second is named and stays, exit status 1 --
+        it was 0.  Offline, so the library is owed the scan of the first.
+
+        No --dry-run: without it the show's name in other words got as far as
+        ERROR 00234, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
+        waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
+        os.makedirs(waiting)
+        for name in (fits, stuck):
+            self._write(f',new/{name}', name)
+        with open(self.conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [',new']\n")
+        ssh = os.path.join(self.dir, 'bin', 'ssh')      # what is meant for the server, a shell here does
+        os.makedirs(os.path.dirname(ssh))
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/dash\nfor command; do :; done\nexec /bin/sh -c "$command"\n')
+        os.chmod(ssh, 0o755)
+        os.chmod(season, 0o555)
+        self.addCleanup(os.chmod, season, 0o755)
+        env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
+        env[_main_module().TEST_HOME_ENV] = self.dir
+        for command in (['--sort-new'], ['--unsorted', '--fix']):
+            with self.subTest(command):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, 'emission groesse', *command],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
+                self.assertRegex(r.stderr, rf'ERROR 00210 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+        self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
+        with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
+            self.assertEqual(f.read(), 'library_fr\n')
 
     def test_a_series_is_found_by_any_way_of_writing_its_title(self):
         """And nothing asked is no error: the episodes alone."""
@@ -9003,8 +9023,8 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
              mock.patch.object(self.mp, 'scrape_episodes',
                                return_value=({'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'}, tsv_eps)) as scrape_mock, \
-             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
-             mock.patch.object(self.mp, '_sort_new_movies'), \
+             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=(set(), 0)), \
+             mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), \
              mock.patch.object(self.mp, '_write_resolve_log'), \
              contextlib.redirect_stdout(buf):
             cmd_sort_new(args, dry_run=True, target='Series:3295')
@@ -9036,8 +9056,8 @@ class TestSortNewDatePrecedence(unittest.TestCase):
             args = mock.MagicMock(redo=False, yes=False, force=False)
             with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
                  mock.patch.object(self.mp, 'scrape_episodes', return_value=(meta, fresh_78)) as scrape_mock, \
-                 mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
-                 mock.patch.object(self.mp, '_sort_new_movies'), \
+                 mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=(set(), 0)), \
+                 mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), \
                  mock.patch.object(self.mp, '_write_resolve_log'), \
                  contextlib.redirect_stdout(buf):
                 cmd_sort_new(args, dry_run=True, target='Series:3295')
@@ -9088,8 +9108,8 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
              mock.patch.object(self.mp, 'scrape_episodes',
                                return_value=({'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'}, fresh_78)), \
-             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
-             mock.patch.object(self.mp, '_sort_new_movies'), \
+             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=(set(), 0)), \
+             mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), \
              mock.patch.object(self.mp, '_write_resolve_log'), \
              contextlib.redirect_stdout(out_buf), \
              contextlib.redirect_stderr(err_buf):
@@ -9120,11 +9140,14 @@ class TestSortNewDatePrecedence(unittest.TestCase):
             mock_plex.library.section.return_value = mock_sec
             buf = io.StringIO()
             args = mock.MagicMock(redo=False, yes=False, force=False)
-            with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
+            owed_dir = tempfile.mkdtemp()       # no run finds what the one before is owed
+            self.addCleanup(shutil.rmtree, owed_dir, True)
+            with mock.patch.object(self.mp, '_owed_scans_path', return_value=os.path.join(owed_dir, 'owed-scans')), \
+                 mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
                  mock.patch.object(self.mp, 'scrape_episodes',
                                    return_value=({'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'}, fresh_78)), \
-                 mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
-                 mock.patch.object(self.mp, '_sort_new_movies'), \
+                 mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=(set(), 0)), \
+                 mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), \
                  mock.patch.object(self.mp, '_write_resolve_log'), \
                  mock.patch.object(self.mp, 'my_plex_file_operation', return_value=(True, [])), \
                  mock.patch.object(self.mp.subprocess, 'run',
@@ -9191,9 +9214,11 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         stack.enter_context(mock.patch.object(self.mp.time, 'sleep'))
         return stack
 
-    def _sort_new_run(self, files: list[str], plex: Any, owed_file: str) -> tuple[str, str]:
+    def _sort_new_run(self, files: list[str], plex: Any, owed_file: str,
+                      operation: Callable[..., object] | None = None) -> tuple[str, str]:
         """One non-dry '--sort-new Series:3295' over FILES, Plex being PLEX
-        (None: every connect closed unanswered), the owed scans in OWED_FILE."""
+        (None: every connect closed unanswered), the owed scans in OWED_FILE;
+        each file operation succeeds, or is what OPERATION makes of it."""
         from unittest import mock
         fresh_78 = [{'season': 0, 'episode': 78, 'date': '2026-09-23', 'title': 'Folge 78'}]
         self._setup_sort_new_fixture(fresh_78, files)
@@ -9204,10 +9229,10 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         with mock.patch.object(self.mp, 'is_episodes_tsv_stale', return_value=False), \
              mock.patch.object(self.mp, 'scrape_episodes',
                                return_value=({'source': 'fernsehserien.de', 'slug': 'test-show', 'series_id': '23209'}, fresh_78)), \
-             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=set()), \
-             mock.patch.object(self.mp, '_sort_new_movies'), \
+             mock.patch.object(self.mp, '_sort_new_consolidate_season_wrappers', return_value=(set(), 0)), \
+             mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), \
              mock.patch.object(self.mp, '_write_resolve_log'), \
-             mock.patch.object(self.mp, 'my_plex_file_operation', return_value=(True, [])), \
+             mock.patch.object(self.mp, 'my_plex_file_operation', side_effect=operation, return_value=(True, [])), \
              mock.patch.object(self.mp.subprocess, 'run',
                                return_value=mock.MagicMock(returncode=0, stdout='', stderr='')), \
              self._plex_as(plex, owed_file), \
@@ -9249,11 +9274,40 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         plex.library.section.return_value = sec
         out2, err2 = self._sort_new_run([fn_skip], plex, owed_file)
         self.assertIn('Triggering Plex scan + waiting for 1 affected library: lib6', out2)
-        self.assertIn('owed a scan by an earlier run, whose trigger failed: lib6', out2)
+        self.assertIn('owed a scan, files were moved there without one: lib6', out2)
         plex.library.section.assert_called_once_with('lib6')
         sec.update.assert_called_once_with()
         self.assertIn('lib6: scan completed', out2)
         self.assertNotIn('owed a Plex scan', err2)
+        with open(owed_file) as f:
+            self.assertEqual(f.read(), '')
+
+    def test_a_run_killed_after_its_first_move_leaves_the_scan_to_the_next(self):
+        """The debt was written only when a trigger had failed: of a run ended
+        between a move and the scan Plex never heard, nor did any later run."""
+        from unittest import mock
+        owed_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, owed_dir, True)
+        owed_file = os.path.join(owed_dir, 'owed-scans')
+
+        class Killed(BaseException):
+            """The run ends here: nothing after the move is reached."""
+
+        def operation(name: str, *_a: object, **_k: object) -> object:
+            if name == 'MOVE':
+                raise Killed
+            files: list[str] = []
+            return True, files
+        with self.assertRaises(Killed):
+            self._sort_new_run(['Show__Folge_78_26.09.23_20-15_zdf_90_TVOON_DE.HQ.mp4'], None, owed_file, operation)
+        with open(owed_file) as f:
+            self.assertEqual(f.read(), 'lib6\n')
+        sec = mock.MagicMock()
+        plex = mock.MagicMock()
+        plex.library.section.return_value = sec
+        out, _err = self._sort_new_run(['Show__Folge_99_26.11.01_20-15_zdf_90_TVOON_DE.HQ.mp4'], plex, owed_file)
+        self.assertIn('owed a scan, files were moved there without one: lib6', out)
+        sec.update.assert_called_once_with()
         with open(owed_file) as f:
             self.assertEqual(f.read(), '')
 
@@ -9298,7 +9352,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
         plex = mock.MagicMock()
         plex.library.section.return_value = sec
         out2, err2 = self._sort_new_run(['Show__Folge_99_26.11.01_20-15_zdf_90_TVOON_DE.HQ.mp4'], plex, owed_file)
-        self.assertIn('owed a scan by an earlier run, whose trigger failed: lib6', out2)
+        self.assertIn('owed a scan, files were moved there without one: lib6', out2)
         plex.library.section.assert_called_once_with('lib6')
         sec.update.assert_called_once_with()
         self.assertNotIn('owed a Plex scan', err2)
@@ -9317,7 +9371,7 @@ class TestSortNewDatePrecedence(unittest.TestCase):
                 f.write(name)
         self.mp.OFFLINE = True
         buf = io.StringIO()
-        with mock.patch.object(self.mp, '_sort_new_movies'), mock.patch.object(self.mp, '_write_resolve_log'), \
+        with mock.patch.object(self.mp, '_sort_new_movies', return_value=(0, 0, 0)), mock.patch.object(self.mp, '_write_resolve_log'), \
              mock.patch.object(self.mp, '_ssh_args', return_value=['/bin/sh', '-c']), \
              contextlib.redirect_stdout(buf):
             cmd_sort_new(mock.MagicMock(redo=False, yes=False, force=False), dry_run=dry_run, target='Series:3295')
@@ -16192,7 +16246,7 @@ class TestRenameList(unittest.TestCase):
         return path
 
     def _run(self, *rows: tuple[str, str, str], **flags: bool) -> tuple[int, str]:
-        """`--naming --rename-list` with ROWS: its result, or the exit status, and what it printed."""
+        """`--naming --rename-list` with ROWS: its result, or the exit status below 0, and what it printed."""
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             try:
@@ -16234,6 +16288,22 @@ class TestRenameList(unittest.TestCase):
         self.assertEqual(self._tree(), before, out.getvalue())
         self.assertEqual(self.view_states[1][1], 4)
         self.assertNotIn('naming_original', str(self.mp.load_disk_map_sidecar()))
+
+    def test_a_rename_that_failed_ends_the_run_with_1_the_other_done(self):
+        """The real case: the FAILED line was printed, and the run ended with 0:
+        a program that reads the exit status took every file for renamed."""
+        locked = 'Show/s17/S17E01 - x.mkv'
+        self._file(1, self.OLD)
+        self._file(2, 'Show/s26/S26E415 - x.mkv')
+        folder = os.path.join(self.library, 'Show/s17')
+        os.makedirs(folder)
+        os.chmod(folder, 0o555)
+        self.addCleanup(os.chmod, folder, 0o755)
+        status, said = self._run((self.OLD, self.NEW, ''), ('Show/s26/S26E415 - x.mkv', locked, ''), resolve=True)
+        self.assertEqual(status, -1, said)
+        self.assertEqual(self._tree(), [self.NEW, 'Show/s26/S26E415 - x.mkv'], said)
+        self.assertRegex(said, r'✗ FAILED  : \S+/S26E415 - x\.mkv')
+        self.assertEqual(self.scans, [{'library1'}], said)
 
     def test_the_first_old_name_is_kept_over_two_moves(self):
         self._file(1, self.OLD)
@@ -16327,7 +16397,7 @@ class TestRenameList(unittest.TestCase):
             from unittest import mock
             stack.enter_context(mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache'))
             applied, said = self._run((self.OLD, self.NEW, ''), resolve=True)
-        self.assertEqual((applied, self._tree()), (0, before), said)
+        self.assertEqual((applied, self._tree()), (-1, before), said)
         self.assertEqual(os.listdir(os.path.join(self.root, 'state')), [])
         self.assertIn('Episode:1', self.mp.PLEX_Media.OBJ_BY_ID)
 
@@ -16717,7 +16787,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
 
     def _naming_resolve(self, root: str, rules: dict[str, dict[str, str]]) -> tuple[int, str]:
         """`--naming --resolve --yes` with RULES on the real files of
-        ROOT/library1: how many it renamed, and what it printed."""
+        ROOT/library1: how many it renamed, or its exit status below 0, and
+        what it printed."""
         from unittest import mock
         mp = self.mp
         said = io.StringIO()
@@ -16731,7 +16802,10 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              mock.patch.object(mp, 'build_media_cache_dict'), \
              mock.patch.object(mp, '_write_resolve_log', return_value=None), \
              contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
+            try:
+                applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
+            except SystemExit as e:
+                applied = -int(e.code or 0)
         return applied, said.getvalue()
 
     def test_a_naming_run_that_dies_has_saved_the_old_name_of_each_rename_done(self):
@@ -16788,7 +16862,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 self._movie(root, 1, 'Film', 'library1', before)
                 self._write(os.path.join(library, os.path.dirname(there)), (os.path.basename(there),))
                 applied, said = self._naming_resolve(root, {rule: {'template': '{{TITLE}}'}})
-                self.assertEqual(applied, 0, said)
+                self.assertEqual(applied, -1, said)
                 self.assertEqual(self._tree(library), sorted((before, there)))
                 self.assertIn('already, both stay as they are', said)
                 self.assertIn('FAILED    : 1', said)
@@ -17716,7 +17790,7 @@ class TestFilepathIndexReaders(unittest.TestCase):
     def _quiet_saves(self):
         from unittest import mock
         stack = contextlib.ExitStack()
-        for name in ('save_disk_map_sidecar', 'update_and_save_cache', 'build_media_cache_dict'):
+        for name in ('save_disk_map_sidecar', 'update_and_save_cache', 'build_media_cache_dict', '_owe_scan'):
             stack.enter_context(mock.patch.object(self.mp, name))
         stack.enter_context(mock.patch.object(self.mp, '_write_resolve_log', return_value=None))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -17795,9 +17869,10 @@ class TestSortNewSeasonWrapper(unittest.TestCase):
              mock.patch.object(self.mp, 'save_disk_map_sidecar'), \
              mock.patch.object(self.mp, 'update_and_save_cache'), \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
+             mock.patch.object(self.mp, '_owe_scan'), \
              mock.patch.object(self.mp, '_write_resolve_log', return_value=None), \
              contextlib.redirect_stdout(io.StringIO()):
-            done = self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
+            done, _failed = self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
         self.assertEqual(done, {'Series:10'})
         self.assertTrue(os.path.exists(os.path.join(root, 'Show', 's01', 'Show.e01.mkv')))
         self.assertFalse(os.path.exists(wrapper))
@@ -17823,9 +17898,10 @@ class TestSortNewSeasonWrapper(unittest.TestCase):
              mock.patch.object(self.mp, 'save_disk_map_sidecar'), \
              mock.patch.object(self.mp, 'update_and_save_cache'), \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
+             mock.patch.object(self.mp, '_owe_scan'), \
              mock.patch.object(self.mp, '_write_resolve_log', return_value=None), \
              contextlib.redirect_stdout(out):
-            done = self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
+            done, _failed = self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
         self.assertTrue(os.path.exists(os.path.join(wrapper, 'Sample')), out.getvalue())
         self.assertIn(f'NOT EMPTY: {wrapper}', out.getvalue())
         self.assertNotIn('wrapper removed', out.getvalue())
@@ -25273,13 +25349,17 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         def nothing(*_a: object, **_k: object) -> None:
             return None
 
+        def no_routes(*_a: object, **_k: object) -> tuple[int, int, int]:
+            return 0, 0, 0
+
         stand_ins: list[tuple[object, str, object]] = [
             (self.mp, '_ssh_args', ssh_args),
             (self.mp, 'PLEX_DB_REMOTE_HOST', ''),
             (self.mp, '_write_resolve_log', nothing),
             (self.mp, 'update_and_save_cache', nothing),
+            (self.mp, '_owe_scan', nothing),
             (self.mp, '_trigger_plex_scan_and_refresh_cache', nothing),
-            (self.mp, '_sort_new_movies', nothing),
+            (self.mp, '_sort_new_movies', no_routes),
             (self.mp, 'SORT_NEW_SCAN_LOCATIONS', ['.']),
             (self.mp, '_SORT_NEW_LOCATIONS_COMPILED', None),
             (self.mp, 'CACHE', {'library_stats': {'locations': {'library1': [self.lib]}}}),

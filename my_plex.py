@@ -5846,7 +5846,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Renames go through the shared machinery: sidecar files (.nfo/.srt)")
             print("  follow automatically, the cache is updated in-process (no")
             print("  --update-cache needed afterwards), and a JSON log is written to")
-            print("  ~/.my-plex/logs/naming_<TS>.json.")
+            print("  ~/.my-plex/logs/naming_<TS>.json.  Exit status: 1 when a rename failed;")
+            print("  the others are done.")
             print()
             print("EXAMPLE NAMING_RULES (CONF):")
             print("  NAMING_RULES = {")
@@ -6707,7 +6708,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  refreshes the cache for each affected library (unless --offline).")
             print("  A library whose scan cannot be triggered (Plex unreachable) is owed")
             print("  one: a WARNING names it, ~/.my-plex/owed-scans keeps it, and the next")
-            print("  non-dry --sort-new triggers it, with files to sort or without.")
+            print("  non-dry --sort-new triggers it, with files to sort or without.  So it")
+            print("  is when a run is stopped between its first move and the scan.")
+            print()
+            print("  Exit status: 1 when a file could not be moved; the others are sorted.")
             print()
             print("  episodes.tsv is auto-updated from the episode data source (see")
             print("  EPISODE-DATA-SOURCE column in --list-libraries) if older than 24 hours,")
@@ -25743,7 +25747,6 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
     argparser.add_argument('--rename', action='store_true', help="Rename episode files according to EPISODE_NAME_PATTERN (config). Series libraries only. Use --help rename for details.")
     argparser.add_argument('--unmatched', action='store_true', help="List items not matched by Plex metadata agent. Use --help unmatched for details.")
     argparser.add_argument('--unsorted', action='store_true', help="List series with episodes directly in series dir (no season subdirs). With --fix: sort into season dirs. Use --help unsorted for details.")
-    argparser.add_argument('--sort-new', action='store_true', help="Sort unsorted recordings into season directories (shortcut for --unsorted --fix). Use --help sort-new for details.")
     argparser.add_argument('--mismatched', action='store_true', dest='mismatched', help="List Plex mismatches: title vs directory + multi-version grouping. Use --help mismatched for details.")
     argparser.add_argument('--junk', action='store_true', dest='junk', help="List junk files (samples, RARBG.com promos, tiny placeholders) bundled with healthy media. Add --resolve to trash them. Use --help junk for details.")
     argparser.add_argument('--multi-movie-folder', action='store_true', help="List wrappers that host >=2 distinct Plex Movies (Plex expects one Movie per folder). Use --help multi-movie-folder for details.")
@@ -27318,22 +27321,12 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
             print(f"\n--- Unmatched Items in '{lib_name}' (not identified by any Plex metadata agent) ---")
             PLEX_Media._list_unmatched(obj_keys, lib_name)
 
-        # Handle --sort-new: shortcut for --unsorted --fix
-        if safe_getattr(obj_args, 'sort_new', False):
-            dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
-            print(">>> Shortcut for: --unsorted --fix")
-            cmd_sort_new(args, dry_run=dry_run, target=obj)
         # Handle --unsorted: list series with episodes directly in series dir (no season subdirs)
-        elif safe_getattr(obj_args, 'unsorted', False):
-            fix_mode = safe_getattr(obj_args, 'fix', False)
-            if fix_mode:
-                dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
-                cmd_sort_new(args, dry_run=dry_run, target=obj)
-            else:
-                lib_name = obj
-                lib_obj_keys = collect_library_keys(library_name=lib_name)
-                print(f"\n--- Unsorted Shows in '{lib_name}' (episodes without season directories) ---")
-                PLEX_Media._list_unsorted(lib_obj_keys, library_name=lib_name)
+        if safe_getattr(obj_args, 'unsorted', False):
+            lib_name = obj
+            lib_obj_keys = collect_library_keys(library_name=lib_name)
+            print(f"\n--- Unsorted Shows in '{lib_name}' (episodes without season directories) ---")
+            PLEX_Media._list_unsorted(lib_obj_keys, library_name=lib_name)
 
         if safe_getattr(obj_args, 'mismatched', False):
             lib_name = obj
@@ -28739,7 +28732,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     argparser.add_argument('--missing', action='store_true',          help="Show missing episodes for this series. Compares scraped episode data against Plex cache. Use --help missing for details.")
     argparser.add_argument('--source', choices=['tvdb', 'tmdb', 'fernsehserien.de'], help="Override episode data source for --missing.")
     argparser.add_argument('--unsorted', action='store_true',        help="Check if this series has episodes without season subdirs. With --fix: sort into season dirs. Use --help unsorted for details.")
-    argparser.add_argument('--sort-new', action='store_true',        help="Sort unsorted recordings into season directories (shortcut for --unsorted --fix). Use --help sort-new for details.")
     argparser.add_argument('--rename', action='store_true',          help="Rename episode files according to EPISODE_NAME_PATTERN (config). Series/Season/Episode only. Use --help rename for details.")
     argparser.add_argument('--reencode', action='store_true',         help="List reencode candidates for this item. With --mark: write on-disk [reencode] label (force-labels at series/season/file level regardless of threshold).")
     argparser.add_argument('--mark', action='store_true',             help="With --reencode: write on-disk [reencode] label to series/season/file directory. Respects --try for dry-run.")
@@ -28814,21 +28806,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if safe_getattr(obj_args, 'missing', False):
             # Resolve media object to a series — use cache, not API
             cmd_missing(obj, source_override=safe_getattr(obj_args, 'source', None))
-        if safe_getattr(obj_args, 'sort_new', False):
-            # --sort-new on per-object = shortcut for --unsorted --fix
-            dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
-            print(">>> Shortcut for: --unsorted --fix")
-            cmd_sort_new(args, dry_run=dry_run, target=obj)
-        elif safe_getattr(obj_args, 'unsorted', False):
-            fix_mode = safe_getattr(obj_args, 'fix', False)
-            if fix_mode:
-                dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
-                cmd_sort_new(args, dry_run=dry_run, target=obj)
-            else:
-                item_keys, _, _, _ = PLEX_Media._resolve_to_media_keys(obj)
-                if item_keys:
-                    print(f"\n--- Unsorted Check for '{obj}' ---")
-                    PLEX_Media._list_unsorted(item_keys)
+        if safe_getattr(obj_args, 'unsorted', False):
+            item_keys, _, _, _ = PLEX_Media._resolve_to_media_keys(obj)
+            if item_keys:
+                print(f"\n--- Unsorted Check for '{obj}' ---")
+                PLEX_Media._list_unsorted(item_keys)
         if safe_getattr(obj_args, 'rename', False):
             dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
             PLEX_Media.rename_episodes(obj, dry_run=dry_run)
@@ -31395,7 +31377,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         before.  The cache is saved and the log written once, at the end --
         also after a Ctrl-C, which ends the loop between two renames and then
         the run as interrupted.  Plex then gives the files that are new items
-        to it back what it knew of them."""
+        to it back what it knew of them.  A rename that failed ends the run
+        with 1, after all that."""
         done_word, not_done = ('reverted', 'not reverted') if revert else ('renamed', 'not applied')
         command = '--naming --revert' if revert else '--naming --resolve'
         done, failed = 0, 0
@@ -31448,6 +31431,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                                        if new_items else ''))
         if new_items:
             _give_back_moved_states({library_of_path(entry['new_path']) or '' for entry in new_items} - {''})
+        if failed:
+            sys.exit(1)
         return done
 
     @staticmethod
@@ -43708,7 +43693,7 @@ def _season_token_match(name: str) -> tuple[str, int] | None:
 
 
 def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, MediaRecord | CollectionRecord, str]],
-                                          dry_run: bool = False, yes: bool = False) -> set[str]:
+                                          dry_run: bool = False, yes: bool = False) -> tuple[set[str], int]:
     """--sort-new phase 0: consolidate season-token release wrappers.
 
     A release wrapper is a SERIES directory whose basename carries a
@@ -43738,7 +43723,8 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
     is left alone.
 
     Returns the set of consolidated series cache keys (callers exclude
-    them from the per-series sort loop — their dirs are gone).
+    them from the per-series sort loop — their dirs are gone), and how many
+    files could not be moved or trashed.
     """
     remote_host = PLEX_DB_REMOTE_HOST
 
@@ -43817,7 +43803,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
                            dest_series_dir, dest_season_dir, moves, trashes))
 
     if not candidates:
-        return set()
+        return set(), 0
 
     print(f"\n>>> --sort-new: season-token wrapper consolidation "
           f"({len(candidates)} wrapper(s) detected)")
@@ -43832,7 +43818,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
                 print(f"      TRASH {os.path.basename(src_path)}")
     if dry_run:
         print(f"  --try: would consolidate {len(candidates)} wrapper(s).  No changes applied.")
-        return set()
+        return set(), 0
     if not yes:
         try:
             consolidate_them = confirmed(f"\n  Consolidate {len(candidates)} wrapper(s)?")
@@ -43840,7 +43826,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
             wizard_stopped("00207", e, "--sort-new", f"{len(candidates)} wrapper(s) not consolidated")
         if not consolidate_them:
             print("  Skipped — no wrappers consolidated.")
-            return set()
+            return set(), 0
 
     sidecar = load_disk_map_sidecar()
     consolidated_keys: set[str] = set()
@@ -43871,6 +43857,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
 
     for series_key, library_name, wrapper_dir, dest_series_dir, dest_season_dir, moves, trashes in candidates:
         wrapper_failed = 0
+        _owe_scan(library_name)
         for src_path, dest_path in moves:
             if _move_one(src_path, dest_path):
                 moved_total += 1
@@ -43961,7 +43948,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
     })
     if log_path:
         print(f"  Log: {log_path}")
-    return consolidated_keys
+    return consolidated_keys, failed_total
 
 
 def _episode_in_name(name: str) -> tuple[str, EpisodeSpan] | None:
@@ -44070,8 +44057,9 @@ def _load_sort_new_episodes(
 
 def _owed_scans_path() -> str:
     """The libraries OWED a Plex scan, one name per line: a run moved files
-    into them and could not trigger the scan.  Plex shows those files only
-    once the library is scanned, and nothing else would start that scan."""
+    into them and was stopped before the scan, or could not trigger it.  Plex
+    shows those files only once the library is scanned, and nothing else would
+    start that scan."""
     return os.path.join(_data_home(), '.my-plex', 'owed-scans')
 
 
@@ -44081,6 +44069,14 @@ def _read_owed_scans() -> set[str]:
             return {ln.strip() for ln in f if ln.strip()}
     except FileNotFoundError:
         return set()
+
+
+def _owe_scan(library: str) -> None:
+    """LIBRARY is owed a Plex scan from now on.  Called before a file moves in
+    it, so that a run killed before its scan leaves the scan to the next one."""
+    owed = _read_owed_scans()
+    if library not in owed:
+        _write_atomically(_owed_scans_path(), ''.join(f"{name}\n" for name in sorted(owed | {library})))
 
 
 def _trigger_plex_scan_and_refresh_cache(affected_libs: set[str]) -> None:
@@ -44097,8 +44093,8 @@ def _trigger_plex_scan_and_refresh_cache(affected_libs: set[str]) -> None:
         return
     noun = 'library' if len(libs) == 1 else 'libraries'
     print(f"\nTriggering Plex scan + waiting for {len(libs)} affected {noun}: {', '.join(sorted(libs))}")
-    if owed:
-        print(f"  owed a scan by an earlier run, whose trigger failed: {', '.join(sorted(owed))}")
+    if owed - affected_libs:
+        print(f"  owed a scan, files were moved there without one: {', '.join(sorted(owed - affected_libs))}")
     plex = ensure_plex_api(required=False)
     failed: dict[str, str] = {}
     if plex is None:
@@ -44154,7 +44150,7 @@ def _give_back_moved_states(affected_libs: set[str]) -> None:
               f" --sort-new or --mv-to gives them their watched state back", file=sys.stderr)
 
 
-def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None) -> None:
+def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None) -> int:
     """Sort unsorted recordings into season directories for all series.
 
     Scans all series directories in series-type libraries for unsorted video files
@@ -44167,6 +44163,9 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     --redo flag (read off args): un-sort first (strip SORT_NEW_SXXEYY_REGEX
     from filenames, move back to series root), then sort fresh.  Requires
     an explicit target (refuses to run globally — too destructive).
+
+    Returns how many files could not be moved, the others being done: the
+    caller ends with 1 when there are any.
     """
     import os, subprocess, shlex
 
@@ -44174,7 +44173,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     if redo and not target:
         print("ERROR: --redo requires an explicit SCOPE (library, series cache key, or series title).", file=sys.stderr)
         print("       Refusing to run --redo globally — too destructive.", file=sys.stderr)
-        return
+        return 1
 
     all_series_list = get_all_series_in_series_libraries()
     if target in PLEX_Library.OBJ_DICT:
@@ -44190,7 +44189,12 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     # <library_root>/<series>/s<NN>/.  Consolidated series leave the
     # per-series sort loop — their directories are gone.
     affected_libs: set[str] = set()
-    _consolidated = _sort_new_consolidate_season_wrappers(
+
+    def moves_a_file_in(library: str) -> None:
+        affected_libs.add(library)
+        _owe_scan(library)
+
+    _consolidated, moves_failed = _sort_new_consolidate_season_wrappers(
         all_series_list, dry_run=dry_run, yes=bool(safe_getattr(args, 'yes', False)))
     if _consolidated:
         if not dry_run:
@@ -44250,12 +44254,13 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             else:
                 for src, dst, parent in unsort_planned:
                     # Where the root is a 'touch' location, the file's own placeholder is at dst.
+                    moves_a_file_in(library_name)
                     success, _ = my_plex_file_operation('MOVE', src, remote_host, dest_path=dst, over_placeholder=True)
                     if not success:
                         print(f"  ✗ FAILED: {src}")
+                        moves_failed += 1
                         continue
                     unsort_done.append((src, dst))
-                    affected_libs.add(library_name)
                     print(f"  ✓ un-sorted: {os.path.basename(src)} → root")
                     # Empty source season dir → rmdir it (non-recursive).
                     if parent != series_dir_server:
@@ -44393,6 +44398,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                 _nonfatal_err("00209", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
             dst_server = os.path.join(target_dir_server, new_name)
+            moves_a_file_in(library_name)
             success, _ = my_plex_file_operation('MOVE', src_server, remote_host, dest_path=dst_server)
             if not success:
                 _nonfatal_err("00210", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
@@ -44727,8 +44733,6 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
 
         total_sorted += sorted_count
         total_failed += failed_count
-        if not dry_run and sorted_count > 0:
-            affected_libs.add(library_name)
         series_summaries.append((series_key, library_name, series_title, len(unsorted), sorted_count, failed_count, skipped_count))
 
     # --- Movie libraries: create directories for bare video files ---
@@ -44846,6 +44850,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
                         moved_paths: list[tuple[str, bool]] = []
                         not_moved: list[str] = []
                         stays: list[str] = []   # sidecars whose name is taken in the folder
+                        moves_a_file_in(lib_name)
                         for f in all_files:
                             src_server = os.path.join(scan_dir_server, f)
                             dst_server = os.path.join(target_dir_server, f)
@@ -44890,8 +44895,6 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
 
         if lib_bare_count > 0:
             movie_summaries.append((lib_name, lib_bare_count, lib_sorted_count, lib_failed_count))
-        if not dry_run and lib_sorted_count > 0:
-            affected_libs.add(lib_name)
 
     # Skip summary when targeting a specific series (not a library)
     single_target = target and target not in PLEX_Library.OBJ_DICT
@@ -44935,7 +44938,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
     # SORT_NEW_MOVIE_ROUTES configured (default empty → no-op).
     _yes = safe_getattr(args, 'yes', False)
     _force = bool(safe_getattr(args, 'force', False))
-    _sort_new_movies(dry_run=dry_run, target=target, yes=_yes, force=_force)
+    not_routed = _sort_new_movies(dry_run=dry_run, target=target, yes=_yes, force=_force)[2]
 
     # v2.69: parity log per resolve memory rule.  --redo already writes its
     # own `sort_new_redo` log inside the redo branch; this covers the
@@ -44948,6 +44951,7 @@ def cmd_sort_new(args: object, dry_run: bool = False, target: str | None = None)
             'dry_run':  bool(dry_run),
             'target':   target,
         })
+    return moves_failed + total_failed + movie_failed + not_routed
 
 
 def _next_episode_in_dir(directory: str, season_num: int, remote_host: str | None = None) -> int:
@@ -47796,8 +47800,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         print(">>> Shortcut for: --unsorted --fix")
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         target = args.CMD_OR_PLEXOBJECT if args.CMD_OR_PLEXOBJECT else None
-        cmd_sort_new(args, dry_run=dry_run, target=target)
-        sys.exit(0)
+        sys.exit(1 if cmd_sort_new(args, dry_run=dry_run, target=target) else 0)
 
     # Helper: collapse a SCOPE arg (nargs='*' list, legacy single str, or
     # legacy `True` sentinel) into the shape every cmd_* + _get_disk_map_scope
@@ -48242,8 +48245,8 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
             # --unsorted --fix = sort unsorted recordings into season directories
             dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
             scopes = unsorted_val if isinstance(unsorted_val, list) else [] if isinstance(unsorted_val, bool) else [unsorted_val]
-            for target in scopes or [None]:
-                cmd_sort_new(args, dry_run=dry_run, target=target)
+            if sum(cmd_sort_new(args, dry_run=dry_run, target=target) for target in scopes or [None]):
+                sys.exit(1)
             return
         media_type = safe_getattr(cmd_args, 'type', None) or safe_getattr(args, 'type', None)
         obj_keys, library_name, scope = resolve_scope_to_keys(unsorted_val, media_type=media_type)
@@ -50204,7 +50207,8 @@ def main():
     _reinject_variadic('broken',                    '--broken')
     _reinject_variadic('problems',                  '--problems')
     _reinject_variadic('unmatched',                 '--unmatched')
-    _reinject_variadic('unsorted',                  '--unsorted')
+    # with --fix, cmd_sort_new finds the SCOPE, by names no PLEXOBJECT is found by
+    _reinject_variadic('unsorted',                  '--unsorted', prefer_obj_arg_when_bare=not args.fix)
     _reinject_variadic('mismatched',                '--mismatched')
     _reinject_variadic('junk',                      '--junk')
     _reinject_variadic('orphaned',                  '--orphaned')
@@ -50252,13 +50256,10 @@ def main():
         remaining_args.append('--source')
         remaining_args.append(args.source)
 
-    # Re-inject --sort-new into remaining_args
-    # Supports: bare --sort-new (global), <PLEXOBJ> --sort-new (per-object)
+    # Re-inject --sort-new into remaining_args, ahead of its SCOPE: cmd_sort_new
+    # finds that, by names no PLEXOBJECT is found by
     if safe_getattr(args, 'sort_new', False):
-        if args.CMD_OR_PLEXOBJECT is not None:
-            remaining_args.append('--sort-new')
-        else:
-            remaining_args.insert(0, '--sort-new')
+        remaining_args.insert(0, '--sort-new')
 
     # Re-inject --plex2disk into remaining_args (nargs='*' → list of tokens)
     if safe_getattr(args, 'plex2disk', None) is not None:
