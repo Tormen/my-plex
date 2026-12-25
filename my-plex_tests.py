@@ -18573,7 +18573,8 @@ class TestFilepathIndexReaders(unittest.TestCase):
         self.assertEqual(media.OBJ_BY_ID['Movie:1']['file'], '/lib/old.mkv')
         self.assertEqual(media.OBJ_BY_FILEPATH, {'/lib/old.mkv': ['Movie:1']})
 
-    def test_season_wrapper_consolidation_moves_the_episode_records(self):
+    def test_season_wrapper_consolidation_keeps_what_plex_knows_of_the_episodes(self):
+        """In its season folder the file is a new item: the old one leaves the cache, its state waits for the new."""
         from unittest import mock
         media = self.mp.PLEX_Media
         root = tempfile.mkdtemp()
@@ -18589,13 +18590,18 @@ class TestFilepathIndexReaders(unittest.TestCase):
         media.OBJ_BY_FILEPATH = {src: ['Episode:12']}
         self.mp.CACHE = {'library_stats': {'locations': {'lib6': [root]}}}
         self.mp.PLEX_DB_REMOTE_HOST = None
-        with self._quiet_saves(), \
-             mock.patch.object(self.mp, 'load_disk_map_sidecar', return_value={}):
+        states = os.path.join(root, 'states')
+        with self._quiet_saves(), mock.patch.multiple(
+                self.mp, load_disk_map_sidecar=mock.Mock(return_value={}), _MOVE_STATE_DIR=states,
+                ensure_plex_api=mock.Mock(), _build_playlist_membership_map=mock.Mock(return_value={}),
+                _snapshot_plex_item_state=mock.Mock(return_value={'viewCount': 2})):
             self.mp._sort_new_consolidate_season_wrappers([('Series:10', series, 'lib6')], yes=True)
         dest = os.path.join(root, 'Show', 's01', 'Show.e01.mkv')
         self.assertTrue(os.path.exists(dest), os.listdir(root))
-        self.assertEqual(media.OBJ_BY_ID['Episode:12']['file'], dest)
-        self.assertEqual(media.OBJ_BY_FILEPATH.get(dest), ['Episode:12'])
+        self.assertEqual((media.OBJ_BY_ID.get('Episode:12'), media.OBJ_BY_FILEPATH), (None, {}))
+        with open(os.path.join(states, '12.json'), encoding='utf-8') as f:
+            state = json.load(f)
+        self.assertEqual((state['status'], state['new_filepath'], state['snapshot']['viewCount']), ('moved', dest, 2))
 
 
 class TestSortNewSeasonWrapper(unittest.TestCase):
