@@ -15499,7 +15499,9 @@ class TestVersionAndStamp(unittest.TestCase):
     test runs a COPY of the tool -- launcher and both modules -- in a
     throwaway repo with a bare remote."""
 
-    GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+    # XDG_CONFIG_HOME: git reads a user's ~/.config/git/ignore without any config
+    # naming it, and one that ignores *.local.* left a test nothing to commit
+    GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'XDG_CONFIG_HOME': os.devnull,
                'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
                'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
 
