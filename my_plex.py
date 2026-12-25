@@ -6653,7 +6653,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Series-type libraries — for each unsorted video in a scanned location:")
             print("    1. If filename contains S##E## (e.g. 'Show S01E05 - Title.mp4'):")
             print("       → use season/episode directly, move to s##/ directory.")
-            print("    2. Otherwise extract air date from filename (TVOON: YY.MM.DD_HH-MM_):")
+            print("    2. Otherwise extract air date from filename (TVOON: YY.MM.DD_HH-MM_, else")
+            print("       YYYY-MM-DD, else '19. Januar 2015'; the day in a [vu@...] mark never counts):")
             print("       → look up date in episodes.tsv → get season + episode number.")
             print("       → a date with two episodes: skipped, put the one it is in its name.")
             print("       → a date not in the list: the episode after the last one, listed or held,")
@@ -36110,6 +36111,7 @@ def _load_custom_date_extractors() -> None:
 _BUILTIN_EXTRACTORS: dict[str, Any] = {
     'TVOON': None,  # filled after function definitions below
     'ISO': None,
+    'GERMAN': None,
 }
 
 def extract_episode_date(filename: str, format_type: str = 'auto'):
@@ -36117,7 +36119,7 @@ def extract_episode_date(filename: str, format_type: str = 'auto'):
 
     Args:
         filename: basename of the video file
-        format_type: 'auto' (try all), 'TVOON', 'ISO', or any custom format name
+        format_type: 'auto' (try all), 'TVOON', 'ISO', 'GERMAN', or any custom format name
 
     Returns: datetime.date or None
 
@@ -36165,10 +36167,11 @@ def _extract_date_TVOON(filename: str):
 
 
 def _extract_date_ISO(filename: str):
-    """Extract date from YYYY-MM-DD pattern in filename."""
+    """Extract date from YYYY-MM-DD pattern in filename.  One right behind an @
+    or a letter is a mark's, as in [vu@2023-04-03]: the day the file was watched."""
     import re
     from datetime import date
-    m = re.search(r'(\d{4})-(\d{2})-(\d{2})', filename)
+    m = re.search(r'(?<![\d@A-Za-z])(\d{4})-(\d{2})-(\d{2})', filename)
     if not m:
         return None
     try:
@@ -36176,9 +36179,33 @@ def _extract_date_ISO(filename: str):
     except ValueError:
         return None
 
+
+_GERMAN_MONTHS: dict[str, int] = {
+    'januar': 1, 'jaenner': 1, 'februar': 2, 'feber': 2, 'maerz': 3, 'april': 4, 'mai': 5, 'juni': 6, 'juli': 7,
+    'august': 8, 'september': 9, 'oktober': 10, 'november': 11, 'dezember': 12}
+
+
+def _extract_date_GERMAN(filename: str):
+    """Extract a date written in German words, '19. Januar 2015', from a filename.
+    Letters of the month that changed places ('Novmeber') are read past."""
+    import re
+    import unicodedata
+    from datetime import date
+    months = {''.join(sorted(name)): number for name, number in _GERMAN_MONTHS.items()}
+    for day, word, year in re.findall(r'(?<!\d)(\d{1,2})\.[ _.]*([^\W\d_]+)[ _.]+(\d{4})(?!\d)',
+                                      unicodedata.normalize('NFC', filename)):
+        month = months.get(''.join(sorted(word.lower().replace('ä', 'ae'))))
+        if month:
+            try:
+                return date(int(year), month, int(day))
+            except ValueError:
+                return None
+    return None
+
 # Register built-in extractors
 _BUILTIN_EXTRACTORS['TVOON'] = _extract_date_TVOON
 _BUILTIN_EXTRACTORS['ISO'] = _extract_date_ISO
+_BUILTIN_EXTRACTORS['GERMAN'] = _extract_date_GERMAN
 
 
 # ---------------------------------------------------------------------------

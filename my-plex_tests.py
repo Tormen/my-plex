@@ -6227,6 +6227,36 @@ class TestDateExtraction(unittest.TestCase):
         d = extract_episode_date('show_2025-03-10_something.mkv')
         self.assertEqual(d, date(2025, 3, 10))
 
+    def test_the_day_a_file_was_watched_is_no_broadcast_day(self):
+        """The real case: --get-episode-infos listed three recordings under the
+        day of their [vu@...] mark."""
+        for name, day in (('Quiz Night S2015E05 - Folge vom 19. Januar 2015 [vu@2023-04-03].avi', '2015-01-19'),
+                          ('Quiz Night S2015E07 - Folge vom 26. Januar 2015 [vu@2023-04-03].avi', '2015-01-26'),
+                          ('Quiz Night S2015E09 - Folge vom 2. Februar 2015 [vu@2024-12-07].avi', '2015-02-02'),
+                          ('Quiz Night S01E02 [vu@2023-04-03].avi', None),
+                          ('Quiz Night S01E02 [vu2022-07-23].avi', None),
+                          ('Quiz Night S01E02 [VU@2023-04-03] 2015-03-10.avi', '2015-03-10'),
+                          ('Quiz_Night_2020-03-19_15-05 [2020-03-19] [15h05] [vu@2021-01-02].avi', '2020-03-19'),
+                          ('2022-05-26 Quiz Night.mkv', '2022-05-26')):
+            with self.subTest(name):
+                self.assertEqual(str(extract_episode_date(name) or '') or None, day)
+
+    def test_a_day_in_german_words(self):
+        """36 real files said their broadcast day in words and were listed without one."""
+        for name, day in (('Quiz Night S2016E01 - Folge von 4. Januar 2016.avi', '2016-01-04'),
+                          ('Quiz Night S2015E38 - Folge vom 9. Novmeber 2015 [Quiz].avi', '2015-11-09'),
+                          ('Quiz Night - Doppelfolge vom 26. Maerz 2018.avi', '2018-03-26'),
+                          ('Quiz Night - Folge vom 5. März 2018.avi', '2018-03-05'),
+                          ('Quiz Night - Folge vom 5. Ma\u0308rz 2018.avi', '2018-03-05'),     # as macOS may store it
+                          ('Quiz_Night_vom_7._Jänner_2019.avi', '2019-01-07'),
+                          ('Quiz Night vom 20. August 2019 [2019-08-21].avi', '2019-08-21'),   # digits come first
+                          ('Quiz Night - Die 1000. Folge 2023.avi', None),
+                          ('Quiz Night - Folge 12 August 2015.avi', None),                     # 12 is the episode
+                          ('Quiz Night vom 31. Juni 2015.avi', None),
+                          ('Quiz Night vom 119. Juni 2015.avi', None)):
+            with self.subTest(name):
+                self.assertEqual(str(extract_episode_date(name) or '') or None, day)
+
     def test_no_date(self):
         """Filename without recognizable date pattern."""
         d = extract_episode_date('random_show_episode.avi')
