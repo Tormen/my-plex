@@ -4308,7 +4308,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
     global GLOBAL_CMD_PARSER, FORCE_CACHE_UPDATE
     if DBG: print( f"{DBGPFX}len(sys.argv)={len(sys.argv)}." )
     # Don't show help if --update-cache, --verify-cache, or --info is provided (allow standalone commands)
-    has_standalone_cmd = FORCE_CACHE_UPDATE or args.verify_cache or safe_getattr(args, 'get_episode_infos', None) is not None or safe_getattr(args, 'info', None) is not None or safe_getattr(args, 'missing', None) is not None or safe_getattr(args, 'unmatched', None) is not None or safe_getattr(args, 'unsorted', None) is not None or safe_getattr(args, 'mismatched', None) is not None or safe_getattr(args, 'junk', None) is not None or safe_getattr(args, 'naming', None) is not None or safe_getattr(args, 'episode_numbering_issues', None) is not None or safe_getattr(args, 'reencode', None) is not None or safe_getattr(args, 'renumber', None) is not None or safe_getattr(args, 'broken', None) is not None or safe_getattr(args, 'problems', None) is not None or safe_getattr(args, 'sort_new', False) or safe_getattr(args, 'rename', None) is not None or safe_getattr(args, 'plex2disk', None) is not None or safe_getattr(args, 'disk2plex', None) is not None or safe_getattr(args, 'plex_disk_sync', None) is not None or safe_getattr(args, 'sync', None) is not None or safe_getattr(args, 'map_to_filename', None) is not None or safe_getattr(args, 'map_from_filename', None) is not None or safe_getattr(args, 'remux', None) is not None or safe_getattr(args, 'mv', None) is not None or safe_getattr(args, 'unrecognized', None) is not None or safe_getattr(args, 'multi_movie_folder', None) is not None or safe_getattr(args, 'misplaced', None) is not None or safe_getattr(args, 'uncollected', None) is not None or safe_getattr(args, 'renumber_title_mismatch', None) is not None or safe_getattr(args, 'library_language_mismatch', None) is not None or safe_getattr(args, 'bad_structure', None) is not None or any(safe_getattr(args, _pf.lstrip('-').replace('-', '_'), False) for _pf in PIPELINES)
+    has_standalone_cmd = FORCE_CACHE_UPDATE or args.verify_cache or safe_getattr(args, 'get_episode_infos', None) is not None or safe_getattr(args, 'info', None) is not None or safe_getattr(args, 'missing', None) is not None or safe_getattr(args, 'unmatched', None) is not None or safe_getattr(args, 'unsorted', None) is not None or safe_getattr(args, 'mismatched', None) is not None or safe_getattr(args, 'junk', None) is not None or safe_getattr(args, 'orphaned', None) is not None or safe_getattr(args, 'naming', None) is not None or safe_getattr(args, 'episode_numbering_issues', None) is not None or safe_getattr(args, 'reencode', None) is not None or safe_getattr(args, 'renumber', None) is not None or safe_getattr(args, 'broken', None) is not None or safe_getattr(args, 'problems', None) is not None or safe_getattr(args, 'sort_new', False) or safe_getattr(args, 'rename', None) is not None or safe_getattr(args, 'plex2disk', None) is not None or safe_getattr(args, 'disk2plex', None) is not None or safe_getattr(args, 'plex_disk_sync', None) is not None or safe_getattr(args, 'sync', None) is not None or safe_getattr(args, 'map_to_filename', None) is not None or safe_getattr(args, 'map_from_filename', None) is not None or safe_getattr(args, 'remux', None) is not None or safe_getattr(args, 'mv', None) is not None or safe_getattr(args, 'unrecognized', None) is not None or safe_getattr(args, 'multi_movie_folder', None) is not None or safe_getattr(args, 'misplaced', None) is not None or safe_getattr(args, 'uncollected', None) is not None or safe_getattr(args, 'renumber_title_mismatch', None) is not None or safe_getattr(args, 'library_language_mismatch', None) is not None or safe_getattr(args, 'bad_structure', None) is not None or any(safe_getattr(args, _pf.lstrip('-').replace('-', '_'), False) for _pf in PIPELINES)
     # If argparse consumed a --flag=value as --help's nargs='?' value (e.g. --list=watched=no
     # from filter token normalization), reset to 'default' and put it back in remaining_args
     if args.help and args.help not in (None, 'default') and '=' in args.help and args.help.startswith('--'):
@@ -49189,12 +49189,12 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
 
         # The SCOPE: the object named before the flags (`Movie:123 --list`,
         # `Movie:123 --no-audio-language`: no media parser takes them, so they
-        # land here). The `--list=EXPR` the argv normalisation wrote is no
-        # scope: argparse leaves an option holding a space positional
-        # (`genre:romance sort:rating`), and filter_expr already carries it.
+        # land here). A `--list=EXPR`, typed or written by the argv
+        # normalisation, is no scope: argparse leaves an option holding a space
+        # positional (`genre:romance sort:rating`), and filter_expr carries it.
         _scope_arg: list[str] | str | None = safe_getattr(args, 'CMD_OR_PLEXOBJECT', None)
         scope = [t for t in ([_scope_arg] if isinstance(_scope_arg, str) else list(_scope_arg or []))
-                 if not t.startswith('--list=')]
+                 if not t.startswith(('--list=', '--filter='))]
 
         # Special cases that need the full PLEX_Media.list() engine
         needs_full_list = duplicates_only or broken_only or resolve_mode or no_audio_language or excess_versions
@@ -49820,7 +49820,7 @@ def main():
         # v2.0 (Phase E): listing / problem-detection commands also variadic
         '--broken', '--unmatched', '--unsorted',
         '--mismatched',
-        '--junk',
+        '--junk', '--orphaned',
         '--naming',
         '--multi-movie-folder',
         '--misplaced', '--wrong-library',
@@ -50835,6 +50835,12 @@ def main():
         if DBG: print(f"{DBGPFX}--scan: SCAN_LIBRARIES={SCAN_LIBRARIES}")
 
     main_print_help(args, remaining_args, main_parser)
+
+    # `--list A B`: the words are one --list=EXPR by now.  A bare --list beside it
+    # says nothing more, but the next parser, reading it last, would take it for
+    # the value -- and list the whole library.
+    if any(_a.startswith(('--list=', '--filter=')) for _a in remaining_args):
+        remaining_args = [_a for _a in remaining_args if _a not in ('--list', '--filter')]
 
     # Re-inject the v2.0 (Phase E) variadic listing/problem commands.
     # All follow the same nargs='*' pattern: flag → optional list of SCOPE tokens.

@@ -120,3 +120,10 @@ phase_argv	TestPipelines.test_cleanup_yes_removes_the_empty_folder_unasked	runs 
 phase_argv	TestPipelines.test_a_previewed_pipeline_writes_no_file_name_no_cache_and_resolves_nothing	runs a pipeline as typed
 main	TestPipelines.test_a_previewed_pipeline_writes_no_file_name_no_cache_and_resolves_nothing	main() keeps the cache file as it is under --try
 main_print_help	TestPipelines.test_help_pipelines_names_the_phases_with_a_preview	prints --help pipelines
+main	TestGlobalListScope.test_several_words_no_item_matches_list_nothing	a bare --list beside --list=EXPR is dropped
+main	TestGlobalListScope.test_several_words_list_what_they_match_together	a bare --list beside --list=EXPR is dropped
+main	TestGlobalListScope.test_help_beside_several_words_is_the_page_of_list	--help is decided before the bare --list is dropped
+main	TestDuplicatesScope.test_several_words_keep_their_group_alone	a --list that main() writes beside --list=EXPR is dropped
+main	TestResolveNoAudioLanguage.test_several_words_scope_the_listing_and_the_resolve	a --list that main() writes beside --list=EXPR is dropped
+main	TestPipelines.test_orphaned_reads_its_scope_wherever_it_stands	main() makes the words beside --orphaned its scope
+main_print_help	TestPipelines.test_orphaned_lists_without_and_with_a_library	--orphaned alone is a command, no call for the help

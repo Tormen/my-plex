@@ -1134,6 +1134,15 @@ class TestResolveNoAudioLanguage(unittest.TestCase):
         self.assertIn('[1/1] Skipping Some Movie', out)
         self.assertNotIn('Another Movie', out)
 
+    def test_several_words_scope_the_listing_and_the_resolve(self):
+        """`--no-audio-language 'year>1990' 'year<1995'` listed all 6022 lines
+        of the unscoped command; --resolve took the same items."""
+        for more in ((), ('--resolve',)):
+            with self.subTest(more=more):
+                out = self._run_scoped('--no-audio-language', 'year>1900', 'year<2004', *more)
+                self.assertIn('Some Movie', out)
+                self.assertNotIn('Another Movie', out)
+
     def test_without_a_scope_every_item_is_listed(self):
         out = self._run_scoped('--no-audio-language')
         self.assertIn('Movie:1', out)
@@ -1176,6 +1185,30 @@ class TestGlobalListScope(unittest.TestCase):
         out = self._list('year>2004', 'year<2100')
         self.assertIn('Movie:2', out)       # 2005
         self.assertNotIn('Movie:1', out)    # 2001
+
+    def test_several_words_no_item_matches_list_nothing(self):
+        """`my-plex --list 'year>1990' 'year<1980'` printed 5436 lines, as
+        `--list` alone (ada, 2026-12-26): the bare --list stood behind the
+        filter the words became, and took its place."""
+        for words in (('year>1990', 'year<1980'), ('zzqq', 'year>1990'), ('year>1990 AND year<1980',)):
+            for args in (('--list', *words), (*words, '--list'), ('--filter', *words)):
+                with self.subTest(args=args):
+                    out = self._list(*args)
+                    self.assertIn('No items match the filter.', out)
+                    self.assertNotIn('Movie:', out)
+
+    def test_help_beside_several_words_is_the_page_of_list(self):
+        self.assertEqual(self._list('--list', 'year>1990', 'year<1980', '--help'), self._list('--help', '--list'))
+
+    def test_several_words_list_what_they_match_together(self):
+        """An empty result alone would not tell a filter that is read from one
+        that hides everything: here one of the two movies matches."""
+        for args in (('--list', 'year>2004', 'year<2100'), ('year>2004', '--list', 'year<2100'),
+                     ('--list', 'another', 'year<2100'), ('--filter=year>2004 AND year<2100',)):
+            with self.subTest(args=args):
+                out = self._list(*args)
+                self.assertIn('Movie:2', out)       # 2005
+                self.assertNotIn('Movie:1', out)    # 2001
 
     def test_without_a_scope_every_item_is_listed(self):
         out = self._list('--list')
@@ -1248,6 +1281,16 @@ class TestDuplicatesScope(unittest.TestCase):
         """unscoped, 'another movie' is walked first; stdin is empty, so the
         walk stops at the first group's prompt and exits non-zero"""
         r = self._run('Movie:1', '--duplicates', '--resolve')
+        self.assertIn('Some Movie', r.stdout, r.stdout + r.stderr)
+        self.assertNotIn('Another Movie', r.stdout)
+
+    def test_several_words_keep_their_group_alone(self):
+        """`--duplicates 'year>1990' 'year<1995'` listed every group there is
+        (1459 lines, as without words), so its --resolve offered them all."""
+        out = self._listed('--duplicates', 'year>1900', 'year<2004')
+        self.assertIn('/lib/library_de/Some Movie (2001)/', out)
+        self.assertNotIn('Another Movie', out)
+        r = self._run('--duplicates', 'year>1900', 'year<2004', '--resolve')
         self.assertIn('Some Movie', r.stdout, r.stdout + r.stderr)
         self.assertNotIn('Another Movie', r.stdout)
 
@@ -10238,6 +10281,30 @@ class TestPipelines(unittest.TestCase):
                 self.assertIn('rmdir 1 empty dir(s).  No changes applied.', r.stdout, out)
                 self.assertIn('previewed 2 of 2 phase(s), nothing written.', r.stdout, out)
                 self.assertEqual(self._on_disk(), before, out)
+
+    def test_orphaned_reads_its_scope_wherever_it_stands(self):
+        """`my-plex --orphaned zzqq` scanned every library root (ada,
+        2026-12-26): the word had become a --list filter that --orphaned never
+        reads, so its --resolve removed the orphans of the whole library."""
+        conf = self._library()
+        before = self._on_disk()
+        for words in (['--orphaned', 'zzqq'], ['zzqq', '--orphaned'], ['--orphaned', 'year>1990', 'year<1980']):
+            with self.subTest(words):
+                r = self._run(conf, *words, '--resolve', '--yes')
+                out = r.stdout + r.stderr
+                self.assertIn('ERROR 00180', out)
+                self.assertNotEqual(r.returncode, 0, out)
+                self.assertEqual(self._on_disk(), before, out)
+
+    def test_orphaned_lists_without_and_with_a_library(self):
+        """`my-plex --orphaned` and `my-plex --orphaned LIB` printed the help."""
+        conf = self._library()
+        for words in (['--orphaned'], ['--orphaned', 'library1'], ['library1', '--orphaned']):
+            with self.subTest(words):
+                r = self._run(conf, *words)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn('Gone Movie (1990)', r.stdout)
+                self.assertIn('1 empty dir(s)', r.stdout)
 
     def test_cleanup_yes_removes_the_empty_folder_unasked(self):
         """--yes reaches --orphaned too: with no terminal to ask at, the phase
