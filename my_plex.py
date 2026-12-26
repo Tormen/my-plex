@@ -615,7 +615,7 @@ _my-plex() {
         '(--mv-to --move-to)'{--mv-to,--move-to}'[Move media files (Movies/Episodes) to another Plex library. Usage: --mv-to DEST_LIB \[SCOPE...\] — first arg is destination, rest is universal scope. Default: PREVIEW. Use --yes to execute. Use --force to replace duplicates.]'
         '(--unrecognized --alien)'{--unrecognized,--alien}'[List top-level entries in each library rootpath that Plex DB does NOT index (no matching media_part). Optional LIB scope. Synonyms.]'
         '(--plex-disk-sync --sync)'{--plex-disk-sync,--sync}'[Bidirectional sync (disk2plex then plex2disk)]'
-        '--strip[With --plex2disk: strip all markers from disk]'
+        '--strip[With --plex2disk: strip tracked markers from disk (manual marks preserved)]'
         '--cleanup[Safe housekeeping pipeline (default): --junk --resolve + --orphaned --resolve. Optional SCOPE. Honours --try, --yes, --force. Define your own pipelines (incl. --clean) via PIPELINES dict in CONF.]'
         '--replace[With --plex2disk: re-canonicalise existing markers]'
         '(--map-to-filename --map-from-filename)'{--map-to-filename,--map-from-filename}'[Legacy alias for --plex2disk]'
@@ -6904,7 +6904,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex --plex2disk <MEDIA> [--dry-run]        # One item")
             print("       my-plex --plex2disk --force [--dry-run]        # Plex is authoritative")
             print("       my-plex --plex2disk --replace [--dry-run]      # Re-canonicalise markers")
-            print("       my-plex --plex2disk --strip [--dry-run]        # Strip all markers")
+            print("       my-plex --plex2disk --strip [--dry-run]        # Strip tracked markers (manual marks preserved)")
             print()
             print("  Encodes Plex metadata into filenames and directory names using")
             print("  DISK_PLEX_MAP.  Each entry's `plex2disk` template ('[{{YEAR}}]')")
@@ -6931,7 +6931,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                            [german]            → [de]")
             print("                            [vu]                → [vu@2026-03-22]")
             print("                            [WATCHED-OLD-2025]  → [vu@2025-…]")
-            print("  --strip                 Strip all markers from disk (reverse of --plex2disk)")
+            print("  --strip                 Strip tracked markers from disk, keeping manual marks (reverse of --plex2disk)")
             print()
             print("  A non-dry run that renamed something triggers a Plex scan of each")
             print("  affected library, waits for it, and refreshes the cache (unless")
@@ -6980,7 +6980,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex lib3 --plex2disk              # Map metadata for English movies")
             print("  my-plex --plex2disk --force --try          # Preview destructive sync (Plex wins)")
             print("  my-plex --plex2disk --replace --try        # Preview canonicalising rename")
-            print("  my-plex --plex2disk --strip                # Strip all markers")
+            print("  my-plex --plex2disk --strip                # Strip tracked markers (manual marks preserved)")
             print()
             print("WATCHED STATE FOR SERIES (applies to --plex2disk and --disk2plex):")
             print()
@@ -40085,17 +40085,45 @@ def cmd_plex2disk(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                 _affected_libs.add(_lib)
         _trigger_plex_scan_and_refresh_cache(_affected_libs)
 
+def _update_cache_after_strip_rename(old_path: str, new_path: str, is_dir: bool,
+                                     owners: Sequence[tuple[str, ScopeRecord]]) -> None:
+    """Update in-memory media cache structures after stripping markers from a file or directory."""
+    if is_dir:
+        _update_cache_child_paths(old_path, new_path)
+        old_base = old_path.rstrip(os.sep)
+        new_base = new_path.rstrip(os.sep)
+        old_prefix = old_base + os.sep
+        for versions in PLEX_Media.OBJ_BY_MOVIE.values():
+            for ver, fp in list(versions.items()):
+                if fp.startswith(old_prefix):
+                    versions[ver] = new_base + fp[len(old_base):]
+    for cache_key, obj in owners:
+        _unindex_filepath(old_path, cache_key)
+        _update_cache_filepath(obj, old_path, new_path)
+        _index_filepath(new_path, cache_key)
+        if not is_dir and obj.get('type') == 'Movie' and cache_key in PLEX_Media.OBJ_BY_MOVIE:
+            movie_versions = PLEX_Media.OBJ_BY_MOVIE[cache_key]
+            for ver, fp in list(movie_versions.items()):
+                if fp == old_path:
+                    movie_versions[ver] = new_path
+
 def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
                            strip_fn: Callable[[str, dict[str, Any] | None], str],
-                           dry_run: bool, is_dir: bool = False) -> tuple[int, int, int]:
-    """Strip markers from a set of paths using sidecar data.
+                           dry_run: bool, is_dir: bool = False,
+                           path_owners: Mapping[str, Sequence[tuple[str, ScopeRecord]]] | None = None,
+                           path_libs: Mapping[str, str] | None = None,
+                           renamed_libs: set[str] | None = None) -> tuple[int, int, int]:
+    """Strip tracked markers from a set of paths using sidecar data.
 
     Args:
-        sidecar: Sidecar dict (mutated)
+        sidecar: Sidecar dict (mutated only when dry_run is False)
         paths: set of paths to clean
         strip_fn: strip_our_markers or strip_markers_from_dir
         dry_run: Preview mode
         is_dir: True if processing directories
+        path_owners: Optional mapping of path -> [(cache_key, obj), ...] for cache sync
+        path_libs: Optional mapping of path -> library name
+        renamed_libs: Optional set collecting affected library names on rename
 
     Returns:
         tuple: (renamed_count, skipped_count, error_count)
@@ -40111,8 +40139,8 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
         name = os.path.basename(path)
         clean = strip_fn(name, sidecar_entry)
         if clean == name:
-            if path in sidecar:
-                del sidecar[path]
+            if not dry_run:
+                update_sidecar_entry(sidecar, path, path, {}, clean, is_dir=is_dir)
             skipped += 1
             continue
         new_path = os.path.join(os.path.dirname(path), clean)
@@ -40132,8 +40160,13 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
                 else:
                     rename_file_siblings(path, new_path, PLEX_DB_REMOTE_HOST,
                                          dry_run=False, log_prefix='  ')
-                if path in sidecar:
-                    del sidecar[path]
+                owners = path_owners.get(path, ()) if path_owners else ()
+                _update_cache_after_strip_rename(path, new_path, is_dir, owners)
+                update_sidecar_entry(sidecar, path, new_path, {}, clean, is_dir=is_dir)
+                if path_libs is not None and renamed_libs is not None:
+                    lib = path_libs.get(path)
+                    if lib:
+                        renamed_libs.add(lib)
                 if VRB:
                     print(f"  {name} → {clean}")
             else:
@@ -40142,7 +40175,7 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
     return (renamed, skipped, errors)
 
 def cmd_plex2disk_clean(target: ScopeTarget, dry_run: bool = False) -> None:
-    """Strip all disk markers from files and directories, clear sidecar entries.
+    """Strip tracked disk markers from files and directories, keeping manual marks and naming provenance.
 
     Processing order: innermost first (files → movie dirs → season dirs → series dirs)
     to prevent broken parent paths.
@@ -40175,39 +40208,73 @@ def cmd_plex2disk_clean(target: ScopeTarget, dry_run: bool = False) -> None:
     movie_dir_paths: set[str] = set()
     season_dir_paths: set[str] = set()
     series_dir_paths: set[str] = set()
+    path_owners: dict[str, list[tuple[str, ScopeRecord]]] = {}
+    path_libs: dict[str, str] = {}
 
-    for _cache_key, obj in items:
+    for cache_key, obj in items:
         obj_type = obj.get('type', '')
-        filepaths = _get_all_filepaths(obj)
-        for filepath in filepaths:
-            file_paths.add(filepath)
-            if obj_type == 'Movie':
-                movie_dir = get_movie_dir(obj)
-                if movie_dir and os.path.basename(movie_dir) != os.path.basename(filepath):
-                    movie_dir_paths.add(movie_dir)
-            if obj_type == 'Episode':
-                season_dir = get_season_dir(obj)
-                if season_dir:
-                    season_dir_paths.add(season_dir)
-                series_dir = get_series_dir(obj)
-                if series_dir:
-                    series_dir_paths.add(series_dir)
+        lib = obj.get('library', '')
+        if obj_type in ('Movie', 'Episode'):
+            for filepath in _get_all_filepaths(obj):
+                file_paths.add(filepath)
+                path_owners.setdefault(filepath, []).append((cache_key, obj))
+                if lib:
+                    path_libs[filepath] = lib
+                if obj_type == 'Movie':
+                    movie_dir = get_movie_dir(obj)
+                    if movie_dir and os.path.basename(movie_dir) != os.path.basename(filepath):
+                        movie_dir_paths.add(movie_dir)
+                        if lib:
+                            path_libs[movie_dir] = lib
+                else:
+                    season_dir = get_season_dir(obj)
+                    if season_dir:
+                        season_dir_paths.add(season_dir)
+                        if lib:
+                            path_libs[season_dir] = lib
+                    series_dir = get_series_dir(obj)
+                    if series_dir:
+                        series_dir_paths.add(series_dir)
+                        if lib:
+                            path_libs[series_dir] = lib
+        elif obj_type == 'Season':
+            for season_dir in _get_all_filepaths(obj):
+                season_dir_paths.add(season_dir)
+                path_owners.setdefault(season_dir, []).append((cache_key, obj))
+                if lib:
+                    path_libs[season_dir] = lib
+            series_dir = get_series_dir(obj)
+            if series_dir:
+                series_dir_paths.add(series_dir)
+                if lib:
+                    path_libs[series_dir] = lib
+        elif obj_type == 'Series':
+            for series_dir in _get_all_filepaths(obj):
+                series_dir_paths.add(series_dir)
+                path_owners.setdefault(series_dir, []).append((cache_key, obj))
+                if lib:
+                    path_libs[series_dir] = lib
 
+    renamed_libs: set[str] = set()
     # Process innermost first: files → movie dirs → season dirs → series dirs
-    r, s, e = _plex2disk_clean_scope(sidecar, file_paths, strip_our_markers, dry_run)
-    total_renamed += r; total_skipped += s; total_errors += e
-
-    r, s, e = _plex2disk_clean_scope(sidecar, movie_dir_paths, strip_markers_from_dir, dry_run, is_dir=True)
-    total_renamed += r; total_skipped += s; total_errors += e
-
-    r, s, e = _plex2disk_clean_scope(sidecar, season_dir_paths, strip_markers_from_dir, dry_run, is_dir=True)
-    total_renamed += r; total_skipped += s; total_errors += e
-
-    r, s, e = _plex2disk_clean_scope(sidecar, series_dir_paths, strip_markers_from_dir, dry_run, is_dir=True)
-    total_renamed += r; total_skipped += s; total_errors += e
+    for scope_paths, strip_fn, scope_is_dir in (
+        (file_paths, strip_our_markers, False),
+        (movie_dir_paths, strip_markers_from_dir, True),
+        (season_dir_paths, strip_markers_from_dir, True),
+        (series_dir_paths, strip_markers_from_dir, True),
+    ):
+        r, s, e = _plex2disk_clean_scope(
+            sidecar, scope_paths, strip_fn, dry_run, is_dir=scope_is_dir,
+            path_owners=path_owners, path_libs=path_libs, renamed_libs=renamed_libs)
+        total_renamed += r
+        total_skipped += s
+        total_errors += e
 
     if not dry_run:
         save_disk_map_sidecar(sidecar)
+        if total_renamed > 0:
+            update_and_save_cache(build_media_cache_dict())
+            _trigger_plex_scan_and_refresh_cache(renamed_libs)
 
     prefix = "Would strip" if dry_run else "Stripped"
     print(f"\n  {prefix}: {total_renamed}, unchanged: {total_skipped}, errors: {total_errors}")
@@ -50775,7 +50842,7 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--disk2plex', metavar='SCOPE', nargs='*', default=None, help="Sync disk markers back to Plex metadata. Pushes the watched state. Use --dry-run to preview.")
     GLOBAL_CMD_PARSER.add_argument('--plex-disk-sync', metavar='SCOPE', nargs='*', default=None, help="Bidirectional sync: first --disk2plex (push disk changes to Plex), then --plex2disk (write unified state back to disk). Use --dry-run to preview. Use --help plex-disk-sync for details.")
     GLOBAL_CMD_PARSER.add_argument('--sync', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden alias for --plex-disk-sync
-    GLOBAL_CMD_PARSER.add_argument('--strip', action='store_true', default=False, help="Used with --plex2disk: strip all markers from disk instead of adding them.")
+    GLOBAL_CMD_PARSER.add_argument('--strip', action='store_true', default=False, help="Used with --plex2disk: strip tracked markers from disk (leaving manual marks intact) instead of adding them.")
     # Dynamic: each PIPELINES key becomes a top-level command.
     for _pipeline_flag, _pipeline_phases in PIPELINES.items():
         _summary = ' → '.join(' '.join(p) for p in _pipeline_phases) if _pipeline_phases else '(empty)'

@@ -14616,6 +14616,214 @@ class TestSyncCommands(unittest.TestCase):
         self.assertEqual((sweep.call_count, save_cache.call_count), (1, 1))
         self.assertEqual([c.args[0] for c in save_sidecar.mock_calls], [{}])
 
+    def test_plex2disk_strip_keeps_naming_original_manual_marks_and_syncs_cache(self):
+        """--plex2disk --strip keeps naming_original/renamed_at (on rename and no-op), preserves
+        manual marks like handwritten [vu], syncs cache+Plex, and leaves --try untouched."""
+        import json
+        from unittest import mock
+        m = _main_module()
+        with tempfile.TemporaryDirectory() as d:
+            lib_dir = os.path.join(d, 'library1')
+            movie1_dir = os.path.join(lib_dir, 'Some Movie (2020)')
+            movie2_dir = os.path.join(lib_dir, 'Other Movie (2021)')
+            os.makedirs(movie1_dir)
+            os.makedirs(movie2_dir)
+            old_file = os.path.join(movie1_dir, 'Some Movie (2020) [vu] [de].mkv')
+            new_file = os.path.join(movie1_dir, 'Some Movie (2020) [vu].mkv')
+            plain_file = os.path.join(movie2_dir, 'Other Movie (2021).mkv')
+            with open(old_file, 'wb') as f:
+                f.write(b'v1')
+            with open(plain_file, 'wb') as f:
+                f.write(b'v2')
+
+            sidecar_path = os.path.join(d, 'disk_map.json')
+            initial_sidecar: dict[str, Any] = {
+                old_file: {
+                    'markers': {'AUDIO_LANG': '[de]'},
+                    'clean_name': 'Some Movie (2020).mkv',
+                    'naming_original': 'raw.some.movie.2020.mkv',
+                    'renamed_at': '2026-12-01',
+                },
+                plain_file: {
+                    'clean_name': 'Other Movie (2021).mkv',
+                    'naming_original': 'raw.other.movie.2021.mkv',
+                    'renamed_at': '2026-12-02',
+                },
+            }
+            with open(sidecar_path, 'w', encoding='utf-8') as f:
+                json.dump(initial_sidecar, f)
+
+            rec1: dict[str, Any] = {
+                'type': 'Movie', 'type_str': 'Movie', 'title': 'Some Movie', 'year': 2020,
+                'item_id': 7, 'library': 'library1', 'file': old_file, 'files': {}, 'version': 'v1'}
+            rec2: dict[str, Any] = {
+                'type': 'Movie', 'type_str': 'Movie', 'title': 'Other Movie', 'year': 2021,
+                'item_id': 8, 'library': 'library1', 'file': plain_file, 'files': {}, 'version': 'v1'}
+            records: dict[str, Any] = {'Movie:7': rec1, 'Movie:8': rec2}
+            by_filepath: dict[str, list[str]] = {old_file: ['Movie:7'], plain_file: ['Movie:8']}
+            by_movie: dict[str, dict[str, str]] = {
+                'Movie:7': {'v1': old_file}, 'Movie:8': {'v1': plain_file}}
+            by_library: dict[str, dict[str, list[str]]] = {
+                'library1': {'movie': ['Movie:7', 'Movie:8']}}
+
+            cache_file = os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'wb') as f:
+                pickle.dump({
+                    'obj_by_id': records, 'obj_by_filepath': by_filepath,
+                    'obj_by_movie': by_movie, 'obj_by_library': by_library}, f)
+            initial_cache_bytes = open(cache_file, 'rb').read()
+
+            scan_mock = mock.Mock()
+            out = io.StringIO()
+            with mock.patch.multiple(
+                    m, PLEX_DB_REMOTE_HOST=None, OFFLINE=False, READ_ONLY_MODE=False,
+                    FORCE_CACHE_UPDATE=False, VRB=False, DISK_MAP_FILE=sidecar_path,
+                    CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
+                    CACHE={'library_stats': {}}, _trigger_plex_scan_and_refresh_cache=scan_mock), \
+                    mock.patch.multiple(
+                        m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}}), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_FILEPATH=by_filepath,
+                        OBJ_BY_MOVIE=by_movie, OBJ_BY_LIBRARY=by_library,
+                        OBJ_BY_SERIES={}, OBJ_BY_SERIES_EPISODES={},
+                        OBJ_BY_SERIES_SCRAPED={}, OBJ_BY_COLLECTION={}), \
+                    contextlib.redirect_stdout(out):
+                # 1. --try must persist nothing
+                m.cmd_plex2disk_clean('library1', dry_run=True)
+                self.assertTrue(os.path.exists(old_file))
+                self.assertFalse(os.path.exists(new_file))
+                self.assertEqual(json.load(open(sidecar_path, encoding='utf-8')), initial_sidecar)
+                self.assertEqual(open(cache_file, 'rb').read(), initial_cache_bytes)
+                self.assertEqual(scan_mock.call_count, 0)
+                self.assertEqual(rec1['file'], old_file)
+
+                # 2. Live strip removes [de], keeps [vu], keeps naming keys on rename AND no-op, syncs cache+Plex
+                m.cmd_plex2disk_clean('library1', dry_run=False)
+                self.assertFalse(os.path.exists(old_file))
+                self.assertTrue(os.path.exists(new_file))
+                self.assertTrue(os.path.exists(plain_file))
+
+                sidecar_after = m.load_disk_map_sidecar()
+                self.assertNotIn(old_file, sidecar_after)
+                self.assertEqual(sidecar_after[new_file].get('naming_original'), 'raw.some.movie.2020.mkv')
+                self.assertEqual(sidecar_after[new_file].get('renamed_at'), '2026-12-01')
+                self.assertNotIn('markers', sidecar_after[new_file])
+                self.assertEqual(sidecar_after[plain_file].get('naming_original'), 'raw.other.movie.2021.mkv')
+                self.assertEqual(sidecar_after[plain_file].get('renamed_at'), '2026-12-02')
+
+                # Cache and listing helpers immediately see the new path without manual --update-cache
+                self.assertEqual(rec1['file'], new_file)
+                self.assertNotIn(old_file, by_filepath)
+                self.assertEqual(by_filepath.get(new_file), ['Movie:7'])
+                self.assertEqual(by_movie['Movie:7']['v1'], new_file)
+                saved_cache = pickle.load(open(cache_file, 'rb'))
+                self.assertEqual(saved_cache['obj_by_id']['Movie:7']['file'], new_file)
+                self.assertEqual(saved_cache['obj_by_filepath'].get(new_file), ['Movie:7'])
+                self.assertNotIn(old_file, saved_cache['obj_by_filepath'])
+                self.assertEqual(saved_cache['obj_by_movie']['Movie:7']['v1'], new_file)
+                scan_mock.assert_called_once_with({'library1'})
+
+                # --naming --revert --try still sees both originals
+                revert_out = io.StringIO()
+                with contextlib.redirect_stdout(revert_out):
+                    revert_count = m.PLEX_Media._list_naming(revert=True, dry_run=True)
+                self.assertEqual(revert_count, 2, revert_out.getvalue())
+                self.assertIn('raw.some.movie.2020.mkv', revert_out.getvalue())
+                self.assertIn('raw.other.movie.2021.mkv', revert_out.getvalue())
+
+    def test_map_from_filename_alias_series_dir_and_help_claims(self):
+        """Standalone --map-from-filename routes through cmd_plex2disk_clean, handles Series/Episode
+        dirs + naming provenance, and help/completion describe tracked markers rather than 'all markers'."""
+        import json
+        from unittest import mock
+        m = _main_module()
+
+        # Verify help / parser / completion do not promise stripping "all markers"
+        help_result = subprocess.run(
+            [sys.executable, MAIN_SCRIPT, '--help', 'plex2disk'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(help_result.returncode, 0)
+        self.assertNotIn('all markers', help_result.stdout.lower())
+        strip_action = next(a for a in m.GLOBAL_CMD_PARSER._actions if '--strip' in a.option_strings)
+        self.assertNotIn('all markers', (strip_action.help or '').lower())
+        parsed = m.GLOBAL_CMD_PARSER.parse_args(['--map-from-filename', 'library1'])
+        self.assertEqual(parsed.map_from_filename, ['library1'])
+
+        with tempfile.TemporaryDirectory() as d:
+            lib_dir = os.path.join(d, 'library1')
+            series_old = os.path.join(lib_dir, 'Series One [de]')
+            series_clean = os.path.join(lib_dir, 'Series One')
+            season_dir = os.path.join(series_old, 'Season 01')
+            ep_old = os.path.join(season_dir, 'Series One - S01E01 [de].mkv')
+            os.makedirs(season_dir)
+            with open(ep_old, 'wb') as f:
+                f.write(b'ep1')
+
+            sidecar_path = os.path.join(d, 'disk_map.json')
+            with open(sidecar_path, 'w', encoding='utf-8') as f:
+                json.dump({
+                    series_old: {
+                        'markers': {'AUDIO_LANG': '[de]'},
+                        'clean_name': 'Series One',
+                        'is_dir': True,
+                        'naming_original': 'series_one_raw',
+                        'renamed_at': '2026-12-03',
+                    },
+                    ep_old: {
+                        'markers': {'AUDIO_LANG': '[de]'},
+                        'clean_name': 'Series One - S01E01.mkv',
+                        'naming_original': 'ep1_raw.mkv',
+                        'renamed_at': '2026-12-04',
+                    },
+                }, f)
+
+            series_rec: dict[str, Any] = {
+                'type': 'Series', 'type_str': 'Series', 'title': 'Series One',
+                'item_id': 10, 'library': 'library1', 'file': series_old, 'files': {}}
+            season_rec: dict[str, Any] = {
+                'type': 'Season', 'type_str': 'Season', 'title': 'Season 01', 'S_str': 'S01',
+                'series_key': 'Series:10', 'item_id': 11, 'library': 'library1',
+                'file': season_dir, 'files': {}}
+            ep_rec: dict[str, Any] = {
+                'type': 'Episode', 'type_str': 'Episode', 'title': 'Pilot', 'S_str': 'S01',
+                'series_key': 'Series:10', 'item_id': 12, 'library': 'library1',
+                'file': ep_old, 'files': {}}
+            records: dict[str, Any] = {'Series:10': series_rec, 'Season:11': season_rec, 'Episode:12': ep_rec}
+            by_filepath: dict[str, list[str]] = {
+                series_old: ['Series:10'], season_dir: ['Season:11'], ep_old: ['Episode:12']}
+            by_library: dict[str, dict[str, list[str]]] = {
+                'library1': {'show': ['Series:10'], 'season': ['Season:11'], 'episode': ['Episode:12']}}
+            by_series: dict[str, dict[str, str]] = {'Series:10': {'S01': 'Season:11'}}
+            cache_file = os.path.join(d, 'cache.pkl')
+            scan_mock = mock.Mock()
+            out = io.StringIO()
+            with mock.patch.multiple(
+                    m, PLEX_DB_REMOTE_HOST=None, OFFLINE=False, READ_ONLY_MODE=False,
+                    FORCE_CACHE_UPDATE=False, VRB=False, DISK_MAP_FILE=sidecar_path,
+                    CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
+                    CACHE={'library_stats': {}}, _trigger_plex_scan_and_refresh_cache=scan_mock), \
+                    mock.patch.multiple(
+                        m.PLEX_Library, OBJ_DICT={'library1': {'type': 'show'}}), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_FILEPATH=by_filepath,
+                        OBJ_BY_MOVIE={}, OBJ_BY_LIBRARY=by_library,
+                        OBJ_BY_SERIES=by_series, OBJ_BY_SERIES_EPISODES={'Series:10': ['Episode:12']},
+                        OBJ_BY_SERIES_SCRAPED={}, OBJ_BY_COLLECTION={}), \
+                    mock.patch.object(m.sys, 'argv', ['my-plex', '--map-from-filename', 'library1']), \
+                    contextlib.redirect_stdout(out):
+                m.cmd_plex2disk_clean(parsed.map_from_filename, dry_run=bool(parsed.dry_run))
+
+            ep_final = os.path.join(series_clean, 'Season 01', 'Series One - S01E01.mkv')
+            self.assertTrue(os.path.exists(ep_final), os.listdir(d))
+            sidecar_after = json.load(open(sidecar_path, encoding='utf-8'))
+            self.assertEqual(sidecar_after[series_clean].get('naming_original'), 'series_one_raw')
+            self.assertTrue(sidecar_after[series_clean].get('is_dir'))
+            self.assertNotIn('markers', sidecar_after[series_clean])
+            self.assertEqual(sidecar_after[ep_final].get('naming_original'), 'ep1_raw.mkv')
+            self.assertEqual(ep_rec['file'], ep_final)
+            self.assertEqual(series_rec['file'], series_clean)
+            scan_mock.assert_called_once_with({'library1'})
+
     def test_disk2plex_watched_push_is_in_the_cache_at_once(self):
         """`some.movie.2001 [vu@2026-04-29].mkv`, unwatched in Plex: --disk2plex
         --yes marked it watched there, and cache.pkl still said viewCount 0."""
