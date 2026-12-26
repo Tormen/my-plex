@@ -7489,6 +7489,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    1. --rm trashes the specified files (or all files if no indices)")
             print("    2. --del deletes the Plex entry (and any remaining files)")
             print()
+            print("  A series or season goes with all its episodes' files, so --del takes one")
+            print("  by its id only (ID:4167), never by a title or a key.")
+            print()
             print("EXAMPLES:")
             print()
             print("  my-plex ID:4167 --rm --del     # Trash ALL files AND delete Plex entry")
@@ -25528,11 +25531,16 @@ def init_plex(args: argparse.Namespace | None = None, all: bool = True, server: 
     if (all or media):   PLEX_Media.init()   # <<< needs to be done AFTER PLEX_Library.init()
 
 
+def _is_plex_folder(item: Any) -> bool:
+    """Whether ITEM (a plexapi object) is a series or a season: it holds episodes, no file of its own."""
+    return item.type in ('show', 'season')
+
+
 def get_media_list_from_PLEX_OBJ_list( obj_list: list[MediaRecord | CollectionRecord] ) -> list[Any]:
     """ Helperf unction used by resolve_plex_media_obj() !
-        RETURNS: the plexapi item (Movie or Episode) of each record -- see retrieve_plex_item
+        RETURNS: the plexapi item (Movie, Episode, Season or Show) of each record -- see retrieve_plex_item
     """
-    mediae: list[Any] = []   # plexapi items (Movie, Episode)
+    mediae: list[Any] = []   # plexapi items (Movie, Episode, Season, Show)
     for obj in obj_list:
         media = PLEX_Media.retrieve_plex_item(obj, must_exist=True)  # pyright: ignore[reportArgumentType]  -- a collection here raises KeyError in retrieve_plex_item, as before
         assert media is not None  # must_exist=True guarantees this
@@ -28835,8 +28843,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     argparser.add_argument('--get-view-offset', action='store_true',  help="Get view offset for media.")
     argparser.add_argument('--get-user-rating', action='store_true',  help="Get user rating for media.")
     argparser.add_argument('--clear-user-rating', action='store_true',help="Clear user rating for media.")
-    argparser.add_argument('--set-unwatched', action='store_true',    help="Set media as unwatched.")
-    argparser.add_argument('--set-watched', action='store_true',    help="Set media as watched, as of now (Plex has no call that sets the watched date).")
+    argparser.add_argument('--set-unwatched', action='store_true',    help="Set media as unwatched; of a series or season, each of its episodes.")
+    argparser.add_argument('--set-watched', action='store_true',    help="Set media as watched, as of now (Plex has no call that sets the watched date); of a series or season, each episode not watched yet: the others keep their date.")
     argparser.add_argument('--set-view-offset',                       help="Set view offset for media. Example: --set-view-offset <offset_in_milliseconds>")
     argparser.add_argument('--set-user-rating',                       help="Set user rating for media. Example: --set-user-rating <rating>")
     argparser.add_argument('--missing', action='store_true',          help="Show missing episodes for this series. Compares scraped episode data against Plex cache. Use --help missing for details.")
@@ -35018,6 +35026,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def delete(media_identifier: str, library_name: str | None = None) -> None:
         # API required: deletes item from Plex via HTTP API
         # WARNING: Plex API delete ALSO removes all associated media files from disk!
+        failure: str | None = None
         try:
             plex = ensure_plex_api()
             # For ID: lookups, fetch the item directly (faster and returns the correct plexapi object)
@@ -35029,14 +35038,24 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print(f"Deleted Plex entry '{title}'.")
                 PLEX_Media._remove_from_cache_by_id(item_id)
             else:
-                for media in resolve_plex_media_obj(media_identifier, library_name):
+                items = resolve_plex_media_obj(media_identifier, library_name)
+                folders = [item for item in items if _is_plex_folder(item)]
+                if folders:   # a title can name one unmeant: nothing is deleted
+                    failure = "\n".join(
+                        f"'{folder.title}' is a {'series' if folder.type == 'show' else 'season'}: "
+                        f"Plex deletes it with all its episodes' files -- name it by its id to do so: "
+                        f"my-plex ID:{folder.ratingKey} --rm --del" for folder in folders)
+                    items = []
+                for media in items:
                     mid = getattr(media, 'ratingKey', None)
                     media.delete()
                     print(f"Deleted Plex entry '{media.title}'.")
                     if mid:
                         PLEX_Media._remove_from_cache_by_id(int(mid))
         except PLEX_ERRORS as e:
-            err("00142", f"Error deleting media: {e}")
+            failure = str(e)
+        if failure is not None:
+            err("00142", f"Error deleting media: {failure}")
 
     @staticmethod
     def _drop_from_cache(key: str) -> None:
@@ -35238,12 +35257,14 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def _media_api_action(media_identifier: str, action_fn: Callable[[Any], None], err_code: str,
-                          err_msg: str, library_name: str | None = None) -> None:
-        """Run action_fn on every plexapi object media_identifier resolves to.  Those are
-        typed Any: resolve_plex_media_obj hands back plexapi items (Movie, Episode, ...)."""
+                          err_msg: str, library_name: str | None = None, *, all_at_once: bool = False) -> None:
+        """Run action_fn on every plexapi object media_identifier resolves to, or, ALL_AT_ONCE,
+        once on the list of them.  Those are typed Any: resolve_plex_media_obj hands back
+        plexapi items (Movie, Episode, ...)."""
         try:
-            for media in resolve_plex_media_obj(media_identifier, library_name):
-                action_fn(media)
+            items = resolve_plex_media_obj(media_identifier, library_name)
+            for argument in ([items] if all_at_once else items):
+                action_fn(argument)
         except PLEX_ERRORS as e:
             err(err_code, f"{err_msg}: {e}")
 
@@ -35256,14 +35277,56 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         PLEX_Media._media_api_action(media_identifier, action, "00148", "Error fetching watched status", library_name)
 
     @staticmethod
+    def _mark_watched_state(items: Sequence[Any], watched: bool) -> None:
+        """Mark ITEMS (plexapi objects) watched, as of now, or unwatched, in Plex and in the
+        saved cache.  One movie or episode is marked whatever Plex says of it: watched once
+        more.  Of a season, a series or several items only those are marked that Plex has the
+        other way round: marking the folder itself would mark every episode of it, now, and
+        the dates of those already watched would be lost."""
+        command, state = ('--set-watched', 'watched') if watched else ('--set-unwatched', 'unwatched')
+        # A title can name an episode and its series, or one item twice.  The
+        # folders come last, so each item is told by its own line first.
+        by_id: dict[int, Any] = {int(item.ratingKey): item for item in items}
+        ordered = sorted(by_id.values(), key=_is_plex_folder)
+        n_done = 0
+        with ctrl_c_stops_between_items():
+            try:
+                for item in ordered:
+                    if stop_requested(): break
+                    if _is_plex_folder(item):
+                        episodes: list[Any] = item.episodes()
+                        done = _mark_videos_in_plex(episodes, watched)
+                        if done.stopped:
+                            print(f"Media '{item.title}': stopped, {done.marked} episode(s) marked as {state}.")
+                            break
+                        print(f"Media '{item.title}' marked as {state} "
+                              f"({done.marked} of {len(episodes)} episode(s) marked).")
+                    elif len(ordered) == 1:
+                        _mark_watched_in_plex(item, int(item.ratingKey), media_record(_cache_key_of_video(item)),
+                                              watched, None)
+                        print(f"Media '{item.title}' marked as {state}.")
+                    elif _mark_videos_in_plex([item], watched).marked:
+                        print(f"Media '{item.title}' marked as {state}.")
+                    else:
+                        print(f"Media '{item.title}' was already {state}.")
+                    n_done += 1
+            finally:
+                # Also when a call to Plex failed: what it took before is saved.
+                if ordered:
+                    finalize_disk_plex_map_uniform_fields(DISK_PLEX_MAP)
+                    update_and_save_cache(build_media_cache_dict())
+        if n_done < len(ordered):
+            ctrl_c_stopped(command, f"{n_done} of {len(ordered)} item(s) done, what is marked is in the cache")
+
+    @staticmethod
     def set_watched(media_identifier: str, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.markWatched(); print(f"Media '{media.title}' marked as watched.")
-        PLEX_Media._media_api_action(media_identifier, action, "00149", "Error setting watched status", library_name)
+        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, True)
+        PLEX_Media._media_api_action(media_identifier, action, "00149", "Error setting watched status", library_name, all_at_once=True)
 
     @staticmethod
     def set_unwatched(media_identifier: str, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.markUnwatched(); print(f"Media '{media.title}' marked as unwatched.")
-        PLEX_Media._media_api_action(media_identifier, action, "00150", "Error setting unwatched status", library_name)
+        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, False)
+        PLEX_Media._media_api_action(media_identifier, action, "00150", "Error setting unwatched status", library_name, all_at_once=True)
 
     @staticmethod
     def set_view_offset(media_identifier: str, offset: int, library_name: str | None = None) -> None:
@@ -35319,11 +35382,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return plex_labels_index
 
     @staticmethod
-    def retrieve_plex_item(obj: MediaRecord, must_exist: bool = True) -> Any:   # Any: a plexapi Movie or Episode
-        """ API REQUIRED: Returns the plexapi item (Movie or Episode) of a cache record -- the object
+    def retrieve_plex_item(obj: MediaRecord, must_exist: bool = True) -> Any:   # Any: a plexapi Movie, Episode, Season or Show
+        """ API REQUIRED: Returns the plexapi item (Movie, Episode, Season or Show) of a cache record -- the object
             write operations act on (delete, markWatched, addLabel, rate, addCollection, ...); never one
             of its Media versions, whose delete() removes that version only and which has no title.
-            Found by the record's item_id, and confirmed by its media_id and part_id.
+            Found by the record's item_id, and confirmed by its media_id and part_id; a Season or
+            Series record has neither, and is confirmed by the item's type.
             If must_exist == True: Assums that obj MUST exist in PLEX_SERVER and FAILS if we can't find it.
             Else: RETURNS None if not found! """
 
@@ -35346,14 +35410,16 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if must_exist: err("00157", f"Item with ID not found: {e}\nOBJ = {obj}")
             return None
 
-        obj_media_id = int(obj['media_id'])  # pyright: ignore[reportArgumentType]  -- None (a Series/Season record) raises TypeError: see the report
-        obj_part_id = int(obj['part_id'])  # pyright: ignore[reportArgumentType]  -- same
+        obj_media_id, obj_part_id = obj['media_id'], obj['part_id']
 
         def holds_the_part(video: Any) -> bool:   # Any: a plexapi Movie or Episode
-            return any(media.id == obj_media_id and any(part.id == obj_part_id for part in media.parts)
+            if obj_media_id is None or obj_part_id is None: return False
+            return any(media.id == int(obj_media_id) and any(part.id == int(obj_part_id) for part in media.parts)
                        for media in video.media)
 
         match library.type.lower():
+            case "show" if obj['type'] in ('Series', 'Season'):
+                if item.type == {'Series': 'show', 'Season': 'season'}[obj['type']]: return item
             case "movie":
                 if holds_the_part(item): return item
             case "show":
@@ -39925,7 +39991,7 @@ def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
         return True
     video.markWatched()
     if record is not None:
-        record['viewCount'] = max(record.get('viewCount') or 0, 1)
+        record['viewCount'] = (video.viewCount or 0) + 1   # VIDEO is as fetched: Plex counts a mark as one more view
         record['lastViewedAt'] = int(time.time())
     if not date:
         return True
@@ -39944,6 +40010,53 @@ def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
     if record is not None:
         record['lastViewedAt'] = unix_ts
     return True
+
+
+@dataclass(frozen=True)
+class MarkedVideos:
+    """What _mark_videos_in_plex did."""
+    marked: int         # the others were in that state already, or are left to their own marker
+    nearer: int         # of these, with the date of a nearer marker
+    dates_written: bool # False: a date asked for could not be written, Plex has now
+    stopped: bool       # by Ctrl-C, before the last one
+
+
+def _mark_videos_in_plex(videos: Iterable[Any], watched: bool, *, date: object = None,
+                         nearest_markers: Mapping[str, NearestMarker] | None = None,
+                         keep_cached_dates: bool = False) -> MarkedVideos:
+    """Mark the movies or episodes (VIDEOS, plexapi objects) watched, on DATE
+    (None: now), or unwatched: only those Plex has the other way round, so one
+    watched already keeps its date.  Each cache record is set to what Plex says
+    then; the caller saves the cache.
+    A video gets the date of its own marker in NEAREST_MARKERS, by cache key,
+    and is left alone when that one says the opposite.  KEEP_CACHED_DATES: a
+    record that says watched stays as it is, as its date may be one this run
+    wrote into the database behind the API's back."""
+    marked = nearer = 0
+    dates_written = True
+    for video in videos:
+        if stop_requested():
+            return MarkedVideos(marked, nearer, dates_written, stopped=True)
+        cache_key = _cache_key_of_video(video)
+        record = media_record(cache_key)
+        nearest = (nearest_markers or {}).get(cache_key)
+        if nearest is not None and bool(nearest.value) != watched:
+            continue
+        if bool(video.viewCount) != watched:
+            own_date = (nearest.extras.get('WATCHED_DATE') if nearest is not None else None) or date
+            written = _mark_watched_in_plex(video, int(video.ratingKey), record, watched, own_date)
+            dates_written = written and dates_written
+            marked += 1
+            nearer += watched and written and own_date != date
+        elif record is not None and not (keep_cached_dates and watched and record.get('viewCount')):
+            record['viewCount'] = video.viewCount or 0
+            record['lastViewedAt'] = _plex_dt_to_epoch(video.lastViewedAt) if watched else None
+    return MarkedVideos(marked, nearer, dates_written, stopped=False)
+
+
+def _cache_key_of_video(video: Any) -> str:
+    """The cache key of a movie or episode (VIDEO, a plexapi object)."""
+    return f"{'Movie' if video.type == 'movie' else 'Episode'}:{video.ratingKey}"
 
 
 def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) -> bool | None:
@@ -39978,34 +40091,14 @@ def _push_watched_dpm(obj: ScopeRecord, change: Disk2PlexChange, dry_run: bool) 
         media = ensure_plex_api().fetchItem(int(item_id))
         if obj['type'] in ('Season', 'Series'):
             episodes: list[Any] = media.episodes()
-            n_marked = n_nearer = 0
-            for episode in episodes:
-                if stop_requested():
-                    print(f"  SKIP: {title}: stopped, {n_marked} episode(s) marked")
-                    return None
-                episode_key = f"Episode:{episode.ratingKey}"
-                record = media_record(episode_key)
-                nearest = change['episode_markers'].get(episode_key)
-                if nearest is not None and bool(nearest.value) != watched:
-                    continue
-                if bool(episode.viewCount) != watched:
-                    date = (nearest.extras.get('WATCHED_DATE') if nearest is not None else None) or wd
-                    date_written = _mark_watched_in_plex(
-                        episode, int(episode.ratingKey), record, watched, date)
-                    dated = date_written and dated
-                    n_marked += 1
-                    n_nearer += watched and date_written and date != wd
-                elif record is not None and not watched:
-                    record['viewCount'] = 0
-                    record['lastViewedAt'] = None
-                elif record is not None and not record.get('viewCount'):
-                    # Watched in Plex since the cache was written.  A record
-                    # that says watched stays: its date may be one this run
-                    # wrote into the database behind the API's back.
-                    record['viewCount'] = episode.viewCount
-                    record['lastViewedAt'] = _plex_dt_to_epoch(episode.lastViewedAt)
-            nearer = f", {n_nearer} with the date of a nearer marker" if n_nearer else ''
-            counted = f" ({n_marked} of {len(episodes)} episode(s) marked{nearer})"
+            done = _mark_videos_in_plex(episodes, watched, date=wd, nearest_markers=change['episode_markers'],
+                                        keep_cached_dates=True)
+            if done.stopped:
+                print(f"  SKIP: {title}: stopped, {done.marked} episode(s) marked")
+                return None
+            dated = done.dates_written
+            nearer = f", {done.nearer} with the date of a nearer marker" if done.nearer else ''
+            counted = f" ({done.marked} of {len(episodes)} episode(s) marked{nearer})"
         else:
             dated = _mark_watched_in_plex(media, int(item_id), obj, watched, wd)
     except PLEX_ERRORS as ex:

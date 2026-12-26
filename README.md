@@ -165,7 +165,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Configurable scan behavior** — `AUTO_SCAN_PLEX_LIBRARIES_ON_UPDATE_CACHE` controls whether `--update-cache` auto-scans
 - **File operations** — trash, rename, move with automatic alternative path resolution
 - **Label management** — add/remove labels with scope support (single item, title, or entire library)
-- **Watch status** — mark watched/unwatched, set view offset
+- **Watch status** (`--set-watched`, `--set-unwatched`, `--set-view-offset`) — mark a movie or an episode; a season or series is marked as its episodes, and those already watched keep their date
 - **Playlist management** — create, modify, delete playlists
 - **Installing** (`--install`, as root) — the firewall rules my-plex needs and the ssh Host entry it connects through, and on the Plex server the nightly re-encode LaunchDaemon; see [Installing](#installing---install-as-root)
 - **Re-encoding** (`--reencode --resolve`) — encode what is labelled `[reencode]`, checked before it replaces the original, in a nightly window; see [Re-encoding](#re-encoding-what-is-labelled---reencode---resolve)
@@ -1006,7 +1006,7 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 - It does so to the episodes already watched too: their `view_count` went up by 1 and their `last_viewed_at`, months of different dates, became that one second.
 - The season's and series' own rows kept their `last_viewed_at` and `view_count`, so a date written into a folder's own row reaches none of its episodes.
 
-So `--disk2plex` pushes a season or series as its episodes, only those Plex has not watched yet.
+So `--disk2plex` and `--set-watched` mark a season or series as its episodes, only those Plex has not watched yet.
 
 ### 2026-12-21 13:30  #FROM:Little Snitch's alert for a `--reencode` launchd job (a screenshot), and `my-little-snitch` 1.13's `list` and `log` of the same night
 

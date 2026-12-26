@@ -14171,7 +14171,7 @@ class TestSyncCommands(unittest.TestCase):
                     'file': path, 'files': {}, 'viewCount': 0, 'lastViewedAt': None}
                 records = {'Movie:7': record}
                 cache_file = os.path.join(d, 'cache.pkl')
-                media, write = mock.Mock(), mock.Mock(return_value=date_written)
+                media, write = mock.Mock(viewCount=0), mock.Mock(return_value=date_written)
                 plex = mock.Mock(fetchItem=mock.Mock(return_value=media))
                 out, started = io.StringIO(), int(time.time())
                 with mock.patch.multiple(
@@ -14209,8 +14209,9 @@ class TestSyncCommands(unittest.TestCase):
         series' folder, the season's and the episodes' files; WATCHED_IN_PLEX were watched there on
         EARLIER_DAY, which the cache knows only with CACHED; marking one of
         FAILING fails.
-        Yields run(target) -> its output, what the API was told, what Plex
-        holds {id: [viewCount, day]} and what the saved cache holds."""
+        Yields run(target) -> its output of --disk2plex, media_command(target,
+        flag) -> that of `my-plex <target> <flag>`, what the API was told, what
+        Plex holds {id: [viewCount, day]} and what the saved cache holds."""
         import time
         import types
         from datetime import datetime
@@ -14221,7 +14222,8 @@ class TestSyncCommands(unittest.TestCase):
                  False: {'disk2plex': [r'\[unseen\]']}}
         series_dir = f'/x/Some Series{series_mark}'
         folder = f'{series_dir}/S01{season_mark}'
-        common: dict[str, Any] = {'library': 'library1', 'viewCount': 0, 'lastViewedAt': None}
+        common: dict[str, Any] = {'library': 'library1', 'viewCount': 0, 'lastViewedAt': None, 'series': 'Some Series',
+                                  'year': 2001, 'media_id': None, 'part_id': None}
         records: dict[str, dict[str, Any]] = {
             'Series:10': {**common, 'type': 'Series', 'type_str': 'Series', 'title': 'Some Series', 'item_id': 10,
                           'file': series_dir, 'files': {}, 'series_key': 'Series:10'},
@@ -14233,7 +14235,9 @@ class TestSyncCommands(unittest.TestCase):
             records[f'Episode:{item_id}'] = {
                 **common, 'type': 'Episode', 'type_str': 'Episode', 'title': f'E{number}', 'item_id': item_id,
                 'file': path, 'files': {'v': {'filepath': path}}, 'series_key': 'Series:10', 'S_str': 'S01',
-                'E_str': f'E0{number}'}
+                'E_str': f'E0{number}', 'media_id': item_id * 10, 'part_id': item_id * 100}
+        for key, record in records.items():
+            record['id'] = int(key.partition(':')[2])
         plex_has: dict[int, list[Any]] = {
             i: [1, datetime.fromisoformat(self.EARLIER_DAY)] if i in watched_in_plex else [0, None] for i in (12, 13)}
         for item_id in watched_in_plex if cached else ():
@@ -14249,10 +14253,14 @@ class TestSyncCommands(unittest.TestCase):
                 plex_has[i] = [plex_has[i][0] + 1, datetime.now()] if views else [0, None]
 
         def fetch(item_id: int) -> Any:
+            record = next(record for record in records.values() if record['id'] == item_id)
             item = types.SimpleNamespace(ratingKey=item_id, markWatched=lambda: mark(item_id, 1),
-                                         markUnwatched=lambda: mark(item_id, 0))
+                                         markUnwatched=lambda: mark(item_id, 0), title=record['title'],
+                                         type={'Series': 'show'}.get(record['type'], record['type'].lower()),
+                                         delete=lambda: told.append(f'deleted {item_id}'))
             if item_id in plex_has:
                 item.viewCount, item.lastViewedAt = plex_has[item_id]
+                item.media = [types.SimpleNamespace(id=item_id * 10, parts=[types.SimpleNamespace(id=item_id * 100)])]
             else:
                 item.episodes = lambda: [fetch(i) for i in plex_has]
             return item
@@ -14275,6 +14283,17 @@ class TestSyncCommands(unittest.TestCase):
                     m.cmd_disk2plex(target, yes=True)
                 return out.getvalue()
 
+            def media_command(target: str, flag: str) -> str:
+                out = io.StringIO()
+                obj_args = m.PLEX_Media.argparser.parse_args([flag])
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                        contextlib.suppress(SystemExit):
+                    m.PLEX_Media.execute_cmd(obj_args, target, obj_args)
+                return out.getvalue()
+
+            section = types.SimpleNamespace(type='show', fetchItem=fetch)
+            plex_api = types.SimpleNamespace(fetchItem=fetch, library=types.SimpleNamespace(section=mock.Mock(return_value=section)))
+
             def in_plex() -> 'dict[int, tuple[int, str | None]]':
                 return {i: (views, seen and seen.strftime('%Y-%m-%d')) for i, (views, seen) in plex_has.items()}
 
@@ -14291,15 +14310,112 @@ class TestSyncCommands(unittest.TestCase):
                     OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH=db_path,
                     CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
                     load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
-                    ensure_plex_api=mock.Mock(return_value=types.SimpleNamespace(fetchItem=fetch)),
-                    query_plex_database_write=write), \
+                    ensure_plex_api=mock.Mock(return_value=plex_api), query_plex_database_write=write), \
                     mock.patch.multiple(
-                        m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_SERIES={'Series:10': {'S01': 'Season:11'}},
+                        m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_FILEPATH={},
+                        OBJ_BY_SERIES={'Series:10': {'S01': 'Season:11'}},
                         OBJ_BY_LIBRARY={'library1': {'Series': ['Series:10'], 'Season': ['Season:11'],
                                                      'Episode': ['Episode:12', 'Episode:13']}},
                         OBJ_BY_SERIES_EPISODES={'Series:10': {'S01': {
                             'E01': {'v': ['Episode:12']}, 'E02': {'v': ['Episode:13']}}}}):
-                yield types.SimpleNamespace(run=run, told=told, in_plex=in_plex, in_cache=in_cache)
+                yield types.SimpleNamespace(run=run, media_command=media_command, told=told, in_plex=in_plex,
+                                            in_cache=in_cache, records=records)
+
+    def test_set_watched_of_a_series_keeps_the_dates_plex_has(self):
+        """`my-plex 'Some Series' --set-watched`, one of its two episodes
+        watched on an earlier day: that day was lost, and --list went on
+        showing the series as unwatched until --update-cache."""
+        today = time.strftime('%Y-%m-%d')
+        for target in ('Some Series', 'Series:10', 'ID:10', 'Season:11', 'Season 1'):
+            for cached in (False, True):    # the cache knows of the watched episode, or not yet
+                with self.subTest(target, cached=cached), self._plex_with_one_series(
+                        watched_in_plex=(12,), cached=cached) as plex:
+                    out = plex.media_command(target, '--set-watched')
+                    expected = {12: (1, self.EARLIER_DAY), 13: (1, today)}
+                    self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+                    self.assertEqual(plex.told, ['watched 13'])
+                    self.assertIn('marked as watched (1 of 2 episode(s) marked).', out)
+
+    def test_set_unwatched_of_a_series_reaches_the_cache(self):
+        for target in ('Some Series', 'Season:11'):
+            for cached in (False, True):
+                with self.subTest(target, cached=cached), self._plex_with_one_series(
+                        watched_in_plex=(12,), cached=cached) as plex:
+                    out = plex.media_command(target, '--set-unwatched')
+                    expected = {12: (0, None), 13: (0, None)}
+                    self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+                    self.assertEqual(plex.told, ['unwatched 12'])
+                    self.assertIn('marked as unwatched (1 of 2 episode(s) marked).', out)
+
+    def test_marking_a_series_corrects_what_the_cache_had_wrong(self):
+        """Watched, or marked back, in Plex since the cache was written."""
+        from datetime import datetime
+        marked_day = int(datetime.fromisoformat(self.MARKED_DAY).timestamp())
+        with self._plex_with_one_series() as plex:
+            plex.records['Episode:12'].update(viewCount=1, lastViewedAt=marked_day)
+            plex.media_command('Some Series', '--set-unwatched')
+            self.assertEqual((plex.told, plex.in_cache()), ([], {12: (0, None), 13: (0, None)}))
+        for command, day_in_cache in (('--set-watched', self.EARLIER_DAY), ('--disk2plex', self.MARKED_DAY)):
+            # --disk2plex may have written the cache's day into the database
+            # itself in the same run, and the API not know it yet.
+            with self.subTest(command), self._plex_with_one_series(
+                    series_mark=f' [vu@{self.MARKED_DAY}]', watched_in_plex=(12,)) as plex:
+                plex.records['Episode:12'].update(viewCount=1, lastViewedAt=marked_day)
+                out = plex.run('type:series') if command == '--disk2plex' else plex.media_command('Series:10', command)
+                self.assertEqual(plex.told, ['watched 13'], out)
+                self.assertEqual(plex.in_cache()[12], (1, day_in_cache), out)
+
+    def test_set_watched_by_a_title_of_several_items_marks_each_once(self):
+        """A title can name a series and its episodes alike."""
+        today = time.strftime('%Y-%m-%d')
+        with self._plex_with_one_series(watched_in_plex=(12,), cached=True) as plex:
+            for key in ('Episode:12', 'Episode:13'):
+                plex.records[key]['title'] = 'Some Series'
+            out = plex.media_command('Some Series', '--set-watched')
+            expected = {12: (1, self.EARLIER_DAY), 13: (1, today)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+            self.assertEqual(plex.told, ['watched 13'])
+            self.assertIn("Media 'Some Series' was already watched.", out)
+
+    def test_set_watched_of_one_episode_named_alone_is_as_of_now(self):
+        today = time.strftime('%Y-%m-%d')
+        with self._plex_with_one_series(watched_in_plex=(12,), cached=True) as plex:
+            out = plex.media_command('Episode:12', '--set-watched')
+            expected = {12: (2, today), 13: (0, None)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+
+    def test_set_watched_that_fails_midway_saves_what_plex_took(self):
+        today = time.strftime('%Y-%m-%d')
+        with self._plex_with_one_series(failing=(13,)) as plex:
+            out = plex.media_command('Some Series', '--set-watched')
+            self.assertIn('Error setting watched status: no route to host', out)
+            expected = {12: (1, today), 13: (0, None)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+
+    def test_set_watched_stopped_by_ctrl_c_saves_what_plex_took(self):
+        from unittest import mock
+        today = time.strftime('%Y-%m-%d')
+        with self._plex_with_one_series() as plex, \
+                mock.patch.object(_main_module(), 'stop_requested', lambda: bool(plex.told)):
+            out = plex.media_command('Some Series', '--set-watched')
+            self.assertIn('interrupted (Ctrl-C) -- --set-watched: ', out)
+            expected = {12: (1, today), 13: (0, None)}
+            self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+
+    def test_del_takes_a_whole_series_by_its_id_only(self):
+        """Plex deletes a series with every episode's file, and a title can
+        name a series unmeant."""
+        m = _main_module()
+        for target in ('Some Series', 'Series:10', 'Season 1'):
+            with self.subTest(target), self._plex_with_one_series() as plex:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), self.assertRaises(SystemExit):
+                    m.PLEX_Media.delete(target)
+                self.assertEqual(plex.told, [])
+                self.assertRegex(out.getvalue(), r"with all its episodes' files .*ID:1[01] --rm --del")
+        with self._plex_with_one_series() as plex, contextlib.redirect_stdout(io.StringIO()):
+            m.PLEX_Media.delete('ID:10')
+            self.assertEqual(plex.told, ['deleted 10'], "control: by its id")
 
     def test_disk2plex_of_a_marked_series_marks_its_episodes(self):
         """`my-plex --disk2plex type:series --yes`, one series in the folder
@@ -24030,6 +24146,8 @@ class TestPlexDbPathRequired(unittest.TestCase):
         marked: list[int] = []
 
         class _Media:
+            viewCount = 0
+
             def __init__(self, i: int) -> None:
                 self.i = i
 
@@ -28544,6 +28662,7 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
             def rate(self, rating: float | None = None) -> None: calls.append(('rate', rating))
             def updateProgress(self, time: int, state: str = 'stopped') -> None: calls.append(('updateProgress', time))
             def markWatched(self) -> None: calls.append(('markWatched',))
+            def markUnwatched(self) -> None: calls.append(('markUnwatched',))
             def addCollection(self, name: str) -> None: calls.append(('addCollection', name))
 
         self.movie = movie = Movie()
@@ -28558,8 +28677,15 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
                                        'id': 1, 'item_id': 1, 'media_id': 91, 'part_id': 901,
                                        'library': 'library1', 'file': '/vol/b.mkv'}}
         media.OBJ_BY_FILEPATH = {'/vol/b.mkv': ['Movie:1']}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache_file = os.path.join(folder.name, 'cache.pkl')
+        empty_cache: dict[str, Any] = {}
         self._patches: list[Any] = [mock.patch.object(mp, 'ensure_plex_api', ensure_plex_api),
-                                    mock.patch.object(mp, 'OFFLINE', False)]
+                                    mock.patch.object(mp, 'OFFLINE', False),
+                                    mock.patch.object(mp, 'CACHE', empty_cache),
+                                    mock.patch.object(mp, 'CACHE_FILE', self.cache_file),
+                                    mock.patch.object(mp, 'LOCK_FILE', self.cache_file + '.lock')]
         for patch in self._patches:
             patch.start()
 
@@ -28583,6 +28709,23 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         with self._quiet():
             media.execute_cmd(obj_args, 'Movie:1', obj_args)
         self.assertEqual(self.calls, [('markWatched',)])
+
+    def test_marking_a_movie_reaches_the_saved_cache(self):
+        """`my-plex Movie:1 --set-watched`: --list and the watched filter
+        showed the old state until --update-cache."""
+        media = self.mp.PLEX_Media
+
+        def saved() -> tuple[int, bool]:
+            with open(self.cache_file, 'rb') as f:
+                record = pickle.load(f)['obj_by_id']['Movie:1']
+            return record['viewCount'], record['lastViewedAt'] is not None and record['lastViewedAt'] > time.time() - 60
+
+        with self._quiet():
+            media.set_watched('Movie:1')
+            self.assertEqual(saved(), (4, True), "Plex counted 3 views before")
+            media.set_unwatched('Movie:1')
+            self.assertEqual(saved(), (0, False))
+        self.assertEqual(self.calls, [('markWatched',), ('markUnwatched',)])
 
     def test_no_action_claims_a_watched_date(self):
         """plexapi has no call that sets lastViewedAt, and its items have no
