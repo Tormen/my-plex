@@ -12906,32 +12906,51 @@ def _write_resolve_log(command_name: str, payload: Any) -> str | None:
     """Write a JSON log for a --resolve run.  Returns the log path or None.
 
     Convention used across every --resolve-style command in my-plex:
-      • Logs go to ~/.my-plex/logs/<command>_<YYYYMMDD_HHMMSS>.json
+      • Logs go to ~/.my-plex/logs/<command>_<YYYYMMDD_HHMMSS>.json, mode
+        0600; a further log of that command in the same second gets _2, _3, ...
+        before the .json
       • Payload is wrapped with a top-level meta block
         ({'command', 'timestamp', 'script_version'}).
+      • A log is complete or not there, and never replaces another.
       • Errors are non-fatal — a failed log write WARNs to stderr and
         returns None; the underlying operation is not rolled back.
     """
+    tmp: str | None = None
     try:
+        import itertools
         import json
+        import tempfile
         from datetime import datetime as _dt
         log_dir = os.path.join(_data_home(), '.my-plex', 'logs')
         os.makedirs(log_dir, exist_ok=True)
-        ts = _dt.now().strftime('%Y%m%d_%H%M%S')
-        path = os.path.join(log_dir, f'{command_name}_{ts}.json')
+        now = _dt.now()
+        stem = os.path.join(log_dir, f"{command_name}_{now.strftime('%Y%m%d_%H%M%S')}")
         data: PlainData = payload      # Any: a JSON payload, a dict or not
         wrapped = {
             'command':        command_name,
-            'timestamp':      _dt.now().isoformat(timespec='seconds'),
+            'timestamp':      now.isoformat(timespec='seconds'),
             'script_version': SCRIPT_VERSION,
             **(data if isinstance(data, dict) else {'data': data}),
         }
-        with open(path, 'w', encoding='utf-8') as f:
+        fd, tmp = tempfile.mkstemp(dir=log_dir, prefix='.my-plex-')     # 0600
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(wrapped, f, indent=2, ensure_ascii=False)
-        return path
+            f.flush()
+            os.fsync(f.fileno())       # on disk before it has its name: a power cut leaves no empty log
+        for n in itertools.count(1):
+            path = f"{stem}.json" if n == 1 else f"{stem}_{n}.json"
+            try:
+                os.link(tmp, path)     # not a rename, which would replace a log already there
+                return path
+            except FileExistsError:
+                continue
     except (OSError, TypeError, ValueError) as e:
         print(f"  > WARNING: could not write {command_name} resolve log: {e}", file=sys.stderr)
-        return None
+    finally:
+        if tmp is not None:
+            try: os.unlink(tmp)
+            except OSError: pass
+    return None
 
 def move_to_trash(filepath: str, remote_host: str | None = None) -> tuple[bool, str | None]:
     """Move file or directory to trash

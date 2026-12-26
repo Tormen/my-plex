@@ -55,7 +55,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     ```python
     PROBLEM_CATEGORIES_DISABLED = ['remux', 'junk']
     ```
-  - **Interactive resolve flows** — every `--resolve` writes a JSON log to `~/.my-plex/logs/<cmd>_<TS>.json`. Notable:
+  - **Interactive resolve flows** — every `--resolve` writes a JSON log to `~/.my-plex/logs/<cmd>_<TS>.json` (mode 0600; a second one in the same second is `<cmd>_<TS>_2.json`), complete or not at all, never over an earlier one. Notable:
     - **`--mismatched --resolve [--auto] [--try]`** (v2.68) — for each title-vs-directory mismatched Series, queries Plex's own metadata agent. Picker exposes: `1-N` pick, `t<title>` re-query Plex agent, `T<title>` re-query online engines, `id:tvdb:NNNNN | id:tmdb:NNNNN | id:imdb:ttNNNNN` to force-match an external ID. In `--auto`, falls through Plex agent → TMDB/TVDB/fernsehserien.de online lookup → synthesizes a `searchResult` from the candidate's external ID → `series.fixMatch()` — without operator intervention when conf ≥ `UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT` (default 90%).
     - **`--unmatched --resolve [--auto] [--try]`** — renames wrappers to canonical title + year, then re-triggers Plex's matcher.
     - **`--bad-structure --resolve [--auto]`** — flattens nested wrappers; a bare movie at the library root gets a folder of its own, with its sidecars by the same rule as `--sort-new`'s. A conflict asks one key: `[f]latten anyway / [s]kip / [v]iew / [q]uit` (the flattens done stay). An item whose on-disk check failed (ssh, find) is NOT CHECKED: skipped, with a WARNING naming the rc.

@@ -20739,6 +20739,67 @@ class TestAtomicPickleWrites(unittest.TestCase):
                 self.assertEqual(f.read(), b'old', "the target was touched")
 
 
+class TestResolveLogIsNeverOverwritten(unittest.TestCase):
+    """_write_resolve_log named its file by the second and opened it with 'w':
+    two renames in one second left one log, the second (v59: both calls
+    returned rename_20261225_230000.json, and it held batch 2)."""
+
+    STAMP = '20261225_230000'
+
+    def setUp(self) -> None:
+        from unittest import mock
+        self.mp = _main_module()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(tempfile.TemporaryDirectory())
+        self.logs = os.path.join(self.home, '.my-plex', 'logs')
+
+        class _Clock(_dt.datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> Any:
+                return cls(2026, 12, 25, 23, 0, 0, tzinfo=tz)
+
+        stack.enter_context(mock.patch.object(self.mp, '_data_home', return_value=self.home))
+        stack.enter_context(mock.patch('datetime.datetime', _Clock))
+
+    def _batch(self, path: str) -> Any:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)['batch']
+
+    def test_two_logs_in_one_second_are_two_private_files(self) -> None:
+        for name in ('rename', 'sync'):
+            with self.subTest(command=name):
+                paths = [self.mp._write_resolve_log(name, {'batch': n}) for n in (1, 2, 3)]
+                self.assertEqual([os.path.basename(p) for p in paths],
+                                 [f'{name}_{self.STAMP}{more}.json' for more in ('', '_2', '_3')])
+                self.assertEqual([self._batch(p) for p in paths], [1, 2, 3])
+                self.assertEqual([os.stat(p).st_mode & 0o777 for p in paths], [0o600] * 3)
+        self.assertEqual(len(os.listdir(self.logs)), 6, os.listdir(self.logs))
+
+    def test_a_write_that_fails_returns_none_and_touches_no_log(self) -> None:
+        """Half the payload is out when json.dump meets the value it cannot write."""
+        first = self.mp._write_resolve_log('rename', {'batch': 1})
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertIsNone(self.mp._write_resolve_log('rename', {'batch': 2, 'bad': object()}))
+        self.assertIn('WARNING: could not write rename resolve log', said.getvalue())
+        self.assertEqual(os.listdir(self.logs), [os.path.basename(first)])
+        self.assertEqual(self._batch(first), 1)
+
+    def test_an_interrupted_write_reaches_the_caller_and_touches_no_log(self) -> None:
+        from unittest import mock
+        first = self.mp._write_resolve_log('rename', {'batch': 1})
+
+        def _half_then_ctrl_c(_data: Any, f: Any, **_kw: Any) -> None:
+            f.write('{"batch": ')
+            f.flush()
+            raise KeyboardInterrupt
+
+        with mock.patch('json.dump', _half_then_ctrl_c), self.assertRaises(KeyboardInterrupt):
+            self.mp._write_resolve_log('rename', {'batch': 2})
+        self.assertEqual(os.listdir(self.logs), [os.path.basename(first)])
+        self.assertEqual(self._batch(first), 1)
+
+
 class TestForcePlexAsksBeforeItWrites(unittest.TestCase):
     """`my-plex --update-cache --force-plex` asks before it drops the cache,
     and writes nothing while the question is open.  On 2026-11-14 such a run,
@@ -29275,7 +29336,7 @@ _UNITTEST_SCOPES = {
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
     'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope],
-    'misc':       [TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
+    'misc':       [TestResolveLogIsNeverOverwritten, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
                    TestBrokenCrossValidation, TestEndToEnd,
