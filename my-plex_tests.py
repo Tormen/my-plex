@@ -29710,6 +29710,76 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
             "[DRY-RUN] Would remove 2 file(s) from the cache entry of 'Film'."])
         self.assertEqual(list(media.OBJ_BY_ID['Movie:1']['files']), ['v1', 'v2', 'v3'])
 
+    def test_rm_when_ssh_exits_255_says_server_did_not_answer_and_keeps_cache(self) -> None:
+        """`my-plex Movie:1 --rm` (and --try) with ssh exiting 255 must never report
+        'Gone (already removed from disk)', trash nothing, and keep the cache intact."""
+        import copy
+        from unittest import mock
+        d = tempfile.mkdtemp(prefix='my-plex-rm-ssh255-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        with open(conf, 'a', encoding='utf-8') as f:
+            f.write("PLEX_DB_REMOTE_HOST = 'fixture-server'\n")
+        cache_path = os.path.join(d, 'cache.pkl')
+        with open(cache_path, 'rb') as f:
+            before_bytes = f.read()
+        ssh_log = os.path.join(d, 'ssh.log')
+
+        for extra in (('--rm',), ('--rm', '--try')):
+            with self.subTest(extra=extra):
+                r = subprocess.run(
+                    [sys.executable, MAIN_SCRIPT, '--config', conf, 'Movie:1', *extra],
+                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                    env=_fake_ssh_env(login_rc=255, log=ssh_log),
+                )
+                combined = r.stdout + r.stderr
+                self.assertNotEqual(r.returncode, 0, combined)
+                self.assertNotIn('Gone', combined)
+                self.assertNotIn('already removed', combined)
+                self.assertIn('the server did not answer', r.stderr)
+                with open(cache_path, 'rb') as f:
+                    self.assertEqual(f.read(), before_bytes, "cache.pkl changed on unreachable server")
+
+        with open(ssh_log, encoding='utf-8') as f:
+            ssh_calls = f.read().splitlines()
+        self.assertEqual(len(ssh_calls), 2, ssh_calls)
+        self.assertTrue(all('echo EXISTS || echo GONE' in c for c in ssh_calls), ssh_calls)
+
+        # In-process checks covering empty stdout even on rc 0, plus GONE control.
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID['Movie:1']['files'] = {'v1': {'filepath': '/vol/1.mkv'}}
+        media.OBJ_BY_FILEPATH['/vol/1.mkv'] = ['Movie:1']
+        records, by_path = copy.deepcopy(media.OBJ_BY_ID), copy.deepcopy(media.OBJ_BY_FILEPATH)
+        trashed = mock.Mock(side_effect=AssertionError('trashed'))
+        for fake_proc in (
+            subprocess.CompletedProcess([], 255, stdout='', stderr='ssh: connect failed\n'),
+            subprocess.CompletedProcess([], 0, stdout='', stderr=''),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(rc=fake_proc.returncode, stdout=fake_proc.stdout):
+                with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']),
+                                         move_to_trash=trashed, update_and_save_cache=mock.Mock()), \
+                        mock.patch.object(self.mp.subprocess, 'run', return_value=fake_proc), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as stop:
+                        media.remove('Movie:1')
+                self.assertNotEqual(stop.exception.code, 0)
+                self.assertNotIn('Gone', out.getvalue() + err.getvalue())
+                self.assertIn('the server did not answer', err.getvalue())
+                self.assertEqual((media.OBJ_BY_ID, media.OBJ_BY_FILEPATH), (records, by_path))
+
+        # Positive control: when ssh exits 0 and says GONE, --rm reports Gone and drops the file.
+        gone = subprocess.CompletedProcess([], 0, stdout='GONE\n', stderr='')
+        out = io.StringIO()
+        with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']),
+                                 move_to_trash=trashed, update_and_save_cache=mock.Mock(),
+                                 build_media_cache_dict=mock.Mock()), \
+                mock.patch.object(self.mp.subprocess, 'run', return_value=gone), \
+                contextlib.redirect_stdout(out):
+            media.remove('Movie:1')
+        self.assertIn('Gone     [1]: /vol/1.mkv (already removed from disk)', out.getvalue())
+        self.assertEqual(media.OBJ_BY_ID['Movie:1']['files'], {})
+
     def test_rm_takes_what_is_named_and_each_item_once(self):
         """`my-plex 'Some Movie' --rm 2`, the title in the path too, took the
         item twice: the second pass trashed the former [3].  `my-plex Movie:1

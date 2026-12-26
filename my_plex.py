@@ -35395,23 +35395,43 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 if invalid:
                     err("00147", f"--rm index {','.join(str(i) for i in sorted(invalid))} out of range (entry has {max_idx} version{'s' if max_idx != 1 else ''})")
 
-            removed_versions: list[tuple[str, str]] = []
+            checks: list[tuple[int, str, str, Literal['KEEP', 'EXISTS', 'GONE']]] = []
             for idx, (version, file_info) in enumerate(files_dict.items(), 1):
                 filepath = file_info.get('filepath', '')
                 if rm_indices is not None and idx not in rm_indices:
-                    print(f"Keeping  [{idx}]: {filepath or 'N/A'}")
+                    checks.append((idx, version, filepath, 'KEEP'))
                     continue
                 if not filepath:
                     continue
-                # Check if file exists before attempting trash (avoids ERROR for already-gone files)
+                # Check if file exists before attempting trash (avoids ERROR for already-gone files).
+                # Only treat a file as GONE when ssh exited 0 and the remote shell printed GONE;
+                # an unreachable server (e.g. ssh exit 255 with empty stdout) must never count as GONE.
                 check_cmd = [*_ssh_args(remote_host), f'[ -e {shlex.quote(filepath)} ] && echo EXISTS || echo GONE']
                 try:
                     check_result = subprocess.run(check_cmd, capture_output=True, text=True, timeout=10)
-                    file_exists = 'EXISTS' in check_result.stdout
-                except (OSError, subprocess.SubprocessError):
-                    file_exists = True  # Assume exists if check fails, let move_to_trash handle it
+                except (OSError, subprocess.SubprocessError) as e:
+                    _fail_remote_file_check(remote_host, filepath, f"the server did not answer ({e})")
+                if check_result.returncode != 0:
+                    detail = (check_result.stderr or '').strip()
+                    reason = (f"the server did not answer (ssh exit {check_result.returncode}"
+                              + (f": {detail}" if detail else "") + ")")
+                    _fail_remote_file_check(remote_host, filepath, reason)
+                answer = check_result.stdout.strip()
+                if answer == 'EXISTS':
+                    checks.append((idx, version, filepath, 'EXISTS'))
+                elif answer == 'GONE':
+                    checks.append((idx, version, filepath, 'GONE'))
+                else:
+                    _fail_remote_file_check(
+                        remote_host, filepath,
+                        f"the server did not answer clearly (stdout={answer!r})")
 
-                if not file_exists:
+            removed_versions: list[tuple[str, str]] = []
+            for idx, version, filepath, status in checks:
+                if status == 'KEEP':
+                    print(f"Keeping  [{idx}]: {filepath or 'N/A'}")
+                    continue
+                if status == 'GONE':
                     print(f"Gone     [{idx}]: {filepath} (already removed from disk)")
                     removed_versions.append((version, filepath))
                     continue
@@ -51345,3 +51365,14 @@ def report_bug(unexpected: Exception) -> NoReturn:
         f"  - a cache written by an older version (my-plex --update-cache --force-plex)\n"
         f"  - a genuine defect: the trace file above is what to report",
         exit_code=70)
+
+
+def _fail_remote_file_check(remote_host: str, filepath: str, reason: str) -> NoReturn:
+    """Stop --rm when checking FILEPATH on REMOTE_HOST fails without a clear server answer."""
+    host_label = remote_host or '<PLEX_DB_REMOTE_HOST unset>'
+    err("00263",
+        f"cannot reach Plex server '{host_label}' to check {filepath}: {reason}\n"
+        "Nothing was trashed and the cache was left unchanged.\n"
+        "Possible reasons:\n"
+        f"  - the server '{host_label}' is unreachable or asleep (ssh failed)\n"
+        "  - SSH keys or ~/.ssh/config for that host are missing or need a passphrase")
