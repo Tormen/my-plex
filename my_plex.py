@@ -40035,6 +40035,19 @@ def _nearest_markers(cache_key: str, obj: ScopeRecord, plex_vars: dict[str, Any]
     return nearest
 
 
+def _values_in_plex(cache_key: str, obj: ScopeRecord) -> dict[str, Any]:
+    """The variables of an item with what Plex itself has, to compare its
+    markers with: none is 'unknown' because the folder above or the library's
+    name says it, as for a marker to write, and an episode that only its file
+    name calls watched is not.  What a season or series has no value of its own
+    for (AUDIO_LANG) is the one value all its episodes have, if there is one."""
+    values = resolve_disk_map_variables(obj, cache_key, _bottom_up_pass=True, plex_only=True)
+    for plex_var in _disk_plex_map_promoted_vars(DISK_PLEX_MAP):
+        if values.get(plex_var) in _PROMOTION_BLOCKS:
+            values[plex_var] = obj.get(f'{plex_var}_uniform') or values.get(plex_var)
+    return values
+
+
 def _cached_episodes_of(cache_key: str, obj: ScopeRecord) -> Iterator[tuple[str, MediaRecord]]:
     """Every episode the cache has of a season or series: its key and record."""
     series_key = cache_key if obj['type'] == 'Series' else obj.get('series_key') or ''
@@ -40359,9 +40372,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     skipped_unknown_handler = 0
 
     for cache_key, obj in items:
-        # Plex's own state: an episode only its file name calls watched is one
-        # its folder's push has to mark.
-        plex_vars = resolve_disk_map_variables(obj, cache_key, plex_only=True)
+        plex_vars = _values_in_plex(cache_key, obj)
         nearest = _nearest_markers(cache_key, obj, plex_vars, sidecar)
         for plex_var, marker in nearest.items():
             current = plex_vars.get(plex_var)
@@ -40373,7 +40384,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                 to_mark = 0
                 for episode_key, episode in _cached_episodes_of(cache_key, obj):
                     own = _nearest_markers(
-                        episode_key, episode, resolve_disk_map_variables(episode, episode_key), sidecar).get(plex_var)
+                        episode_key, episode, _values_in_plex(episode_key, episode), sidecar).get(plex_var)
                     if own is not None:
                         episode_markers[episode_key] = own
                     if own is None or bool(own.value) == bool(marker.value):
@@ -40394,16 +40405,15 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
             }
 
         if force and (obj['type'] == 'Movie' or obj['type'] == 'Episode'):
-            raw = resolve_disk_map_variables(obj, cache_key, _bottom_up_pass=True)
             for plex_var in _DISK2PLEX_CLEARABLE:
-                if plex_var not in DISK_PLEX_MAP or plex_var in nearest or not raw.get(plex_var):
+                if plex_var not in DISK_PLEX_MAP or plex_var in nearest or not plex_vars.get(plex_var):
                     continue
                 unmarked = _path_without_its_marker(plex_var, cache_key, obj)
                 if unmarked is not None:
                     pending_by_item.setdefault(cache_key, {})[plex_var] = {
                         'plex_var':   plex_var,
                         'disk_val':   None,
-                        'plex_val':   raw[plex_var],
+                        'plex_val':   plex_vars[plex_var],
                         'source_path': unmarked[1],
                         'scope':      unmarked[0],
                         'extras':     {},

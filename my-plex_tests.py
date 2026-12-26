@@ -14378,12 +14378,14 @@ class TestSyncCommands(unittest.TestCase):
     def _plex_with_one_series(self, *, series_mark: str = '', season_mark: str = '',
                               episode_marks: 'dict[int, str] | None' = None, db_path: str = '/srv/x.db',
                               watched_in_plex: tuple[int, ...] = (), cached: bool = False, failing: tuple[int, ...] = (),
-                              scope: tuple[str, ...] = ('file', 'season_dir', 'series_dir')) -> Any:
+                              scope: tuple[str, ...] = ('file', 'season_dir', 'series_dir'),
+                              strategy: str = 'flat', audio: str = '') -> Any:
         """A series 10 of two episodes, 12 and 13, in season 11, unwatched in
         the cache, and a Plex that has it.  The marks go into the names of the
         series' folder, the season's and the episodes' files; WATCHED_IN_PLEX were watched there on
         EARLIER_DAY, which the cache knows only with CACHED; marking one of
-        FAILING fails.
+        FAILING fails.  STRATEGY: the 'series_strategy' of the map's entries;
+        AUDIO: the audio language of both episodes, and the map gets AUDIO_LANG.
         Yields run(target) -> its output of --disk2plex, media_command(target,
         flag) -> that of `my-plex <target> <flag>`, what the API was told, what
         Plex holds {id: [viewCount, day]} and what the saved cache holds."""
@@ -14413,6 +14415,13 @@ class TestSyncCommands(unittest.TestCase):
                 'E_str': f'E0{number}', 'media_id': item_id * 10, 'part_id': item_id * 100}
         for key, record in records.items():
             record['id'] = int(key.partition(':')[2])
+            if audio and record['type'] == 'Episode':
+                record['audio_languages'] = [audio]
+        disk_plex_map: dict[str, Any] = {
+            'WATCHED': {'scope': list(scope), 'series_strategy': strategy, 'values': dated}}
+        if audio:
+            disk_plex_map['AUDIO_LANG'] = {'scope': list(scope), 'series_strategy': strategy, 'values': {
+                '*': {'plex2disk': '[{{AUDIO_LANG}}]', 'disk2plex': [r'\[(?P<AUDIO_LANG>[a-z]{2})\]']}}}
         plex_has: dict[int, list[Any]] = {
             i: [1, datetime.fromisoformat(self.EARLIER_DAY)] if i in watched_in_plex else [0, None] for i in (12, 13)}
         for item_id in watched_in_plex if cached else ():
@@ -14481,7 +14490,7 @@ class TestSyncCommands(unittest.TestCase):
                         for i in plex_has}
 
             with mock.patch.multiple(
-                    m, DISK_PLEX_MAP={'WATCHED': {'scope': list(scope), 'values': dated}}, DPM_LIBRARY_SUPPRESS={},
+                    m, DISK_PLEX_MAP=disk_plex_map, DPM_LIBRARY_SUPPRESS={},
                     OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH=db_path,
                     CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
                     load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
@@ -14604,6 +14613,42 @@ class TestSyncCommands(unittest.TestCase):
             told = list(plex.told)
             self.assertIn('Nothing to push', plex.run('type:series'))
             self.assertEqual(plex.told, told)
+
+    def test_disk2plex_pushes_watched_with_series_strategy_bottom_up(self):
+        """`my-plex --disk2plex --yes`, DISK_PLEX_MAP['WATCHED'] with
+        'series_strategy': 'bottom_up', series folder `Some Series
+        [vu@2026-04-29]`, its episodes unwatched in Plex: `Nothing to push: all
+        disk markers are already in sync with Plex`."""
+        mark, day = f' [vu@{self.MARKED_DAY}]', self.MARKED_DAY
+        cases: list[tuple[str, dict[str, Any], tuple[str | None, ...], dict[int, tuple[int, str | None]]]] = [
+            ('series folder', {'series_mark': mark}, (None, 'type:series', 'type:episode'), {12: (1, day), 13: (1, day)}),
+            ('season folder', {'season_mark': mark}, (None, 'type:season', 'type:episode'), {12: (1, day), 13: (1, day)}),
+            ('episode', {'episode_marks': {12: mark}}, (None, 'type:episode'), {12: (1, day), 13: (0, None)}),
+            ('series folder, one episode watched', {'series_mark': mark, 'watched_in_plex': (12,), 'cached': True},
+             (None, 'type:series', 'type:episode'), {12: (1, self.EARLIER_DAY), 13: (1, day)}),
+            ('unwatched marker, all watched', {'series_mark': ' [unseen]', 'watched_in_plex': (12, 13), 'cached': True},
+             (None, 'type:series', 'type:episode'), {12: (0, None), 13: (0, None)}),
+        ]
+        for title, given, targets, expected in cases:
+            for target in targets:
+                with self.subTest(title, target=target), \
+                        self._plex_with_one_series(strategy='bottom_up', **given) as plex:
+                    out = plex.run(target)
+                    self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
+                    self.assertIn('Nothing to push', plex.run(target))
+
+    def test_disk2plex_bottom_up_folder_marker_of_what_plex_has_is_in_sync(self):
+        """The folder says `[de]`, all its episodes are German: neither the
+        folder nor an episode below it differs from Plex; `[fr]` does."""
+        for series_mark, season_mark in ((' [de]', ''), ('', ' [de]')):
+            for target in (None, 'type:series', 'type:season', 'type:episode'):
+                with self.subTest(series=series_mark, season=season_mark, target=target), self._plex_with_one_series(
+                        strategy='bottom_up', audio='de', series_mark=series_mark, season_mark=season_mark) as plex:
+                    self.assertIn('Nothing to push', plex.run(target))
+            with self.subTest(series=series_mark, season=season_mark, control='fr'), self._plex_with_one_series(
+                    strategy='bottom_up', audio='de', series_mark=series_mark.replace('de', 'fr'),
+                    season_mark=season_mark.replace('de', 'fr')) as plex:
+                self.assertRegex(plex.run('type:episode'), r'AUDIO_LANG +2 +\'fr\'=2')
 
     def test_disk2plex_of_a_marked_folder_keeps_the_dates_plex_has(self):
         """Marking the folder itself restamped an episode watched long ago."""
@@ -24552,7 +24597,7 @@ class TestPlexDbPathRequired(unittest.TestCase):
         def _one_movie(t: object) -> list[tuple[str, dict[str, object]]]:
             return [('Movie:7', {'type': 'Movie', 'title': 'T', 'item_id': 7})]
 
-        def _unwatched(o: object, k: object, plex_only: bool = False) -> dict[str, object]:
+        def _unwatched(*a: object, **how: object) -> dict[str, object]:
             return {'WATCHED': False}
 
         def _movie_paths(o: object) -> list[tuple[str, str, str]]:
