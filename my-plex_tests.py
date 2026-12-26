@@ -7612,6 +7612,147 @@ class TestRemoveWithTry(unittest.TestCase):
                 self.assertTrue(all('[ -e ' in c for c in calls), f'more than a look at the server: {calls}')
                 self.assertEqual(caches(), before)
 
+    def test_rm_series_and_season_by_id_key_and_title_beside_prefix_series(self):
+        """`my-plex 'Some Series' --rm --try` beside 'Some Series Reunion' must
+        name only 'Some Series's episodes (never Reunion's), and ID/key/title
+        must work for both series and seasons."""
+        import pickle
+        d = tempfile.mkdtemp(prefix='my-plex-rm-series-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        with open(conf, 'a', encoding='utf-8') as f:
+            f.write("PLEX_DB_REMOTE_HOST = 'fixture-server'\n")
+        cache_path = os.path.join(d, 'cache.pkl')
+        with open(cache_path, 'rb') as f:
+            cache = pickle.load(f)
+
+        template_series = dict(cache['obj_by_id']['Series:10'])
+        template_season = dict(cache['obj_by_id']['Season:11'])
+        template_ep = dict(cache['obj_by_id']['Episode:12'])
+        ver = next(iter(template_ep['files']))
+
+        def make_ep(eid: int, s_idx: int, e_idx: int, series_key: str, series_title: str, fp: str) -> dict[str, Any]:
+            ep = {**template_ep, 'id': str(eid), 'item_id': str(eid), 'title': f'Episode {eid}',
+                  'originalTitle': f'Episode {eid}', 'series': series_title, 'series_key': series_key,
+                  'season': s_idx, 'episode': e_idx, 'S_str': f'S{s_idx:02d}', 'S_idx': s_idx,
+                  'E_str': f'E{e_idx:02d}', 'E_idx': e_idx, 'S0XE0X': f'S{s_idx:02d}E{e_idx:02d}',
+                  'file': fp, 'files': {ver: {**template_ep['files'][ver], 'filepath': fp}}}
+            return ep
+
+        s1_dir = '/lib/library_fr/Some Series'
+        s2_dir = '/lib/library_fr/Some Series Reunion'
+        s1_e1 = f'{s1_dir}/S01/some.series.s01e01.mkv'
+        s1_e2 = f'{s1_dir}/S02/some.series.s02e01.mkv'
+        s2_e1 = f'{s2_dir}/S01/some.series.reunion.s01e01.mkv'
+
+        cache['obj_by_id'].update({
+            'Series:110': {**template_series, 'id': '110', 'item_id': '110', 'title': 'Some Series',
+                           'originalTitle': 'Some Series', 'series': 'Some Series', 'series_key': 'Series:110',
+                           'file': s1_dir, 'members': ['Season:111', 'Season:112']},
+            'Season:111': {**template_season, 'id': '111', 'item_id': '111', 'title': 'Season 1',
+                           'originalTitle': '', 'series': 'Some Series', 'series_key': 'Series:110',
+                           'season': 'Season 1', 'S_str': 'S01', 'S_idx': 1, 'file': f'{s1_dir}/S01',
+                           'members': ['Episode:113']},
+            'Season:112': {**template_season, 'id': '112', 'item_id': '112', 'title': 'Season 2',
+                           'originalTitle': '', 'series': 'Some Series', 'series_key': 'Series:110',
+                           'season': 'Season 2', 'S_str': 'S02', 'S_idx': 2, 'file': f'{s1_dir}/S02',
+                           'members': ['Episode:114']},
+            'Episode:113': make_ep(113, 1, 1, 'Series:110', 'Some Series', s1_e1),
+            'Episode:114': make_ep(114, 2, 1, 'Series:110', 'Some Series', s1_e2),
+            'Series:210': {**template_series, 'id': '210', 'item_id': '210', 'title': 'Some Series Reunion',
+                           'originalTitle': 'Some Series Reunion', 'series': 'Some Series Reunion',
+                           'series_key': 'Series:210', 'file': s2_dir, 'members': ['Season:211']},
+            'Season:211': {**template_season, 'id': '211', 'item_id': '211', 'title': 'Season 1',
+                           'originalTitle': '', 'series': 'Some Series Reunion', 'series_key': 'Series:210',
+                           'season': 'Season 1', 'S_str': 'S01', 'S_idx': 1, 'file': f'{s2_dir}/S01',
+                           'members': ['Episode:212']},
+            'Episode:212': make_ep(212, 1, 1, 'Series:210', 'Some Series Reunion', s2_e1),
+        })
+        cache['obj_by_library']['library_fr']['Series'].extend(['Series:110', 'Series:210'])
+        cache['obj_by_library']['library_fr']['Season'].extend(['Season:111', 'Season:112', 'Season:211'])
+        cache['obj_by_library']['library_fr']['Episode'].extend(['Episode:113', 'Episode:114', 'Episode:212'])
+        cache['obj_by_filepath'].update({
+            s1_e1: ['Episode:113'], s1_e2: ['Episode:114'], s2_e1: ['Episode:212'],
+            s1_dir: ['Series:110'], f'{s1_dir}/S01': ['Season:111'], f'{s1_dir}/S02': ['Season:112'],
+            s2_dir: ['Series:210'], f'{s2_dir}/S01': ['Season:211'],
+        })
+        cache['obj_by_series'].update({
+            'Series:110': {'S01': 'Season:111', 'S02': 'Season:112'},
+            'Series:210': {'S01': 'Season:211'},
+        })
+        cache['obj_by_series_episodes'].update({
+            'Series:110': {'S01': {'E01': {ver: ['Episode:113']}}, 'S02': {'E01': {ver: ['Episode:114']}}},
+            'Series:210': {'S01': {'E01': {ver: ['Episode:212']}}},
+        })
+        with open(cache_path, 'wb') as f:
+            pickle.dump(cache, f)
+        with open(cache_path, 'rb') as f:
+            before_bytes = f.read()
+
+        listing = os.path.join(d, 'server-files')
+        with open(listing, 'w', encoding='utf-8') as f:
+            for fp in (s1_e1, s1_e2, s2_e1):
+                f.write(f"1572864000 {fp}\n")
+        ssh_log = os.path.join(d, 'ssh.log')
+
+        def run_rm(target: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            if os.path.exists(ssh_log):
+                os.remove(ssh_log)
+            r = subprocess.run([MAIN_SCRIPT, '--config', conf, target, '--rm', '--try'],
+                               capture_output=True, text=True, timeout=60,
+                               env=_fake_ssh_env(find_listing=listing, log=ssh_log),
+                               stdin=subprocess.DEVNULL)
+            calls = open(ssh_log, encoding='utf-8').read().splitlines() if os.path.exists(ssh_log) else []
+            return r, calls
+
+        # Series by title, key, Show alias, ID, and folder path: own episodes only.
+        for target in ('Some Series', 'Series:110', 'Show:110', 'ID:110', s1_dir):
+            with self.subTest(series_target=target):
+                r, calls = run_rm(target)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f'[DRY-RUN] Would trash [1]: {s1_e1}', r.stdout)
+                self.assertIn(f'[DRY-RUN] Would trash [1]: {s1_e2}', r.stdout)
+                self.assertNotIn(s2_e1, r.stdout)
+                self.assertNotIn('Reunion', r.stdout)
+                self.assertTrue(all('[ -e ' in c for c in calls), calls)
+
+        # Season by ID, key, folder path, and unique title: that season's episodes only.
+        for target, expected, unexpected in (
+            ('ID:111', s1_e1, (s1_e2, s2_e1)),
+            ('Season:111', s1_e1, (s1_e2, s2_e1)),
+            (f'{s1_dir}/S01', s1_e1, (s1_e2, s2_e1)),
+            ('ID:112', s1_e2, (s1_e1, s2_e1)),
+            ('Season:112', s1_e2, (s1_e1, s2_e1)),
+            ('Season 2', s1_e2, (s1_e1, s2_e1)),
+        ):
+            with self.subTest(season_target=target):
+                r, calls = run_rm(target)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f'[DRY-RUN] Would trash [1]: {expected}', r.stdout)
+                for bad in unexpected:
+                    self.assertNotIn(bad, r.stdout)
+                self.assertTrue(all('[ -e ' in c for c in calls), calls)
+
+        # Ambiguous season title across multiple series: refused, listing keys.
+        r, calls = run_rm('Season 1')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        combined = r.stdout + r.stderr
+        self.assertIn('Season:111', combined)
+        self.assertIn('Season:211', combined)
+        self.assertNotIn('Would trash', combined)
+        self.assertEqual(calls, [])
+
+        with open(cache_path, 'rb') as f:
+            self.assertEqual(f.read(), before_bytes, 'cache changed under --try')
+
+    def test_rm_help_documents_series_and_season(self):
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--help', 'rm'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('ID:4167 --rm', r.stdout)
+        self.assertIn('series or season', r.stdout.lower())
+        self.assertIn('own episodes only', r.stdout.lower())
+
 
 class TestRename(unittest.TestCase):
     """Tests for --rename command and EPISODE_NAME_PATTERN config."""
@@ -29929,6 +30070,86 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         with self._quiet():
             self.assertTrue(self.mp.refresh_cache_metadata('Movie:1'))
         self.assertEqual((record.get('viewCount'), record.get('userRating')), (3, 8.0))
+
+    def test_rm_series_and_season_trashes_only_its_own_episodes(self):
+        """Series and Season targets via ID, key, or unique title trash only
+        their own episodes; an ambiguous season title is refused."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+
+        def episode(eid: int, series_key: str, series_title: str, s_idx: int, fp: str) -> dict[str, Any]:
+            return {'type': 'Episode', 'type_str': 'Episode', 'title': f'Ep {eid}', 'originalTitle': '',
+                    'id': eid, 'item_id': eid, 'library': 'library_fr', 'series': series_title,
+                    'series_key': series_key, 'S_str': f'S{s_idx:02d}', 'S_idx': s_idx,
+                    'E_str': 'E01', 'E_idx': 1, 'file': fp, 'files': {'v1': {'filepath': fp}}}
+
+        def reset_cache(with_series_map: bool = True) -> None:
+            media.OBJ_BY_ID = {
+                'Series:10': {'type': 'Series', 'type_str': 'Series', 'id': 10, 'item_id': 10,
+                              'library': 'library_fr', 'title': 'Some Series', 'originalTitle': 'Some Series',
+                              'file': '/lib/Some Series', 'files': {}},
+                'Season:11': {'type': 'Season', 'type_str': 'Season', 'id': 11, 'item_id': 11,
+                              'library': 'library_fr', 'title': 'Season 1', 'originalTitle': '',
+                              'series': 'Some Series', 'series_key': 'Series:10', 'season': 'Season 1',
+                              'S_str': 'S01', 'S_idx': 1, 'file': '/lib/Some Series/S01', 'files': {}},
+                'Season:12': {'type': 'Season', 'type_str': 'Season', 'id': 12, 'item_id': 12,
+                              'library': 'library_fr', 'title': 'Season 2', 'originalTitle': '',
+                              'series': 'Some Series', 'series_key': 'Series:10', 'season': 'Season 2',
+                              'S_str': 'S02', 'S_idx': 2, 'file': '/lib/Some Series/S02', 'files': {}},
+                'Episode:101': episode(101, 'Series:10', 'Some Series', 1, '/lib/Some Series/S01/e01.mkv'),
+                'Episode:102': episode(102, 'Series:10', 'Some Series', 2, '/lib/Some Series/S02/e01.mkv'),
+                'Series:20': {'type': 'Series', 'type_str': 'Series', 'id': 20, 'item_id': 20,
+                              'library': 'library_fr', 'title': 'Some Series Reunion',
+                              'originalTitle': 'Some Series Reunion', 'file': '/lib/Some Series Reunion', 'files': {}},
+                'Season:21': {'type': 'Season', 'type_str': 'Season', 'id': 21, 'item_id': 21,
+                              'library': 'library_fr', 'title': 'Season 1', 'originalTitle': '',
+                              'series': 'Some Series Reunion', 'series_key': 'Series:20', 'season': 'Season 1',
+                              'S_str': 'S01', 'S_idx': 1, 'file': '/lib/Some Series Reunion/S01', 'files': {}},
+                'Episode:201': episode(201, 'Series:20', 'Some Series Reunion', 1,
+                                       '/lib/Some Series Reunion/S01/e01.mkv'),
+            }
+            media.OBJ_BY_FILEPATH = {
+                '/lib/Some Series/S01/e01.mkv': ['Episode:101'],
+                '/lib/Some Series/S02/e01.mkv': ['Episode:102'],
+                '/lib/Some Series Reunion/S01/e01.mkv': ['Episode:201'],
+            }
+            media.OBJ_BY_SERIES_EPISODES = (
+                {'Series:10': {'S01': {'E01': {'v1': ['Episode:101']}}, 'S02': {'E01': {'v1': ['Episode:102']}}},
+                 'Series:20': {'S01': {'E01': {'v1': ['Episode:201']}}}}
+                if with_series_map else {}
+            )
+
+        exists = subprocess.CompletedProcess[str]([], 0, stdout='EXISTS\n', stderr='')
+        cases: list[tuple[str, bool, list[str]]] = [
+            ('Some Series', True, ['/lib/Some Series/S01/e01.mkv', '/lib/Some Series/S02/e01.mkv']),
+            ('Series:10', True, ['/lib/Some Series/S01/e01.mkv', '/lib/Some Series/S02/e01.mkv']),
+            ('ID:10', True, ['/lib/Some Series/S01/e01.mkv', '/lib/Some Series/S02/e01.mkv']),
+            ('ID:10', False, ['/lib/Some Series/S01/e01.mkv', '/lib/Some Series/S02/e01.mkv']),
+            ('Season:11', True, ['/lib/Some Series/S01/e01.mkv']),
+            ('ID:11', True, ['/lib/Some Series/S01/e01.mkv']),
+            ('ID:11', False, ['/lib/Some Series/S01/e01.mkv']),
+            ('ID:12', True, ['/lib/Some Series/S02/e01.mkv']),
+            ('Season 2', True, ['/lib/Some Series/S02/e01.mkv']),
+        ]
+        for target, with_map, expected in cases:
+            with self.subTest(target=target, with_map=with_map):
+                reset_cache(with_series_map=with_map)
+                trash = mock.Mock(return_value=(True, '/vol/.Trashes/x'))
+                with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']),
+                                         move_to_trash=trash, update_and_save_cache=mock.Mock(),
+                                         build_media_cache_dict=mock.Mock()), \
+                        mock.patch.object(self.mp.subprocess, 'run', return_value=exists), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    media.remove(target)
+                self.assertEqual([call.args[0] for call in trash.call_args_list], expected)
+                self.assertIn('v1', media.OBJ_BY_ID['Episode:201']['files'])
+
+        reset_cache()
+        trash = mock.Mock(side_effect=AssertionError('trashed'))
+        with self._quiet(), self.assertRaises(SystemExit), \
+                mock.patch.object(self.mp, 'move_to_trash', trash), \
+                mock.patch.object(self.mp, '_ssh_args', side_effect=AssertionError('looked for a file')):
+            media.remove('Season 1')
 
 
 class TestSortToken(unittest.TestCase):

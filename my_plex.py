@@ -7535,9 +7535,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  With arguments, only the specified version numbers are removed.")
             print("  Version numbers match [idx] as shown by 'my-plex ID:xxx'.")
             print()
-            print("  <MEDIA> is an ID:<number>, a key, a file's path or a film's or episode's whole")
-            print("  title. Any other text, a series' title too, takes EVERY item with a file whose")
-            print("  path contains it: look first, with --try.")
+            print("  <MEDIA> is an ID:<number>, a key, a file or folder path, or an item's whole")
+            print("  title. A series or season named by its ID, key, folder path or unique whole")
+            print("  title takes its own episodes only (an ambiguous title is refused, listing the")
+            print("  matching keys). Any other text takes every item with a file whose path")
+            print("  contains it: look first, with --try.")
             print()
             print("  INDICES can be:")
             print("    Single numbers:  --rm 2")
@@ -29035,7 +29037,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             return True
         # Recognize Type:digits pattern even if not yet in cache (e.g. key from another session)
         import re
-        if re.match(r'^(Movie|Show|Season|Episode|Collection):\d+$', obj):
+        if re.match(r'^(Movie|Series|Show|Season|Episode|Collection):\d+$', obj):
             return True
         # Fast path: cache title search (exact or partial, case-insensitive) — no API needed
         search_lower = obj.lower()
@@ -29273,10 +29275,18 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         """Collect all episode cache keys for a series from OBJ_BY_SERIES_EPISODES."""
         keys: list[str] = []
         series_episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-        for _s_str, episodes_by_e in series_episodes.items():
-            for _e_str, versions in episodes_by_e.items():
-                for _version_str, ep_keys in versions.items():
-                    keys.extend(ep_keys)
+        for s_str in sorted(series_episodes):
+            keys.extend(PLEX_Media._collect_episode_keys_for_season(series_key, s_str))
+        return keys
+
+    @staticmethod
+    def _collect_episode_keys_for_season(series_key: str, s_str: str) -> list[str]:
+        """Collect all episode cache keys for a season from OBJ_BY_SERIES_EPISODES."""
+        keys: list[str] = []
+        season_eps = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).get(s_str, {})
+        for e_str in sorted(season_eps):
+            for _version_str, ep_keys in season_eps[e_str].items():
+                keys.extend(ep_keys)
         return keys
 
     @staticmethod
@@ -29331,10 +29341,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 s_str = obj.get('S_str', '')
                 if series_key and s_str:
                     explicit_seasons.add((series_key, s_str))
-                    season_eps = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).get(s_str, {})
-                    for _e_str, versions in season_eps.items():
-                        for _ver, ep_keys in versions.items():
-                            obj_keys.extend(ep_keys)
+                    obj_keys.extend(PLEX_Media._collect_episode_keys_for_season(series_key, s_str))
             elif obj_type in ('Episode', 'Episode*'):
                 explicit_episodes.add(key)
                 obj_keys.append(key)
@@ -35317,27 +35324,127 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         print(f"Cache updated: removed {len(keys_to_remove)} entry/entries for ID {numeric_id}.")
 
     @staticmethod
-    def _items_to_remove(media_identifier: str) -> list[tuple[str, MediaRecord | CollectionRecord]]:
-        """The cached items --rm takes, each once.  As with --del, what is named
-        exactly wins -- its ID:<number>, its key, a file's path, the title of an
-        item with files; only when nothing is (a series' title: the files are its
-        episodes'), every item with a file whose path contains the text."""
+    def _expand_removable_items(
+        candidates: Sequence[tuple[str, MediaRecord | CollectionRecord]],
+    ) -> list[tuple[str, MediaRecord | CollectionRecord]]:
+        """Expand any Series or Season in CANDIDATES to its own episodes,
+        deduplicated by cache key in order.  An empty Series or Season stays as
+        itself so remove() reports 'No files found in cache' instead of
+        falling through to a broader search."""
         items = PLEX_Media.OBJ_BY_ID
-        if media_identifier.upper().startswith('ID:') and media_identifier[3:].isdecimal():
-            numeric_id = int(media_identifier[3:])
-            return [(key, obj) for key, obj in items.items() if int(obj.get('id', 0)) == numeric_id][:1]
-        if media_identifier in items:
-            return [(media_identifier, items[media_identifier])]
-        for path in get_alternative_paths(os.path.normpath(media_identifier), including_path=True):
+        expanded: list[tuple[str, MediaRecord | CollectionRecord]] = []
+        seen: set[str] = set()
+
+        def add_item(k: str, o: MediaRecord | CollectionRecord) -> None:
+            if k not in seen:
+                seen.add(k)
+                expanded.append((k, o))
+
+        for key, obj in candidates:
+            if obj['type'] == 'Series':
+                ep_keys = PLEX_Media._collect_episode_keys_for_series(key)
+                if not ep_keys:
+                    ep_keys = [k for k, o in items.items()
+                               if o['type'] != 'Collection'
+                               and o.get('type', '').rstrip('*') == 'Episode'
+                               and o.get('series_key') == key]
+                eps = [(k, items[k]) for k in ep_keys if k in items]
+                if eps:
+                    for k, o in eps:
+                        add_item(k, o)
+                else:
+                    add_item(key, obj)
+            elif obj['type'] == 'Season':
+                series_key = str(obj.get('series_key') or '')
+                s_str = str(obj.get('S_str') or '')
+                if not s_str:
+                    number = re.search(r'(\d+)', str(obj.get('season') or ''))
+                    s_str = f"S{int(number.group(1)):02d}" if number else ''
+                ep_keys = PLEX_Media._collect_episode_keys_for_season(series_key, s_str) if series_key and s_str else []
+                if not ep_keys and series_key and s_str:
+                    ep_keys = [k for k, o in items.items()
+                               if o['type'] != 'Collection'
+                               and o.get('type', '').rstrip('*') == 'Episode'
+                               and o.get('series_key') == series_key
+                               and o.get('S_str') == s_str]
+                eps = [(k, items[k]) for k in ep_keys if k in items]
+                if eps:
+                    for k, o in eps:
+                        add_item(k, o)
+                else:
+                    add_item(key, obj)
+            else:
+                add_item(key, obj)
+        return expanded
+
+    @staticmethod
+    def _resolve_rm_targets(
+        media_identifier: str,
+    ) -> tuple[list[tuple[str, MediaRecord | CollectionRecord]], str | None]:
+        """Resolve MEDIA_IDENTIFIER for --rm into (items, refusal_reason).
+        Exact ID, key (Series:/Show:/Season:/Episode:/Movie:), file/folder path,
+        or exact title wins; a Series or Season expands to its own episodes
+        only.  An ambiguous title covering multiple series/seasons is refused
+        with its matching keys instead of guessing or sweeping paths."""
+        items = PLEX_Media.OBJ_BY_ID
+        if media_identifier.upper().startswith('ID:'):
+            if media_identifier[3:].isdecimal():
+                numeric_id = int(media_identifier[3:])
+                matched = [(key, obj) for key, obj in items.items() if int(obj.get('id', 0)) == numeric_id][:1]
+                return PLEX_Media._expand_removable_items(matched), None
+            return [], None
+
+        lookup_key = 'Series:' + media_identifier[5:] if media_identifier.startswith('Show:') else media_identifier
+        if lookup_key in items:
+            return PLEX_Media._expand_removable_items([(lookup_key, items[lookup_key])]), None
+        if re.match(r'^(Movie|Series|Show|Season|Episode|Collection):\d+$', media_identifier):
+            return [], None
+
+        alt_paths = [str(p) for p in get_alternative_paths(os.path.normpath(media_identifier), including_path=True)]
+        for path in alt_paths:
             if path in PLEX_Media.OBJ_BY_FILEPATH:
-                return [(key, items[key]) for key in PLEX_Media.OBJ_BY_FILEPATH[path]]
+                matched = [(key, items[key]) for key in PLEX_Media.OBJ_BY_FILEPATH[path] if key in items]
+                return PLEX_Media._expand_removable_items(matched), None
+        cand_set = {p.rstrip('/') for p in alt_paths}
+        dir_matches = [
+            (key, obj) for key, obj in items.items()
+            if obj['type'] in ('Series', 'Season') and (obj.get('file') or '').rstrip('/') in cand_set
+        ]
+        if dir_matches:
+            return PLEX_Media._expand_removable_items(dir_matches), None
+
         text = media_identifier.lower()
         titled = [(key, obj) for key, obj in items.items()
-                  if text in (obj.get('title', '').lower(), (obj.get('originalTitle') or '').lower())]
-        return ([(key, obj) for key, obj in titled if obj.get('files')]
-                or [(key, obj) for key, obj in items.items()
-                    if any(text in file_info.get('filepath', '').lower() for file_info in obj.get('files', {}).values())]
-                or titled)
+                  if obj['type'] != 'Collection'
+                  and text in (obj.get('title', '').lower(), (obj.get('originalTitle') or '').lower())]
+        if titled:
+            folders = [(k, o) for k, o in titled if o['type'] in ('Series', 'Season')]
+            if len(folders) > 1 or (folders and len(titled) > 1):
+                lines = [f"Cannot remove: '{media_identifier}' matches multiple items; name one by its key or ID:"]
+                for k, o in titled:
+                    label = (f"{o.get('series')} / {o.get('title')}"
+                             if o['type'] == 'Season' and o.get('series') else o.get('title', k))
+                    lines.append(f"  my-plex {k} --rm   # ID:{o.get('id', '?')} — {label}")
+                return [], "\n".join(lines)
+            expanded = PLEX_Media._expand_removable_items(titled)
+            with_files: list[tuple[str, MediaRecord | CollectionRecord]] = [
+                (key, obj) for key, obj in expanded if obj['type'] != 'Collection' and obj.get('files')
+            ]
+            return (with_files or expanded), None
+
+        fallback: list[tuple[str, MediaRecord | CollectionRecord]] = [
+            (key, obj) for key, obj in items.items()
+            if obj['type'] != 'Collection'
+            and any(text in file_info.get('filepath', '').lower()
+                    for file_info in obj.get('files', {}).values())
+        ]
+        return fallback, None
+
+    @staticmethod
+    def _items_to_remove(media_identifier: str) -> list[tuple[str, MediaRecord | CollectionRecord]]:
+        """The cached items --rm takes, each once."""
+        found_items, _ = PLEX_Media._resolve_rm_targets(media_identifier)
+        return found_items
 
     @staticmethod
     def remove(media_identifier: str, library_name: str | None = None, rm_spec: str = 'ALL', *,
@@ -35371,9 +35478,21 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             except ValueError:
                 err("00145", f"--rm requires comma-separated numbers/ranges (e.g. --rm 2-25 or --rm 2,5,8), got: '{rm_spec}'")
 
-        found_items = PLEX_Media._items_to_remove(media_identifier)
-        if not found_items:
-            err("00146", f"Cannot remove: no cached item found for '{media_identifier}'")
+        found_items, refusal = PLEX_Media._resolve_rm_targets(media_identifier)
+        if refusal or not found_items:
+            err("00146", refusal or f"Cannot remove: no cached item found for '{media_identifier}'")
+
+        if rm_indices is not None:
+            for _key, obj in found_items:
+                if obj['type'] == 'Collection':
+                    continue
+                files_dict = obj.get('files', {})
+                if not files_dict:
+                    continue
+                max_idx = len(files_dict)
+                invalid = [i for i in rm_indices if i > max_idx]
+                if invalid:
+                    err("00147", f"--rm index {','.join(str(i) for i in sorted(invalid))} out of range (entry has {max_idx} version{'s' if max_idx != 1 else ''})")
 
         # File paths in cache are from the Plex server's perspective.
         # Always use SSH to the Plex server for file operations — do NOT use
@@ -35384,16 +35503,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         remote_host = PLEX_DB_REMOTE_HOST
 
         for key, obj in found_items:
-            files_dict = obj.get('files', {})
+            files_dict: dict[str, FileEntry] = obj.get('files', {}) if obj['type'] != 'Collection' else {}
             if not files_dict:
                 print(f"No files found in cache for '{obj.get('title', key)}'")
                 continue
-
-            if rm_indices is not None:
-                max_idx = len(files_dict)
-                invalid = [i for i in rm_indices if i > max_idx]
-                if invalid:
-                    err("00147", f"--rm index {','.join(str(i) for i in sorted(invalid))} out of range (entry has {max_idx} version{'s' if max_idx != 1 else ''})")
 
             checks: list[tuple[int, str, str, Literal['KEEP', 'EXISTS', 'GONE']]] = []
             for idx, (version, file_info) in enumerate(files_dict.items(), 1):
