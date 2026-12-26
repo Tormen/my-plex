@@ -3863,9 +3863,12 @@ class TestRemoveCommand(unittest.TestCase):
 
     def test_rm_accepts_version_spec(self):
         """--rm must accept optional version indices/ranges argument."""
-        content = self._read_script()
-        self.assertIn("nargs='?'", content.split("'--remove'")[1].split('\n')[0],
-            "--rm must use nargs='?' for optional argument")
+        assert PLEX_Media.argparser is not None
+        parse = PLEX_Media.argparser.parse_args
+        for flag in ('--rm', '--remove'):
+            self.assertEqual(parse([flag, '2-25']).remove, '2-25')
+            self.assertEqual(parse([flag]).remove, 'ALL')
+        self.assertIsNone(parse([]).remove)
 
     def test_rm_spec_passed_to_remove(self):
         """execute_cmd must pass rm_spec= to PLEX_Media.remove()."""
