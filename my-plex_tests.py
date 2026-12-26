@@ -7215,6 +7215,45 @@ class TestMissingOffline(unittest.TestCase):
             self.assertEqual(self._state(), before)
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
+    def test_a_title_and_a_filter_are_one_scope(self):
+        """`my-plex --missing 'A Series' 'year>1990'` ended in ERROR 00167: the
+        title gave the series alone, the filter its episodes, and no item was
+        both.  The first command is the one --help missing shows, as it shows it."""
+        shown = subprocess.run([sys.executable, MAIN_SCRIPT, '--help', 'missing'],
+                               capture_output=True, text=True, timeout=E2E_TIMEOUT)
+        example = re.search(r"^\s*my-plex (--missing Tagesschau '[^']+')", shown.stdout, re.MULTILINE)
+        assert example is not None, shown.stdout
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            cache_file = os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'rb') as f:
+                cache = pickle.load(f)
+            series = cache['obj_by_id']['Series:10']
+            series.update({'file': self.dir, 'title': 'Tagesschau', 'originalTitle': 'Tagesschau'})
+            for key in ('Episode:12', 'Episode:13'):
+                cache['obj_by_id'][key].update({'series': 'Tagesschau', 'year': 2021})
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            self._list_on_disk('tmdb', 9)
+            env = dict(_fake_ssh_env(), http_proxy='http://127.0.0.1:9', https_proxy='http://127.0.0.1:9')
+
+            def said(words: list[str]) -> tuple[int, str]:
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', *words, '--source', self.SOURCE],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env)
+                return r.returncode, r.stdout + r.stderr
+            for words in (shlex.split(example.group(1)), ['--missing', 'year>2020', 'Tagesschau'],
+                          ['--missing', 'Tagesschau', 'lang:fr'], ['--missing', 'Tagesschau', 'year>2020', 'lang:fr']):
+                with self.subTest(words):
+                    rc, out = said(words)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn('Teil 3', out)
+            # Both words still have to match
+            for words in (['--missing', 'Tagesschau', 'year>2021'], ['--missing', 'Some Movie', 'lang:fr']):
+                with self.subTest(words):
+                    rc, out = said(words)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn('ERROR 00167', out)
+
 
 class TestMissingE2E(unittest.TestCase):
     """End-to-end tests for --missing."""
@@ -12769,6 +12808,31 @@ class TestUniversalScope(unittest.TestCase):
                 with self.subTest(scope=scope, command=command):
                     self.assertEqual((before, last), (after, after))
                     self.assertNotEqual(after, alone)
+
+    def test_a_title_names_what_its_key_names(self):
+        """A series by its title was the series alone, by its key its episodes and
+        seasons too: --remux 'A Series' found no file, --remux Series:42 all of them."""
+        from unittest import mock
+        with open(os.path.join(os.path.dirname(_fixture_conf()), 'cache.pkl'), 'rb') as f:
+            cache = pickle.load(f)
+        mp = _main_module()
+        with mock.patch.multiple(mp.PLEX_Media, OBJ_BY_ID=cache['obj_by_id'], OBJ_BY_FILEPATH=cache['obj_by_filepath'],
+                                 OBJ_BY_SERIES=cache['obj_by_series'], OBJ_BY_LIBRARY=cache['obj_by_library'],
+                                 OBJ_BY_SERIES_EPISODES=cache['obj_by_series_episodes']):
+            def keys(*tokens: str) -> list[str]:
+                return [key for key, _ in mp._get_universal_scope(list(tokens))]
+            whole = ['Series:10', 'Episode:12', 'Episode:13', 'Season:11']
+            self.assertEqual(keys('Series:10'), whole)
+            self.assertEqual(keys('une serie'), whole)
+            self.assertEqual(sorted(keys('Season 1')), ['Episode:12', 'Episode:13', 'Season:11'])
+            self.assertEqual(keys('Une Serie', 'lang:fr'), ['Episode:12', 'Episode:13'])
+            self.assertEqual(keys('Une Serie', 'Episode 2'), ['Episode:13'])
+            self.assertEqual(keys('Some Movie'), ['Movie:1'])
+            cache['obj_by_id']['Series:10']['originalTitle'] = 'Eine Serie'
+            self.assertEqual(keys('Eine Serie', 'lang:fr'), ['Episode:12', 'Episode:13'])
+            # 'e' is in the title of the series, of its season and of its episodes: each once
+            self.assertEqual(sorted(k for k in keys('e') if not k.startswith('Movie')), sorted(whole))
+            self.assertEqual(len(keys('e')), len(set(keys('e'))))
 
     def test_a_pipeline_s_scope_is_one_word_too(self):
         """As with --sort-new: `my-plex Serie --cleanup` trashed the junk of every

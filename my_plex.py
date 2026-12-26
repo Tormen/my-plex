@@ -5010,6 +5010,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Plex ID             12345")
             print("  full filepath       /Volumes/2/watch.v/.../Foo.mkv")
             print("  title (free text)   'Le Samouraï'    bodyguard")
+            print("                      (or original title; a series or season: its episodes too)")
             print()
             print("  filter expression   field:value   field>value   field<value   field=value")
             print("    type:movie / type:series / type:season / type:episode  (PLEX object type)")
@@ -6472,7 +6473,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    - Plex ID:     my-plex --missing ID:4215")
             print("    - Filepath:    my-plex --missing /j2/watch.v/lib5/wer.weiss.denn.sowas_[quiz]")
             print("    - Several words, one scope (AND-combined, as for every SCOPE):")
-            print("                   my-plex --missing Tagesschau 'year>2020'   (each series in it)")
+            print("                   my-plex --missing Tagesschau 'year>2020'   (each series called so")
+            print("                   that has an episode of a year after 2020)")
             print()
             print("EPISODE SOURCES:")
             print("  --source tvdb             TVDB v4 API (requires TVDB_API_KEY in config)")
@@ -37431,8 +37433,8 @@ def missing_series_refs(tokens: list[str]) -> list[str]:
     """The series `--missing TOKENS` names, each once.  One token is the
     series reference itself: resolve_series_for_episodes resolves it and
     reports an ambiguity.  Several are one scope, AND-combined as for every
-    SCOPE-taking command (`--missing Une Serie`: both words): the series of
-    its items -- or, when it holds none, the words as one title, which the
+    SCOPE-taking command (`--missing Une Serie 'year>2020'`: all three): the
+    series of its items -- or, when it holds none, the words as one title, which the
     resolver then reports as not found."""
     if len(tokens) == 1:
         return tokens
@@ -38875,9 +38877,10 @@ def _get_universal_scope(scope_tokens: ScopeTarget) -> list[ScopeItem]:
     Accepts a list (or tuple) of scope tokens.  Each token can be ANY of:
       - None or '' (skipped)
       - a library name        → all items in that library
-      - a cache key           → that single item (Series/Season scopes expand)
+      - a cache key           → that item, a Series/Season with its episodes
       - a full filepath       → item(s) owning that file
-      - a title (free text)   → title-substring search
+      - a title (free text)   → every item whose title or original title
+                                contains it, a Series/Season with its episodes
       - a filter expression   → lang:fr / year>2020 / original_lang:french / etc.
       - a compound expr       → 'lang:fr AND year>2020' (handled internally)
 
@@ -39002,52 +39005,50 @@ def _get_disk_map_scope(target: ScopeTarget) -> list[ScopeItem]:
                 if obj and (obj.get('file') or obj.get('files')):
                     items.append((key, obj))
     else:
-        # Single media item by cache key or title
+        # Media items by cache key or title -- both name the same
         obj = PLEX_Media.OBJ_BY_ID.get(target)
-        if not obj:
-            # Try title search
-            target_lower = target.lower()
-            for key, o in PLEX_Media.OBJ_BY_ID.items():
-                title = o.get('title', '')
-                if title and target_lower in title.lower():
-                    if o.get('file') or o.get('files'):
-                        items.append((key, o))
-        elif obj.get('type_str') == 'Series':
-            # Expand Show → all episodes + the Show itself (for series dir markers)
-            items.append((target, obj))
-            series_key = target
-            episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
-            for _s_str, eps in episodes.items():
-                for _e_str, versions in eps.items():
-                    for _version, ep_keys in versions.items():
-                        for ek in ep_keys:
-                            ep_obj = PLEX_Media.OBJ_BY_ID.get(ek)
-                            if ep_obj and (ep_obj.get('file') or ep_obj.get('files')):
-                                items.append((ek, ep_obj))
-            # Also add Season objects for season dir markers
-            series_seasons = PLEX_Media.OBJ_BY_SERIES.get(series_key, {})
-            for _s_str, season_key in series_seasons.items():
-                s_obj = PLEX_Media.OBJ_BY_ID.get(season_key)
-                if s_obj:
-                    items.append((season_key, s_obj))
-        elif obj.get('type_str') == 'Season':
-            # Expand Season → all episodes in this season + the Season itself
-            items.append((target, obj))
-            series_key = obj.get('series_key', '')
-            season_raw = str(obj.get('season', ''))
-            # Extract number from "Season 3" or "3" or "S03"
-            season_match = re.search(r'(\d+)', season_raw)
-            S_str = f"S{int(season_match.group(1)):02d}" if season_match else ''
-            episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).get(S_str, {})
-            for _e_str, versions in episodes.items():
-                for _version, ep_keys in versions.items():
-                    for ek in ep_keys:
-                        ep_obj = PLEX_Media.OBJ_BY_ID.get(ek)
-                        if ep_obj and (ep_obj.get('file') or ep_obj.get('files')):
-                            items.append((ek, ep_obj))
-        elif obj.get('file') or obj.get('files'):
-            items.append((target, obj))
+        if obj:
+            return _item_and_its_parts(target, obj)
+        target_lower = target.lower()
+        named: dict[str, ScopeRecord] = {}   # an episode is named by its own title and by its series': once
+        for key, o in PLEX_Media.OBJ_BY_ID.items():
+            titles = (o.get('title') or '', o.get('originalTitle') or '')
+            if any(target_lower in title.lower() for title in titles) and (o.get('file') or o.get('files')):
+                named.update(_item_and_its_parts(key, o))
+        return list(named.items())
     return items
+
+
+def _item_and_its_parts(key: str, obj: ScopeRecord) -> list[ScopeItem]:
+    """What naming one item names, for a command that works on files: a Series
+    with its episodes and seasons, a Season with its episodes, any other item
+    itself.  An episode or item without a file is left out."""
+    def with_files(episodes: dict[str, dict[str, list[str]]]) -> list[ScopeItem]:
+        found: list[ScopeItem] = []
+        for versions in episodes.values():
+            for episode_keys in versions.values():
+                for episode_key in episode_keys:
+                    episode = PLEX_Media.OBJ_BY_ID.get(episode_key)
+                    if episode and (episode.get('file') or episode.get('files')):
+                        found.append((episode_key, episode))
+        return found
+
+    if obj.get('type_str') == 'Series':
+        items: list[ScopeItem] = [(key, obj)]   # itself too: its folder can hold markers, as a season's can
+        for episodes in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(key, {}).values():
+            items.extend(with_files(episodes))
+        for season_key in PLEX_Media.OBJ_BY_SERIES.get(key, {}).values():
+            season = PLEX_Media.OBJ_BY_ID.get(season_key)
+            if season:
+                items.append((season_key, season))
+        return items
+    if obj.get('type_str') == 'Season':
+        # The number of "Season 3", "3" or "S03"
+        number = re.search(r'(\d+)', str(obj.get('season', '')))
+        s_str = f"S{int(number.group(1)):02d}" if number else ''
+        return [(key, obj), *with_files(PLEX_Media.OBJ_BY_SERIES_EPISODES.get(str(obj.get('series_key', '')), {}).get(s_str, {}))]
+    return [(key, obj)] if obj.get('file') or obj.get('files') else []
+
 
 def _get_all_filepaths(obj: ScopeRecord) -> list[str]:
     """Get all file paths from a cache entry.
