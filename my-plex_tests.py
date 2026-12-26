@@ -20811,6 +20811,131 @@ class TestReadingTheCacheTakesNoLock(unittest.TestCase):
             self.assertRegex(out.getvalue(), rf"ERROR \d{{5}} \[\d+\]: cannot create the cache lock {re.escape(lock)}")
 
 
+class TestCacheLock(unittest.TestCase):
+    """CacheLock must lock one stable file without truncating, replacing, or
+    unlinking it, and remove only its own .progress file while still locked.
+    When __exit__ unlinked the path, a waiter B kept the old inode while a
+    third writer C created and locked a brand-new inode simultaneously."""
+
+    def test_three_writers_exclude_on_same_stable_file(self) -> None:
+        import threading
+        from unittest import mock
+        m = _main_module()
+        with tempfile.TemporaryDirectory() as d:
+            lock_path = os.path.join(d, 'cache.lock')
+            b_waiting = threading.Event()
+            b_entered = threading.Event()
+            b_release = threading.Event()
+            c_entered = threading.Event()
+            errors: list[BaseException] = []
+            b_inos: list[int | None] = []
+            c_inos: list[int | None] = []
+
+            orig_read_progress = m.CacheLock.read_progress
+
+            def track_read_progress(path: str) -> str:
+                if path == lock_path:
+                    b_waiting.set()
+                return str(orig_read_progress(path))
+
+            def run_b() -> None:
+                try:
+                    with m.CacheLock(lock_path) as lock_b:
+                        b_inos.append(os.stat(lock_path).st_ino if os.path.exists(lock_path) else None)
+                        lock_b.write_progress('B holding')
+                        b_entered.set()
+                        b_release.wait(timeout=10)
+                except BaseException as exc:
+                    errors.append(exc)
+                    b_entered.set()
+
+            def run_c() -> None:
+                try:
+                    with m.CacheLock(lock_path):
+                        c_inos.append(os.stat(lock_path).st_ino if os.path.exists(lock_path) else None)
+                        c_entered.set()
+                except BaseException as exc:
+                    errors.append(exc)
+                    c_entered.set()
+
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(sys, 'stdin', io.StringIO('')), \
+                 mock.patch.object(m.CacheLock, 'read_progress', staticmethod(track_read_progress)):
+                lock_a = m.CacheLock(lock_path)
+                lock_a.__enter__()
+                ino_a = os.stat(lock_path).st_ino
+                t_b: threading.Thread | None = None
+                t_c: threading.Thread | None = None
+                try:
+                    t_b = threading.Thread(target=run_b, daemon=True)
+                    t_b.start()
+                    self.assertTrue(b_waiting.wait(timeout=5), "B never opened the lock and began waiting")
+
+                    lock_a.__exit__(None, None, None)
+                    self.assertTrue(b_entered.wait(timeout=5), "B did not take its already-open lock after A exited")
+
+                    t_c = threading.Thread(target=run_c, daemon=True)
+                    t_c.start()
+                    self.assertFalse(c_entered.wait(timeout=1.2), "C entered while B still held the lock")
+                    self.assertTrue(os.path.exists(lock_path), "A removed the lock file on exit")
+                    self.assertEqual(orig_read_progress(lock_path), 'B holding')
+
+                    b_release.set()
+                    t_b.join(timeout=5)
+                    self.assertTrue(c_entered.wait(timeout=5), "C did not acquire the lock after B released")
+                    t_c.join(timeout=5)
+                finally:
+                    lock_a.__exit__(None, None, None)
+                    b_release.set()
+                    if t_b is not None:
+                        t_b.join(timeout=5)
+                    if t_c is not None:
+                        t_c.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            assert t_b is not None and t_c is not None
+            self.assertFalse(t_b.is_alive())
+            self.assertFalse(t_c.is_alive())
+            self.assertTrue(os.path.exists(lock_path), "the stable lock file must remain on disk")
+            self.assertEqual(b_inos, [ino_a], "B must observe the exact same inode as A")
+            self.assertEqual(c_inos, [ino_a], "C must observe the exact same inode as A")
+            self.assertEqual(os.stat(lock_path).st_ino, ino_a)
+            self.assertFalse(os.path.exists(lock_path + '.progress'), "progress file must be removed on exit")
+
+    def test_existing_lock_file_is_not_truncated_and_progress_removed_while_locked(self) -> None:
+        import fcntl as real_fcntl
+        from unittest import mock
+        m = _main_module()
+        with tempfile.TemporaryDirectory() as d:
+            lock_path = os.path.join(d, 'cache.lock')
+            progress_path = lock_path + '.progress'
+            with open(lock_path, 'wb') as f:
+                f.write(b'keep-stable-inode\n')
+            ino_before = os.stat(lock_path).st_ino
+
+            real_flock = real_fcntl.flock
+            progress_at_unlock: list[bool] = []
+
+            def spy_flock(fd: int, operation: int) -> None:
+                if operation == real_fcntl.LOCK_UN:
+                    progress_at_unlock.append(os.path.exists(progress_path))
+                real_flock(fd, operation)
+
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(m.fcntl, 'flock', side_effect=spy_flock):
+                with m.CacheLock(lock_path) as lock:
+                    lock.write_progress('working')
+                    self.assertTrue(os.path.exists(progress_path))
+
+            self.assertEqual(progress_at_unlock, [False],
+                             "holder's .progress file must be removed while still locked")
+            self.assertFalse(os.path.exists(progress_path))
+            self.assertTrue(os.path.exists(lock_path))
+            self.assertEqual(os.stat(lock_path).st_ino, ino_before)
+            with open(lock_path, 'rb') as f:
+                self.assertEqual(f.read(), b'keep-stable-inode\n', "CacheLock truncated the existing lock file")
+
+
 class TestAtomicPickleWrites(unittest.TestCase):
     """Every pickle written to a FILE goes through _atomic_pickle_dump.
 
@@ -29414,7 +29539,7 @@ class TestSortToken(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
-    'cache':      [TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
+    'cache':      [TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,

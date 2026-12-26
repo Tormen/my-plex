@@ -9944,13 +9944,12 @@ class CacheLock:
     def __init__(self, lock_file: str) -> None:
         self.lock_file = lock_file
         self.lock_fd: io.TextIOWrapper | None = None
+        self._locked: bool = False
 
     def write_progress(self, message: str) -> None:
-        """Write progress message directly to the lock file"""
-        if self.lock_fd:
+        """Write progress message to the lock's separate progress file"""
+        if self.lock_fd and self._locked:
             try:
-                # Write to a separate progress file instead of the lock file itself
-                # This avoids issues with reading from a file that's open for writing
                 progress_file = self.lock_file + ".progress"
                 with open(progress_file, 'w') as f:
                     f.write(message)
@@ -9961,7 +9960,7 @@ class CacheLock:
 
     @staticmethod
     def read_progress(lock_file: str) -> str:
-        """Read progress message from the lock file"""
+        """Read progress message from the lock's separate progress file"""
         try:
             progress_file = lock_file + ".progress"
             with open(progress_file, 'r') as f:
@@ -9969,12 +9968,36 @@ class CacheLock:
         except OSError:
             return "Initializing..."
 
+    def _release_and_close(self) -> None:
+        """Remove holder's progress file while still locked, then unlock and close."""
+        if self.lock_fd:
+            try:
+                if self._locked:
+                    # Remove progress while holding LOCK_EX so the next waiter
+                    # cannot acquire the lock and write its own .progress before ours is unlinked.
+                    try:
+                        os.remove(self.lock_file + ".progress")
+                    except OSError:
+                        pass
+                    try:
+                        fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    self._locked = False
+            finally:
+                try:
+                    self.lock_fd.close()
+                finally:
+                    self.lock_fd = None
+
     def __enter__(self) -> CacheLock:
         import select
         import sys
 
         try:
-            self.lock_fd = open(self.lock_file, 'w', buffering=1)  # Line buffering for better visibility
+            # Open without truncating, replacing, or removing so every writer
+            # locks the same stable file/inode across acquisitions.
+            self.lock_fd = open(self.lock_file, 'a', buffering=1)
         except OSError as e:
             err("00058",
                 f"cannot create the cache lock {self.lock_file}: {e.strerror or e}\n"
@@ -9983,77 +10006,82 @@ class CacheLock:
                 f"  - its folder is not writable by this user (a sandbox, another user's ~/.my-plex)\n"
                 f"  - LOCK_FILE in the config names a folder that does not exist")
 
-        # Try non-blocking lock first to detect if we need to wait
         try:
-            fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Got the lock immediately - write initial progress
-            self.write_progress("Cache rebuild started...")
-        except BlockingIOError:
-            # Lock is held by another process
-            print("\n" + "="*76, flush=True)
-            print("CACHE IS CURRENTLY LOCKED", flush=True)
-            print("="*76, flush=True)
-            print("Cache is currently being updated by another process.", flush=True)
-            print("Waiting for lock to be released...", flush=True)
-            print("\nPress 'q' + ENTER to quit", flush=True)
-            print("="*76 + "\n", flush=True)
+            # Try non-blocking lock first to detect if we need to wait
+            try:
+                fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._locked = True
+                # Got the lock immediately - write initial progress
+                self.write_progress("Cache rebuild started...")
+            except BlockingIOError:
+                # Lock is held by another process
+                print("\n" + "="*76, flush=True)
+                print("CACHE IS CURRENTLY LOCKED", flush=True)
+                print("="*76, flush=True)
+                print("Cache is currently being updated by another process.", flush=True)
+                print("Waiting for lock to be released...", flush=True)
+                print("\nPress 'q' + ENTER to quit", flush=True)
+                print("="*76 + "\n", flush=True)
 
-            # Display initial progress immediately
-            last_progress = CacheLock.read_progress(self.lock_file)
-            last_line_len = 0
-            line = f"Progress: {last_progress}"
-            last_line_len = len(line)
-            print(f"{line} ", end='', flush=True)
+                # Display initial progress immediately
+                last_progress = CacheLock.read_progress(self.lock_file)
+                line = f"Progress: {last_progress}"
+                last_line_len = len(line)
+                print(f"{line} ", end='', flush=True)
 
-            # Wait for lock with ability to quit and show progress
-            while True:
-                # Try to acquire lock with a short timeout
-                try:
-                    fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    # Got the lock!
-                    break
-                except BlockingIOError:
-                    # Still locked, check for user input and update progress
-                    # Use select with 0.5 second timeout to check for input
-                    readable, _, _ = select.select([sys.stdin], [], [], 0.5)
-                    if readable:
-                        user_input = sys.stdin.readline().strip().lower()
-                        if user_input == 'q':
-                            print("\nUser cancelled. Exiting...", flush=True)
-                            self.lock_fd.close()
-                            sys.exit(0)
+                stdin_readable = sys.stdin is not None
+                # Wait for lock with ability to quit and show progress
+                while True:
+                    # Try to acquire lock with a short timeout
+                    try:
+                        fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self._locked = True
+                        break
+                    except BlockingIOError:
+                        # Still locked, check for user input and update progress
+                        if stdin_readable:
+                            try:
+                                readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                            except (OSError, ValueError, AttributeError, TypeError):
+                                stdin_readable = False
+                                time.sleep(0.5)
+                                readable = []
+                            if readable:
+                                user_input = sys.stdin.readline()
+                                if user_input == '':
+                                    stdin_readable = False
+                                    time.sleep(0.5)
+                                elif user_input.strip().lower() == 'q':
+                                    print("\nUser cancelled. Exiting...", flush=True)
+                                    self.lock_fd.close()
+                                    self.lock_fd = None
+                                    sys.exit(0)
+                        else:
+                            time.sleep(0.5)
 
-                    # Read and display progress from lock file - only update if changed
-                    current_progress = CacheLock.read_progress(self.lock_file)
-                    if current_progress != last_progress:
-                        line = f"Progress: {current_progress}"
-                        # Pad with spaces to clear leftover chars from longer previous line
-                        padding = max(0, last_line_len - len(line))
-                        print(f"\r{line}{' ' * padding}", end='', flush=True)
-                        last_line_len = len(line)
-                        last_progress = current_progress
-                    # Continue waiting
+                        # Read and display progress from lock file - only update if changed
+                        current_progress = CacheLock.read_progress(self.lock_file)
+                        if current_progress != last_progress:
+                            line = f"Progress: {current_progress}"
+                            # Pad with spaces to clear leftover chars from longer previous line
+                            padding = max(0, last_line_len - len(line))
+                            print(f"\r{line}{' ' * padding}", end='', flush=True)
+                            last_line_len = len(line)
+                            last_progress = current_progress
 
-            print("\n\n" + "="*76, flush=True)
-            print("LOCK ACQUIRED - CONTINUING", flush=True)
-            print("="*76 + "\n", flush=True)
+                self.write_progress("Cache rebuild started...")
+                print("\n\n" + "="*76, flush=True)
+                print("LOCK ACQUIRED - CONTINUING", flush=True)
+                print("="*76 + "\n", flush=True)
+        except BaseException:
+            self._release_and_close()
+            raise
 
         return self
 
     def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None,
                  exc_tb: object) -> Literal[False]:
-        if self.lock_fd:
-            fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_UN)
-            self.lock_fd.close()
-            try:
-                os.remove(self.lock_file)
-            except OSError:
-                pass
-            try:
-                progress_file = self.lock_file + ".progress"
-                os.remove(progress_file)
-            except OSError:
-                pass
+        self._release_and_close()
         return False
 
 def load_cache() -> None:
