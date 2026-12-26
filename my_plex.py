@@ -31678,24 +31678,45 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         """Roll back --naming renames using the sidecar's naming_original.
 
         Scope-restricted when SCOPE is given (an entry qualifies when its
-        path IS one of the scope items' paths or lives underneath one).
-        Children revert before parent dirs (deepest paths first)."""
+        path matches an item in scope: the item's own file(s) — never its
+        parent folder — plus, for Series/Season/Movie objects, the folders
+        they own).  Children revert before parent dirs (deepest paths first)."""
         candidates: list[tuple[str, dict[str, Any]]] = []
         for path, sidecar_value in sidecar.items():
             sidecar_entry: PlainData = sidecar_value    # the sidecar is JSON: each value is checked here
             if isinstance(sidecar_entry, dict) and sidecar_entry.get('naming_original'):
                 candidates.append((path, sidecar_entry))
         if scope:
-            scope_paths: set[str] = set()
+            explicit_filepaths: set[str] = set()
+            for tok in scope:
+                if _resolve_target_to_cache_keys_via_filepath(tok):
+                    explicit_filepaths.add(tok)
+                    for alt in get_alternative_paths(tok, including_path=False):
+                        if isinstance(alt, str):
+                            explicit_filepaths.add(alt)
+            library_roots = _library_roots()
+            scope_exact: set[str] = set()
+            scope_dirs: set[str] = set()
             for _key, _obj in _get_universal_scope(scope):
-                _fp = _obj.get('file')
-                if _fp:
-                    scope_paths.add(_fp)
-                    scope_paths.add(os.path.dirname(_fp))
+                _obj_type = _obj.get('type', '')
+                if _obj_type in ('Series', 'Season'):
+                    _fp = _obj.get('file')
+                    if _fp:
+                        scope_dirs.add(_fp)
+                else:
+                    _fps = _get_all_filepaths(_obj)
+                    if explicit_filepaths and any(fp in explicit_filepaths for fp in _fps):
+                        scope_exact.update(fp for fp in _fps if fp in explicit_filepaths)
+                    else:
+                        scope_exact.update(_fps)
+                        if _obj_type == 'Movie':
+                            _mdir = derive_naming_paths(_obj, library_roots).get('movie_dir')
+                            if _mdir:
+                                scope_exact.add(_mdir)
             def _in_scope(path: str) -> bool:
-                return any(path == sp or path.startswith(sp + os.sep)
-                           or sp.startswith(path + os.sep)
-                           for sp in scope_paths)
+                return path in scope_exact or any(
+                    path == sp or path.startswith(sp + os.sep) for sp in scope_dirs
+                )
             candidates = [(p, e) for p, e in candidates if _in_scope(p)]
         if not candidates:
             print("  No naming_original entries found — nothing to revert.")
@@ -38764,6 +38785,8 @@ def _is_scope_filter_token(token: object) -> TypeGuard[str]:
     `Movie` is not in `_SCOPE_FILTER_FIELDS`.
     """
     if not isinstance(token, str) or not token:
+        return False
+    if token.startswith('/'):
         return False
     if token in ('(', ')', 'AND', 'OR', 'NOT'):
         return True
@@ -50997,7 +51020,20 @@ def main():
     _reinject_variadic('mismatched',                '--mismatched')
     _reinject_variadic('junk',                      '--junk')
     _reinject_variadic('orphaned',                  '--orphaned')
-    _reinject_variadic('naming',                    '--naming')
+    if safe_getattr(args, 'naming', None) is not None:
+        # Scope tokens after --revert / --resolve / --try (or before --naming)
+        # land in CMD_OR_PLEXOBJECT / remaining_args once a sub-flag closes
+        # --naming's nargs='*' window; fold them into args.naming so they reach
+        # _list_naming / _naming_revert instead of falling through to --info.
+        _naming_val: VariadicArg = safe_getattr(args, 'naming', None)
+        _naming_extra = [t for t in remaining_args if not t.startswith('-')]
+        remaining_args = [t for t in remaining_args if t.startswith('-')]
+        if _naming_extra:
+            _existing: list[str] = (_naming_val if isinstance(_naming_val, list)
+                                    else ([_naming_val] if _naming_val and _naming_val is not True else []))
+            args.naming = _existing + _naming_extra
+        args.CMD_OR_PLEXOBJECT = None
+    _reinject_variadic('naming',                    '--naming', prefer_obj_arg_when_bare=False)
     if _rename_list := safe_getattr(args, 'rename_list', None):
         remaining_args.extend(['--rename-list', _rename_list])
     # --revert is --naming's sub-flag — keep it adjacent to the re-injected command.

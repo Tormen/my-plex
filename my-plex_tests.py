@@ -16512,6 +16512,217 @@ class TestNaming(unittest.TestCase):
         end = content.index('\n    )', idx)
         self.assertIn("'naming'", content[idx:end])
 
+    def test_revert_respects_scope_for_all_targets_and_arg_order(self) -> None:
+        """--naming --revert SCOPE must honour SCOPE whether placed after
+        --revert or before it, and a file's scope must never take in its folder
+        or sibling entries."""
+        d = tempfile.mkdtemp(prefix='my-plex-naming-revert-')
+        self.addCleanup(shutil.rmtree, d, True)
+        cache_file = os.path.join(d, 'cache.pkl')
+        disk_map_file = os.path.join(d, 'disk_map.json')
+        conf_file = os.path.join(d, 'my-plex.conf')
+
+        lib1_root = os.path.join(d, 'library1')
+        lib2_root = os.path.join(d, 'library2')
+        s1_dir = os.path.join(lib1_root, 'series.one')
+        s1_s09_dir = os.path.join(s1_dir, 's09')
+        ep101 = os.path.join(s1_s09_dir, 'S09E47 - renamed.mkv')
+        ep102 = os.path.join(s1_s09_dir, 'S09E48 - renamed.mkv')
+        ep103 = os.path.join(s1_s09_dir, 'S09E49 - untouched.mkv')
+        s2_dir = os.path.join(lib1_root, 'series.two')
+        s2_s01_dir = os.path.join(s2_dir, 's01')
+        ep201 = os.path.join(s2_s01_dir, 'S01E01 - renamed.mkv')
+        m1_dir = os.path.join(lib2_root, 'movie.one.(2020)')
+        m1_file = os.path.join(m1_dir, 'movie.one.2020.mkv')
+
+        obj_by_id: dict[str, dict[str, Any]] = {
+            'Series:10': {
+                'key': 'Series:10', 'type': 'Series', 'type_str': 'Series',
+                'library': 'library1', 'title': 'Series One', 'year': 2020,
+                'file': s1_dir, 'members': ['S09'],
+            },
+            'Season:109': {
+                'key': 'Season:109', 'type': 'Season', 'type_str': 'Season',
+                'library': 'library1', 'title': 'Season 09', 'season': 9,
+                'S_str': 'S09', 'series_key': 'Series:10',
+                'file': s1_s09_dir, 'members': ['E47', 'E48', 'E49'],
+            },
+            'Episode:101': {
+                'key': 'Episode:101', 'type': 'Episode', 'type_str': 'Episode',
+                'library': 'library1', 'title': 'Ep 47', 'series_title': 'Series One',
+                'series_key': 'Series:10', 'S_str': 'S09', 'E_str': 'E47',
+                'S_idx': 9, 'E_idx': 47, 'file': ep101,
+                'files': {'default': {'filepath': ep101}},
+            },
+            'Episode:102': {
+                'key': 'Episode:102', 'type': 'Episode', 'type_str': 'Episode',
+                'library': 'library1', 'title': 'Ep 48', 'series_title': 'Series One',
+                'series_key': 'Series:10', 'S_str': 'S09', 'E_str': 'E48',
+                'S_idx': 9, 'E_idx': 48, 'file': ep102,
+                'files': {'default': {'filepath': ep102}},
+            },
+            'Episode:103': {
+                'key': 'Episode:103', 'type': 'Episode', 'type_str': 'Episode',
+                'library': 'library1', 'title': 'Ep 49', 'series_title': 'Series One',
+                'series_key': 'Series:10', 'S_str': 'S09', 'E_str': 'E49',
+                'S_idx': 9, 'E_idx': 49, 'file': ep103,
+                'files': {'default': {'filepath': ep103}},
+            },
+            'Series:20': {
+                'key': 'Series:20', 'type': 'Series', 'type_str': 'Series',
+                'library': 'library1', 'title': 'Series Two', 'year': 2021,
+                'file': s2_dir, 'members': ['S01'],
+            },
+            'Season:201': {
+                'key': 'Season:201', 'type': 'Season', 'type_str': 'Season',
+                'library': 'library1', 'title': 'Season 01', 'season': 1,
+                'S_str': 'S01', 'series_key': 'Series:20',
+                'file': s2_s01_dir, 'members': ['E01'],
+            },
+            'Episode:201': {
+                'key': 'Episode:201', 'type': 'Episode', 'type_str': 'Episode',
+                'library': 'library1', 'title': 'Ep 1', 'series_title': 'Series Two',
+                'series_key': 'Series:20', 'S_str': 'S01', 'E_str': 'E01',
+                'S_idx': 1, 'E_idx': 1, 'file': ep201,
+                'files': {'default': {'filepath': ep201}},
+            },
+            'Movie:30': {
+                'key': 'Movie:30', 'type': 'Movie', 'type_str': 'Movie',
+                'library': 'library2', 'title': 'Movie One', 'year': 2020,
+                'file': m1_file, 'files': {'default': {'filepath': m1_file}},
+            },
+        }
+        from datetime import datetime as _dt
+        _now = _dt(2026, 1, 1)
+        cache_data: dict[str, Any] = {
+            'obj_by_id': obj_by_id,
+            'obj_by_library': {
+                'library1': {
+                    'Series': ['Series:10', 'Series:20'],
+                    'Season': ['Season:109', 'Season:201'],
+                    'Episode': ['Episode:101', 'Episode:102', 'Episode:103', 'Episode:201'],
+                },
+                'library2': {'Movie': ['Movie:30']},
+            },
+            'obj_by_movie': {'Movie:30': {'default': m1_file}},
+            'obj_by_series': {
+                'Series:10': {'S09': 'Season:109'},
+                'Series:20': {'S01': 'Season:201'},
+            },
+            'obj_by_series_episodes': {
+                'Series:10': {'S09': {
+                    'E47': {'default': ['Episode:101']},
+                    'E48': {'default': ['Episode:102']},
+                    'E49': {'default': ['Episode:103']},
+                }},
+                'Series:20': {'S01': {'E01': {'default': ['Episode:201']}}},
+            },
+            'obj_by_filepath': {
+                s1_dir: ['Series:10'], s1_s09_dir: ['Season:109'],
+                ep101: ['Episode:101'], ep102: ['Episode:102'], ep103: ['Episode:103'],
+                s2_dir: ['Series:20'], s2_s01_dir: ['Season:201'],
+                ep201: ['Episode:201'], m1_file: ['Movie:30'],
+            },
+            'library_stats': {
+                'updatedAt': {'library1': _now, 'library2': _now},
+                'plexUpdatedAt': {'library1': _now, 'library2': _now},
+                'type': {'library1': 'Series', 'library2': 'Movie'},
+                'locations': {'library1': [lib1_root], 'library2': [lib2_root]},
+                'language': {'library1': 'en', 'library2': 'en'},
+                'agent': {'library1': 'tv.plex.agents.series', 'library2': 'tv.plex.agents.movie'},
+                'itemsCount': {'library1': 2, 'library2': 1},
+                'episodesCount': {'library1': 4, 'library2': 0},
+                'totalDuration': {'library1': 0, 'library2': 0},
+                'totalStorage': {'library1': 0, 'library2': 0},
+                'language_distribution': {'library1': {}, 'library2': {}},
+            },
+            'plex_labels_index': {},
+            'obj_by_ondisk_label': {},
+            'library_object_counts': {},
+        }
+        with open(cache_file, 'wb') as f:
+            pickle.dump(cache_data, f)
+        sidecar: dict[str, dict[str, Any]] = {
+            ep101:      {'naming_original': 'ep47_orig.mkv',    'is_dir': False},
+            ep102:      {'naming_original': 'ep48_orig.mkv',    'is_dir': False},
+            s1_s09_dir: {'naming_original': 'Season 09',        'is_dir': True},
+            ep201:      {'naming_original': 's01e01_orig.mkv',  'is_dir': False},
+            m1_dir:     {'naming_original': 'Movie One (2020)', 'is_dir': True},
+            m1_file:    {'naming_original': 'Movie.One.mkv',    'is_dir': False},
+        }
+        with open(disk_map_file, 'w', encoding='utf-8') as f:
+            json.dump(sidecar, f)
+        with open(conf_file, 'w', encoding='utf-8') as f:
+            f.write(
+                f"CACHE_FILE = {cache_file!r}\n"
+                f"LOCK_FILE = {os.path.join(d, 'cache.lock')!r}\n"
+                f"DISK_MAP_FILE = {disk_map_file!r}\n"
+                "PLEX_DB_REMOTE_HOST = ''\n"
+            )
+
+        def run_cli(*extra: str) -> str:
+            r = subprocess.run(
+                [sys.executable, MAIN_SCRIPT, '--config', conf_file, '--offline', *extra],
+                capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn('File:\t', r.stdout, f"scope leaked into --info:\n{r.stdout}")
+            return r.stdout
+
+        # Never-renamed episode: must report nothing, never all 6 renames or --info.
+        out = run_cli('--naming', '--revert', 'Episode:103', '--try')
+        self.assertIn('No naming_original entries found', out)
+        self.assertNotIn('revert candidate(s)', out)
+
+        # Renamed episode key: only that 1 file, never sibling ep48 or folder Season 09.
+        out = run_cli('--naming', '--revert', 'Episode:101', '--try')
+        self.assertIn('1 revert candidate(s)', out)
+        self.assertIn('ep47_orig.mkv', out)
+        self.assertNotIn('ep48_orig.mkv', out)
+        self.assertNotIn('Season 09', out)
+
+        # Full file path (both after --revert and before --revert): only that 1 file, not its folder.
+        for argv in (('--naming', '--revert', ep101, '--try'),
+                     ('--naming', ep101, '--revert', '--try'),
+                     (ep101, '--naming', '--revert', '--try')):
+            with self.subTest(argv=argv):
+                out = run_cli(*argv)
+                self.assertIn('1 revert candidate(s)', out)
+                self.assertIn('ep47_orig.mkv', out)
+                self.assertNotIn('ep48_orig.mkv', out)
+                self.assertNotIn('Season 09', out)
+
+        # Full movie file path: only the movie file, never its wrapper dir Movie One (2020).
+        out = run_cli('--naming', '--revert', m1_file, '--try')
+        self.assertIn('1 revert candidate(s)', out)
+        self.assertIn('Movie.One.mkv', out)
+        self.assertNotIn('Movie One (2020)', out)
+
+        # Movie key: reverts both the movie file and its wrapper dir.
+        out = run_cli('--naming', '--revert', 'Movie:30', '--try')
+        self.assertIn('2 revert candidate(s)', out)
+        self.assertIn('Movie.One.mkv', out)
+        self.assertIn('Movie One (2020)', out)
+
+        # Series key: reverts only Series:10 (2 episodes + Season 09), never Series:20 or Movie:30.
+        out = run_cli('--naming', '--revert', 'Series:10', '--try')
+        self.assertIn('3 revert candidate(s)', out)
+        self.assertIn('ep47_orig.mkv', out)
+        self.assertIn('ep48_orig.mkv', out)
+        self.assertIn('Season 09', out)
+        self.assertNotIn('s01e01_orig.mkv', out)
+        self.assertNotIn('Movie.One.mkv', out)
+
+        # Library scope: reverts all 4 entries in library1, never library2.
+        out = run_cli('--naming', '--revert', 'library1', '--try')
+        self.assertIn('4 revert candidate(s)', out)
+        self.assertIn('s01e01_orig.mkv', out)
+        self.assertNotIn('Movie.One.mkv', out)
+
+        # Positive control: unscoped --naming --revert --try sees all 6 candidates.
+        out = run_cli('--naming', '--revert', '--try')
+        self.assertIn('6 revert candidate(s)', out)
+
 
 class TestPlexConnectNotRequired(unittest.TestCase):
     """A connect that is NOT required must never be fatal, and no connect
