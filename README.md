@@ -167,6 +167,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **File operations** — trash, rename, move with automatic alternative path resolution
 - **Label management** — add/remove labels with scope support (single item, title, or entire library)
 - **Watch status** (`--set-watched`, `--set-unwatched`, `--set-view-offset`) — mark a movie or an episode; a season or series is marked as its episodes, and those already watched keep their date
+- **Look first** (`--try`) — `--rm`, `--del`, `--refresh`, `--set-watched`, `--set-unwatched`, `--set-view-offset`, `--set-user-rating` and `--clear-user-rating` of an item, and what changes a collection or playlist, say what they would do: nothing is trashed, Plex is told nothing, the cache stays as it is
 - **Playlist management** — create, modify, delete playlists
 - **Installing** (`--install`, as root) — the firewall rules my-plex needs and the ssh Host entry it connects through, and on the Plex server the nightly re-encode LaunchDaemon; see [Installing](#installing---install-as-root)
 - **Re-encoding** (`--reencode --resolve`) — encode what is labelled `[reencode]`, checked before it replaces the original, in a nightly window; see [Re-encoding](#re-encoding-what-is-labelled---reencode---resolve)
@@ -670,6 +671,12 @@ my-plex --problems --tsv
 my-plex Series:5191 --problems      # All checks for one series
 my-plex Series:5191 --broken        # Broken files for one series
 my-plex 'Tagesschau' --unmatched # Check a specific title
+
+# Which files and which Plex entry would go (preview)
+my-plex 'Some Movie' --rm --del --try
+
+# How many episodes would be marked (preview)
+my-plex 'Some Series' --set-watched --try
 
 # Detect and fix incorrect episode numbering (preview)
 my-plex --renumber --fix --try

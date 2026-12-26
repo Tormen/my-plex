@@ -6566,7 +6566,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("FLAG THREADING:")
             print("  SCOPE        prepended to every phase (resolved per-phase)")
             print("  --try / -n   appended to every phase that has a preview; a phase without")
-            print("               one (--update-cache, --set-watched, ...) is not run, and the")
+            print("               one (--update-cache, --scan, ...) is not run, and the")
             print("               pipeline says so")
             print("  --yes / -Y   appended to every phase")
             print(f"  --force      appended to {', '.join(sorted(FORCED_COMMANDS))} and to a pipeline")
@@ -7484,7 +7484,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("DELETE (--del) HELP")
             print("=" * 76)
             print()
-            print("Usage: my-plex <MEDIA> --del --rm [INDICES]")
+            print("Usage: my-plex <MEDIA> --del --rm [INDICES] [--try]")
             print()
             print("  ⚠  WARNING: --del DELETES FILES FROM DISK!")
             print()
@@ -7504,8 +7504,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("EXAMPLES:")
             print()
+            print("  my-plex ID:4167 --rm --del --try  # Show what would go, delete nothing")
             print("  my-plex ID:4167 --rm --del     # Trash ALL files AND delete Plex entry")
-            print("  my-plex ID:4167 --rm 2 --del   # Trash [2], keep [1], delete Plex entry")
+            print("  my-plex ID:4167 --rm 2 --del   # Trash [2]; Plex then deletes the entry AND file [1]")
             print("  my-plex ID:4167 --del          # ERROR: --del requires --rm")
             print()
             print("=" * 76)
@@ -7517,7 +7518,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("REMOVE (--rm) HELP")
             print("=" * 76)
             print()
-            print("Usage: my-plex <MEDIA> --rm [INDICES]")
+            print("Usage: my-plex <MEDIA> --rm [INDICES] [--try]")
             print()
             print("  Trash media files from disk (moves to .Trashes on the Plex server).")
             print("  Does NOT delete the Plex entry — combine with --del for that.")
@@ -7529,6 +7530,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Without arguments, --rm removes ALL files.")
             print("  With arguments, only the specified version numbers are removed.")
             print("  Version numbers match [idx] as shown by 'my-plex ID:xxx'.")
+            print()
+            print("  <MEDIA> is an ID:<number>, a key, a file's path or a film's or episode's whole")
+            print("  title. Any other text, a series' title too, takes EVERY item with a file whose")
+            print("  path contains it: look first, with --try.")
             print()
             print("  INDICES can be:")
             print("    Single numbers:  --rm 2")
@@ -7542,8 +7547,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex ID:4167 --rm           # Trash ALL files")
             print("  my-plex ID:4167 --rm 2-25      # Trash versions [2] through [25], keep [1]")
             print("  my-plex ID:4167 --rm 2,5       # Trash versions [2] and [5]")
+            print("  my-plex ID:4167 --rm --del --try  # Show what would go, delete nothing")
             print("  my-plex ID:4167 --rm --del     # Trash ALL files AND delete Plex entry")
-            print("  my-plex ID:4167 --rm 2 --del   # Trash [2], keep [1], delete Plex entry")
+            print("  my-plex ID:4167 --rm 2 --del   # Trash [2]; Plex then deletes the entry AND file [1]")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -8093,6 +8099,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  my-plex --plex2disk -T                  # Preview disk marker writes")
             print("  my-plex --add-label foreign lib6 --dry-run  # Preview label additions")
             print("  my-plex --reencode --mark --try         # Preview on-disk reencode labels")
+            print("  my-plex 'Some Movie' --rm --del --try   # Name the files and the entry that would go")
+            print("  my-plex 'Some Series' --set-watched --try  # Count the episodes that would be marked")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -18888,6 +18896,8 @@ PREVIEWED_COMMANDS: Final = frozenset((
     '--no-audio-language', '--no-language', '--orphaned', '--plex2disk', '--problems',
     '--reencode', '--remove-label', '--remux', '--rename', '--renumber', '--sort', '--sort-new',
     '--sync', '--plex-disk-sync', '--uncollected', '--unmatched', '--unsorted',
+    '--add-to', '--clear-user-rating', '--create-playlist', '--del', '--delete', '--refresh', '--remove',
+    '--remove-from', '--rm', '--set-unwatched', '--set-user-rating', '--set-view-offset', '--set-watched',
     # only lists
     '--audio', '--broken', '--collection', '--collections', '--episode-numbering-issues',
     '--excess-versions', '--filter', '--find', '--info', '--libraries', '--library-language-mismatch',
@@ -18898,13 +18908,17 @@ PREVIEWED_COMMANDS: Final = frozenset((
 
 # Writes whatever --try says, also beside a command that has a preview.
 UNPREVIEWED_COMMANDS: Final = frozenset((
-    '--add-to', '--cache-update', '--clear-user-rating', '--create-library', '--create-playlist',
-    '--del', '--delete', '--get-episode-infos', '--missing', '--refresh', '--remove', '--remove-from',
-    '--rm', '--scan', '--set-unwatched', '--set-user-rating', '--set-view-offset', '--set-watched',
-    '--update-cache', '-U',
+    '--cache-update', '--create-library', '--get-episode-infos', '--missing', '--scan', '--update-cache', '-U',
 ))
 
 DRY_RUN_FLAGS: Final = ('--dry-run', '--dry-mode', '--dry', '--try', '--try-mode', '--try-run', '-n', '-T')
+
+
+def is_dry_run(args: argparse.Namespace, obj_args: argparse.Namespace) -> bool:
+    """--try was given: to the main parser (ARGS) or to that of the object's
+    own commands (OBJ_ARGS), whichever took the word."""
+    return bool(safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False))
+
 
 # --force means another thing to each command: only these get a pipeline's.
 FORCED_COMMANDS: Final = frozenset(('--sort', '--sort-new', '--mv-to', '--move-to', '--reencode'))
@@ -27587,7 +27601,7 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
             PLEX_Media._list_episode_numbering_issues(lib_obj_keys, lib_name)
 
         if obj_args.create_library:     PLEX_Library.create(obj)
-        if obj_args.delete:             PLEX_Library.delete(obj)
+        if obj_args.delete:             PLEX_Library.delete(obj, dry_run=is_dry_run(args, obj_args))
         if obj_args.search:
                                         filters = {item.split('=')[0]: item.split('=')[1] for item in obj_args.search}
                                         PLEX_Library.advanced_search(obj, **filters)
@@ -27609,7 +27623,10 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
         print(f"Library '{library_name}' created (implement the actual logic).")
 
     @staticmethod
-    def delete(library_name: str) -> None:
+    def delete(library_name: str, *, dry_run: bool = False) -> None:
+        if dry_run:
+            print(f"[DRY-RUN] Would delete library '{library_name}'.")
+            return
         # Implement library deletion logic here
         print(f"Library '{library_name}' deleted (implement the actual logic).")
 
@@ -27675,9 +27692,10 @@ class PLEX_Collection(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def execute_cmd(args: argparse.Namespace, obj: str, obj_args: argparse.Namespace) -> None:      # Handling actions on collections
+        dry_run = is_dry_run(args, obj_args)
         if obj_args.list:           PLEX_Collection.list(obj)
-        elif obj_args.add_to:       PLEX_Collection.add_to(obj, obj_args.add_to)
-        elif obj_args.remove_from:  PLEX_Collection.remove_from(obj, obj_args.remove_from)
+        elif obj_args.add_to:       PLEX_Collection.add_to(obj, obj_args.add_to, dry_run=dry_run)
+        elif obj_args.remove_from:  PLEX_Collection.remove_from(obj, obj_args.remove_from, dry_run=dry_run)
 
     ############################################################
     ###### COMMAND FUNCTIONS:
@@ -27699,7 +27717,7 @@ class PLEX_Collection(PLEX_OBJ_TYPE_ABC):
         Collection.create(server=plex, title=collection_name, section=PLEX_Library.OBJ_DICT[library_name])  # pyright: ignore[reportUnknownMemberType] -- plexapi leaves Collection.create's parameters unannotated
 
     @staticmethod
-    def add_to(collection_name: str, media_identifiers: list[str]) -> None:
+    def add_to(collection_name: str, media_identifiers: list[str], *, dry_run: bool = False) -> None:
         plex = ensure_plex_api()
         try:
             _collection = plex.library.collection(collection_name)   # raises when there is none
@@ -27708,17 +27726,23 @@ class PLEX_Collection(PLEX_OBJ_TYPE_ABC):
 
         for identifier in media_identifiers:
             for media in resolve_plex_media_obj(identifier):
+                if dry_run:
+                    print(f"[DRY-RUN] Would add '{media.title}' to collection '{collection_name}'.")
+                    continue
                 media.addCollection(collection_name)
                 print(f"Media '{media.title}' added to collection '{collection_name}'.")
 
     @staticmethod
-    def remove_from(collection_name: str, media_identifiers: list[str]) -> None:
+    def remove_from(collection_name: str, media_identifiers: list[str], *, dry_run: bool = False) -> None:
         plex = ensure_plex_api()
         try:
             _collection = plex.library.collection(collection_name)   # raises when there is none
 
             for identifier in media_identifiers:
                 for media in resolve_plex_media_obj(identifier):
+                    if dry_run:
+                        print(f"[DRY-RUN] Would remove '{media.title}' from collection '{collection_name}'.")
+                        continue
                     media.removeCollection(collection_name)
                     print(f"Media '{media.title}' removed from collection '{collection_name}'.")
         except PLEX_ERRORS as e:
@@ -28988,7 +29012,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     argparser.add_argument('--junk', action='store_true', dest='junk', help="Show junk-file candidates for this item. Add --resolve to trash them.")
     argparser.add_argument('--problems', action='store_true',         help="Run all problem checks for this item.")
     argparser.add_argument('--fix', action='store_true',              help="With --renumber: rename episode files to correct numbering. Respects --try for dry-run.")
-    argparser.add_argument('--dry-run', '--dry-mode', '--dry', '--try', '--try-mode', '--try-run', '-n', '-T', action='store_true', default=False, help=argparse.SUPPRESS)  # Used with --rename, --reencode, --renumber
+    argparser.add_argument('--dry-run', '--dry-mode', '--dry', '--try', '--try-mode', '--try-run', '-n', '-T', action='store_true', default=False, help=argparse.SUPPRESS)  # execute_cmd honours it for all but --missing
 
     @staticmethod
     def detect_if_of_OBJ_TYPE(args: argparse.Namespace, obj: str) -> bool:   # return True or False - if obj is a <CLASSNAME> PLEX_OBJ
@@ -29036,18 +29060,19 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             err("00128", "--del requires --rm (Plex API delete also removes files from disk).\n"
                 "  Use --rm --del to explicitly confirm file removal.\n"
                 "  See --help del for details.")
+        dry_run = is_dry_run(args, obj_args)
         if obj_args.info:               PLEX_Media.get_info(obj)
-        if obj_args.refresh:            PLEX_Media.refresh(obj)
-        if obj_args.remove:             PLEX_Media.remove(obj, rm_spec=obj_args.remove)
-        if obj_args.delete:             PLEX_Media.delete(obj)
+        if obj_args.refresh:            PLEX_Media.refresh(obj, dry_run=dry_run)
+        if obj_args.remove:             PLEX_Media.remove(obj, rm_spec=obj_args.remove, dry_run=dry_run)
+        if obj_args.delete:             PLEX_Media.delete(obj, dry_run=dry_run)
         if obj_args.get_watched:        PLEX_Media.get_watched_status(obj)
         if obj_args.get_view_offset:    PLEX_Media.get_view_offset(obj)
         if obj_args.get_user_rating:    PLEX_Media.get_user_rating(obj)
-        if obj_args.clear_user_rating:  PLEX_Media.clear_user_rating(obj)
-        if obj_args.set_unwatched:      PLEX_Media.set_unwatched(obj)
-        if obj_args.set_watched:        PLEX_Media.set_watched(obj)
-        if obj_args.set_view_offset:    PLEX_Media.set_view_offset(obj, int(obj_args.set_view_offset))
-        if obj_args.set_user_rating:    PLEX_Media.set_user_rating(obj, float(obj_args.set_user_rating))
+        if obj_args.clear_user_rating:  PLEX_Media.clear_user_rating(obj, dry_run=dry_run)
+        if obj_args.set_unwatched:      PLEX_Media.set_unwatched(obj, dry_run=dry_run)
+        if obj_args.set_watched:        PLEX_Media.set_watched(obj, dry_run=dry_run)
+        if obj_args.set_view_offset:    PLEX_Media.set_view_offset(obj, int(obj_args.set_view_offset), dry_run=dry_run)
+        if obj_args.set_user_rating:    PLEX_Media.set_user_rating(obj, float(obj_args.set_user_rating), dry_run=dry_run)
         if safe_getattr(obj_args, 'missing', False):
             # Resolve media object to a series — use cache, not API
             cmd_missing(obj, source_override=safe_getattr(obj_args, 'source', None))
@@ -29057,7 +29082,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print(f"\n--- Unsorted Check for '{obj}' ---")
                 PLEX_Media._list_unsorted(item_keys)
         if safe_getattr(obj_args, 'rename', False):
-            dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
             PLEX_Media.rename_episodes(obj, dry_run=dry_run)
             # v2.69: parity log per resolve memory rule.
             import datetime as _dt
@@ -29069,11 +29093,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 'scope':   _scope_label,
             })
         if safe_getattr(obj_args, 'reencode', False):
-            dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
             force_mark = safe_getattr(obj_args, 'mark', False)
             PLEX_Media.reencode_item(obj, dry_run=dry_run, force_mark=force_mark)
         if safe_getattr(obj_args, 'renumber', False):
-            dry_run = safe_getattr(obj_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
             fix_mode = safe_getattr(obj_args, 'fix', False)
             plex_mode = safe_getattr(obj_args, 'plex', False)
             PLEX_Media.renumber_item(obj, dry_run=dry_run, fix_mode=fix_mode, plex_mode=plex_mode)
@@ -35143,20 +35165,24 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         show_item_info(media_identifier)
 
     @staticmethod
-    def refresh(media_identifier: str, library_name: str | None = None) -> None:
+    def refresh(media_identifier: str, library_name: str | None = None, *, dry_run: bool = False) -> None:
         # API required: triggers Plex server-side metadata refresh via HTTP API
         try:
             for media in resolve_plex_media_obj(media_identifier, library_name):
+                if dry_run:
+                    print(f"[DRY-RUN] Would refresh '{media.title}'.")
+                    continue
                 media.refresh()
                 print(f"Refreshed '{media.title}'.")
         except PLEX_ERRORS as e:
             err("00141", f"Error refreshing media: {e}")
 
     @staticmethod
-    def delete(media_identifier: str, library_name: str | None = None) -> None:
+    def delete(media_identifier: str, library_name: str | None = None, *, dry_run: bool = False) -> None:
         # API required: deletes item from Plex via HTTP API
         # WARNING: Plex API delete ALSO removes all associated media files from disk!
         failure: str | None = None
+        would_delete = "[DRY-RUN] Would delete Plex entry '{}' and with it every file it still has."
         try:
             plex = ensure_plex_api()
             # For ID: lookups, fetch the item directly (faster and returns the correct plexapi object)
@@ -35164,6 +35190,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 item_id = int(media_identifier[3:])
                 item = plex.fetchItem(item_id)
                 title = getattr(item, 'title', media_identifier)
+                if dry_run:
+                    print(would_delete.format(title))
+                    return
                 item.delete()
                 print(f"Deleted Plex entry '{title}'.")
                 PLEX_Media._remove_from_cache_by_id(item_id)
@@ -35177,6 +35206,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         f"my-plex ID:{folder.ratingKey} --rm --del" for folder in folders)
                     items = []
                 for media in items:
+                    if dry_run:
+                        print(would_delete.format(media.title))
+                        continue
                     mid = getattr(media, 'ratingKey', None)
                     media.delete()
                     print(f"Deleted Plex entry '{media.title}'.")
@@ -35256,13 +35288,39 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         print(f"Cache updated: removed {len(keys_to_remove)} entry/entries for ID {numeric_id}.")
 
     @staticmethod
-    def remove(media_identifier: str, library_name: str | None = None, rm_spec: str = 'ALL') -> None:
+    def _items_to_remove(media_identifier: str) -> list[tuple[str, MediaRecord | CollectionRecord]]:
+        """The cached items --rm takes, each once.  As with --del, what is named
+        exactly wins -- its ID:<number>, its key, a file's path, the title of an
+        item with files; only when nothing is (a series' title: the files are its
+        episodes'), every item with a file whose path contains the text."""
+        items = PLEX_Media.OBJ_BY_ID
+        if media_identifier.upper().startswith('ID:') and media_identifier[3:].isdecimal():
+            numeric_id = int(media_identifier[3:])
+            return [(key, obj) for key, obj in items.items() if int(obj.get('id', 0)) == numeric_id][:1]
+        if media_identifier in items:
+            return [(media_identifier, items[media_identifier])]
+        for path in get_alternative_paths(os.path.normpath(media_identifier), including_path=True):
+            if path in PLEX_Media.OBJ_BY_FILEPATH:
+                return [(key, items[key]) for key in PLEX_Media.OBJ_BY_FILEPATH[path]]
+        text = media_identifier.lower()
+        titled = [(key, obj) for key, obj in items.items()
+                  if text in (obj.get('title', '').lower(), (obj.get('originalTitle') or '').lower())]
+        return ([(key, obj) for key, obj in titled if obj.get('files')]
+                or [(key, obj) for key, obj in items.items()
+                    if any(text in file_info.get('filepath', '').lower() for file_info in obj.get('files', {}).values())]
+                or titled)
+
+    @staticmethod
+    def remove(media_identifier: str, library_name: str | None = None, rm_spec: str = 'ALL', *,
+               dry_run: bool = False) -> None:
         """Remove (trash) media files from disk. Looks up file paths from cache.
 
         Args:
             rm_spec: 'ALL' to remove all files, or a string specifying which
                      version indices to remove (e.g. '2-25', '2,5,8', '2-5,8').
                      Numbers match [idx] as shown by 'my-plex ID:xxx'.
+            dry_run: look only (which files exist, on the server) and say what
+                     would go; nothing is trashed, the cache stays as it is.
         """
         # Parse rm_spec into set of 1-based indices to remove
         rm_indices: set[int] | None = None  # None = remove all
@@ -35284,29 +35342,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             except ValueError:
                 err("00145", f"--rm requires comma-separated numbers/ranges (e.g. --rm 2-25 or --rm 2,5,8), got: '{rm_spec}'")
 
-        # Find matching items in cache
-        found_items: list[tuple[str, MediaRecord | CollectionRecord]] = []
-        if media_identifier.upper().startswith('ID:'):
-            try:
-                numeric_id = int(media_identifier[3:])
-                for key, obj in PLEX_Media.OBJ_BY_ID.items():
-                    if int(obj.get('id', 0)) == numeric_id:
-                        found_items.append((key, obj))
-                        break
-            except (ValueError, TypeError):
-                pass
-        if not found_items:
-            search_lower = media_identifier.lower()
-            for key, obj in PLEX_Media.OBJ_BY_ID.items():
-                title = obj.get('title', '')
-                if search_lower == title.lower() or search_lower in key.lower():
-                    found_items.append((key, obj))
-                # Also match by filepath
-                for file_info in obj.get('files', {}).values():
-                    if search_lower in file_info.get('filepath', '').lower():
-                        found_items.append((key, obj))
-                        break
-
+        found_items = PLEX_Media._items_to_remove(media_identifier)
         if not found_items:
             err("00146", f"Cannot remove: no cached item found for '{media_identifier}'")
 
@@ -35351,6 +35387,11 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     removed_versions.append((version, filepath))
                     continue
 
+                if dry_run:
+                    print(f"[DRY-RUN] Would trash [{idx}]: {filepath}")
+                    removed_versions.append((version, filepath))
+                    continue
+
                 success, trash_path = move_to_trash(filepath, remote_host)
                 if success:
                     print(f"Trashed  [{idx}]: {filepath}")
@@ -35359,6 +35400,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     removed_versions.append((version, filepath))
                 else:
                     print(f"Failed   [{idx}]: {filepath}")
+
+            if dry_run:
+                print(f"[DRY-RUN] Would remove {len(removed_versions)} file(s) from the cache entry of '{obj.get('title', key)}'.")
+                continue
 
             # Update cache: surgically remove trashed/gone files from all structures
             if removed_versions:
@@ -35407,17 +35452,32 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         PLEX_Media._media_api_action(media_identifier, action, "00148", "Error fetching watched status", library_name)
 
     @staticmethod
-    def _mark_watched_state(items: Sequence[Any], watched: bool) -> None:
+    def _mark_watched_state(items: Sequence[Any], watched: bool, *, dry_run: bool = False) -> None:
         """Mark ITEMS (plexapi objects) watched, as of now, or unwatched, in Plex and in the
         saved cache.  One movie or episode is marked whatever Plex says of it: watched once
         more.  Of a season, a series or several items only those are marked that Plex has the
         other way round: marking the folder itself would mark every episode of it, now, and
-        the dates of those already watched would be lost."""
+        the dates of those already watched would be lost.  DRY_RUN: only say which."""
         command, state = ('--set-watched', 'watched') if watched else ('--set-unwatched', 'unwatched')
         # A title can name an episode and its series, or one item twice.  The
         # folders come last, so each item is told by its own line first.
         by_id: dict[int, Any] = {int(item.ratingKey): item for item in items}
         ordered = sorted(by_id.values(), key=_is_plex_folder)
+        if dry_run:
+            marked: set[int] = set()    # by an item before: a folder holds them marked then
+            for item in ordered:
+                videos: list[Any] = item.episodes() if _is_plex_folder(item) else [item]
+                to_mark = {int(video.ratingKey) for video in videos
+                           if bool(video.viewCount) != watched or (len(ordered) == 1 and video is item)} - marked
+                marked |= to_mark
+                if _is_plex_folder(item):
+                    print(f"[DRY-RUN] Would mark '{item.title}' as {state} "
+                          f"({len(to_mark)} of {len(videos)} episode(s) to mark).")
+                elif to_mark:
+                    print(f"[DRY-RUN] Would mark '{item.title}' as {state}.")
+                else:
+                    print(f"Media '{item.title}' is already {state}.")
+            return
         n_done = 0
         with ctrl_c_stops_between_items():
             try:
@@ -35449,18 +35509,24 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             ctrl_c_stopped(command, f"{n_done} of {len(ordered)} item(s) done, what is marked is in the cache")
 
     @staticmethod
-    def set_watched(media_identifier: str, library_name: str | None = None) -> None:
-        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, True)
+    def set_watched(media_identifier: str, library_name: str | None = None, *, dry_run: bool = False) -> None:
+        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, True, dry_run=dry_run)
         PLEX_Media._media_api_action(media_identifier, action, "00149", "Error setting watched status", library_name, all_at_once=True)
 
     @staticmethod
-    def set_unwatched(media_identifier: str, library_name: str | None = None) -> None:
-        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, False)
+    def set_unwatched(media_identifier: str, library_name: str | None = None, *, dry_run: bool = False) -> None:
+        def action(items: Any) -> None: PLEX_Media._mark_watched_state(items, False, dry_run=dry_run)
         PLEX_Media._media_api_action(media_identifier, action, "00150", "Error setting unwatched status", library_name, all_at_once=True)
 
     @staticmethod
-    def set_view_offset(media_identifier: str, offset: int, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.updateProgress(offset); print(f"View offset set to {offset} milliseconds for '{media.title}'.")
+    def set_view_offset(media_identifier: str, offset: int, library_name: str | None = None, *,
+                        dry_run: bool = False) -> None:
+        def action(media: Any) -> None:
+            if dry_run:
+                print(f"[DRY-RUN] Would set the view offset of '{media.title}' to {offset} milliseconds.")
+                return
+            media.updateProgress(offset)
+            print(f"View offset set to {offset} milliseconds for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00151", "Error setting view offset", library_name)
 
     @staticmethod
@@ -35474,13 +35540,24 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         PLEX_Media._media_api_action(media_identifier, action, "00153", "Error fetching user rating", library_name)
 
     @staticmethod
-    def set_user_rating(media_identifier: str, rating: float, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.rate(rating); print(f"User rating set to {rating} for '{media.title}'.")
+    def set_user_rating(media_identifier: str, rating: float, library_name: str | None = None, *,
+                        dry_run: bool = False) -> None:
+        def action(media: Any) -> None:
+            if dry_run:
+                print(f"[DRY-RUN] Would set the user rating of '{media.title}' to {rating}.")
+                return
+            media.rate(rating)
+            print(f"User rating set to {rating} for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00154", "Error setting user rating", library_name)
 
     @staticmethod
-    def clear_user_rating(media_identifier: str, library_name: str | None = None) -> None:
-        def action(media: Any) -> None: media.rate(None); print(f"User rating cleared for '{media.title}'.")
+    def clear_user_rating(media_identifier: str, library_name: str | None = None, *, dry_run: bool = False) -> None:
+        def action(media: Any) -> None:
+            if dry_run:
+                print(f"[DRY-RUN] Would clear the user rating of '{media.title}'.")
+                return
+            media.rate(None)
+            print(f"User rating cleared for '{media.title}'.")
         PLEX_Media._media_api_action(media_identifier, action, "00155", "Error clearing user rating", library_name)
 
     @staticmethod
@@ -35605,11 +35682,12 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
 
     @staticmethod
     def execute_cmd(args: argparse.Namespace, obj: str, obj_args: argparse.Namespace) -> None:      # Handling actions on playlists
+        dry_run = is_dry_run(args, obj_args)
         if obj_args.list:             PLEX_Playlist.list(obj)
-        if obj_args.create_playlist:  PLEX_Playlist.create(obj, obj_args.create_playlist)
-        if obj_args.add_to:           PLEX_Playlist.update(obj, obj_args.add_to, 'add')
-        if obj_args.remove_from:      PLEX_Playlist.update(obj, obj_args.remove_from, 'remove')
-        if obj_args.delete:           PLEX_Playlist.delete(obj)
+        if obj_args.create_playlist:  PLEX_Playlist.create(obj, obj_args.create_playlist, dry_run=dry_run)
+        if obj_args.add_to:           PLEX_Playlist.update(obj, obj_args.add_to, 'add', dry_run=dry_run)
+        if obj_args.remove_from:      PLEX_Playlist.update(obj, obj_args.remove_from, 'remove', dry_run=dry_run)
+        if obj_args.delete:           PLEX_Playlist.delete(obj, dry_run=dry_run)
 
     ############################################################
     ###### COMMAND FUNCTIONS:
@@ -35629,20 +35707,24 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
             print(f"Error listing playlists: {e}")
 
     @staticmethod
-    def create(playlist_name: str, media_identifiers: list[str]) -> None:
+    def create(playlist_name: str, media_identifiers: list[str], *, dry_run: bool = False) -> None:
         # API required: playlist creation via Plex HTTP API
         plex = ensure_plex_api()
         try:
             media_items: list[Any] = []     # plexapi objects, as resolve_plex_media_obj returns them
             for identifier in media_identifiers:
                 media_items += resolve_plex_media_obj(identifier)
+            if dry_run:
+                print(f"[DRY-RUN] Would create playlist '{playlist_name}' of: {', '.join(item.title for item in media_items)}")
+                return
             Playlist.create(server=plex, title=playlist_name, items=media_items)  # pyright: ignore[reportUnknownMemberType]  -- plexapi leaves some of Playlist.create's parameters unannotated
             print(f"Playlist '{playlist_name}' created successfully.")
         except PLEX_ERRORS as e:
             err("00160", f"Error creating playlist: {e}")
 
     @staticmethod
-    def update(playlist_name: str, media_identifiers: list[str], action: Literal['add', 'remove']) -> None:
+    def update(playlist_name: str, media_identifiers: list[str], action: Literal['add', 'remove'], *,
+               dry_run: bool = False) -> None:
         # API required: playlist modification via Plex HTTP API
         plex = ensure_plex_api()
         try:
@@ -35651,7 +35733,10 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
             for identifier in media_identifiers:
                 media_items += resolve_plex_media_obj(identifier)
 
-            if action == 'add':
+            if dry_run:
+                print(f"[DRY-RUN] Would {'add to' if action == 'add' else 'remove from'} playlist '{playlist_name}': "
+                      f"{', '.join(item.title for item in media_items)}")
+            elif action == 'add':
                 playlist.addItems(media_items)
                 print(f"Media added to playlist '{playlist_name}'.")
             elif action == 'remove':
@@ -35661,11 +35746,14 @@ class PLEX_Playlist(PLEX_OBJ_TYPE_ABC):
             err("00161", f"Error updating playlist: {e}")
 
     @staticmethod
-    def delete(playlist_name: str) -> None:
+    def delete(playlist_name: str, *, dry_run: bool = False) -> None:
         # API required: playlist deletion via Plex HTTP API
         plex = ensure_plex_api()
         try:
             playlist = plex.playlist(playlist_name)
+            if dry_run:
+                print(f"[DRY-RUN] Would delete playlist '{playlist_name}'.")
+                return
             playlist.delete()
             print(f"Playlist '{playlist_name}' deleted successfully.")
         except PLEX_ERRORS as e:

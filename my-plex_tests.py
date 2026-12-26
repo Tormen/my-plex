@@ -3916,7 +3916,7 @@ class TestRemoveCommand(unittest.TestCase):
     def test_rm_spec_passed_to_remove(self):
         """execute_cmd must pass rm_spec= to PLEX_Media.remove()."""
         content = self._read_script()
-        self.assertIn("PLEX_Media.remove(obj, rm_spec=obj_args.remove)", content)
+        self.assertIn("PLEX_Media.remove(obj, rm_spec=obj_args.remove, dry_run=dry_run)", content)
 
     def test_remove_parses_ranges(self):
         """remove() must parse comma-separated numbers and ranges (e.g. '2-25', '2,5,8')."""
@@ -7580,6 +7580,39 @@ def _run_on_fixture_server(*argv: str, timeout: int = 60) -> tuple[subprocess.Co
     return r, calls
 
 
+def _without_the_lookup(output: str) -> list[str]:
+    """The lines of OUTPUT but those that say which item a name was resolved to."""
+    return [line for line in output.splitlines() if not re.match(r"File '.*' found as ", line)]
+
+
+class TestRemoveWithTry(unittest.TestCase):
+    """`my-plex <MEDIA> --rm --try`, the command line itself."""
+
+    def test_rm_with_try_trashes_nothing(self):
+        def caches() -> dict[str, bytes]:
+            found: dict[str, bytes] = {}
+            for folder, _, names in os.walk(os.path.dirname(_fixture_server()[0])):
+                for name in names:
+                    if name.endswith('.pkl'):
+                        with open(os.path.join(folder, name), 'rb') as f:
+                            found[os.path.join(folder, name)] = f.read()
+            return found
+
+        before = caches()
+        self.assertTrue(before, 'the fixture has no cache file')
+        for argv in (('Une Serie', '--rm', '--try'), ('--try', 'Une Serie', '--rm')):
+            with self.subTest(argv=argv):
+                r, calls = _run_on_fixture_server(*argv)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                for n in (1, 2):
+                    self.assertIn(f'[DRY-RUN] Would trash [1]: /lib/library_fr/Une Serie/S01/une.serie.s01e{n:02d}.mkv',
+                                  r.stdout)
+                self.assertNotIn('Trashed', r.stdout)
+                self.assertTrue(calls, 'it never looked at the files')
+                self.assertTrue(all('[ -e ' in c for c in calls), f'more than a look at the server: {calls}')
+                self.assertEqual(caches(), before)
+
+
 class TestRename(unittest.TestCase):
     """Tests for --rename command and EPISODE_NAME_PATTERN config."""
 
@@ -10380,7 +10413,8 @@ class TestPipelines(unittest.TestCase):
             self.assertEqual(words(['--set-watched', 'LIB'], 'yes'), '--set-watched LIB --yes')
             self.assertEqual(words(['--sort'], 'force'), '--sort --force')
             self.assertEqual(words(['--sync'], 'force'), '--sync')       # refuses --force
-            for phase in (['--update-cache'], ['--sort-new', '--update-cache'], ['LIB', '--rm'], ['--scan'],
+            self.assertEqual(words(['Movie:1', '--rm', '--del'], 'try'), 'Movie:1 --rm --del --try')
+            for phase in (['--update-cache'], ['--sort-new', '--update-cache'], ['LIB', '--rm', '--scan'], ['--scan'],
                           ['--no-such-command'], ['LIB']):
                 self.assertIsNone(words(phase, 'try', 'yes'), phase)
                 self.assertIsNotNone(words(phase, 'yes'), phase)
@@ -14454,7 +14488,7 @@ class TestSyncCommands(unittest.TestCase):
         FAILING fails.  STRATEGY: the 'series_strategy' of the map's entries;
         AUDIO: the audio language of both episodes, and the map gets AUDIO_LANG.
         Yields run(target) -> its output of --disk2plex, media_command(target,
-        flag) -> that of `my-plex <target> <flag>`, what the API was told, what
+        flag, ...) -> that of `my-plex <target> <flag> ...`, what the API was told, what
         Plex holds {id: [viewCount, day]} and what the saved cache holds."""
         import time
         import types
@@ -14534,9 +14568,9 @@ class TestSyncCommands(unittest.TestCase):
                     m.cmd_disk2plex(target, yes=True)
                 return out.getvalue()
 
-            def media_command(target: str, flag: str) -> str:
+            def media_command(target: str, *flags: str) -> str:
                 out = io.StringIO()
-                obj_args = m.PLEX_Media.argparser.parse_args([flag])
+                obj_args = m.PLEX_Media.argparser.parse_args(flags)
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                         contextlib.suppress(SystemExit):
                     m.PLEX_Media.execute_cmd(obj_args, target, obj_args)
@@ -14570,7 +14604,7 @@ class TestSyncCommands(unittest.TestCase):
                         OBJ_BY_SERIES_EPISODES={'Series:10': {'S01': {
                             'E01': {'v': ['Episode:12']}, 'E02': {'v': ['Episode:13']}}}}):
                 yield types.SimpleNamespace(run=run, media_command=media_command, told=told, in_plex=in_plex,
-                                            in_cache=in_cache, records=records)
+                                            in_cache=in_cache, records=records, cache_file=cache_file)
 
     def test_set_watched_of_a_series_keeps_the_dates_plex_has(self):
         """`my-plex 'Some Series' --set-watched`, one of its two episodes
@@ -14586,6 +14620,31 @@ class TestSyncCommands(unittest.TestCase):
                     self.assertEqual((plex.in_plex(), plex.in_cache()), (expected, expected), out)
                     self.assertEqual(plex.told, ['watched 13'])
                     self.assertIn('marked as watched (1 of 2 episode(s) marked).', out)
+
+    def test_set_watched_with_try_only_counts(self):
+        """`my-plex 'Some Series' --set-watched --try` marked every episode, for real."""
+        import copy
+        for flag, target, expected in (
+                ('--set-watched', 'Some Series', "Would mark 'Some Series' as watched (1 of 2 episode(s) to mark)."),
+                ('--set-unwatched', 'Season:11', "Would mark 'Season 1' as unwatched (1 of 2 episode(s) to mark)."),
+                ('--set-watched', 'Episode:12', "Would mark 'E1' as watched."),       # once more: it is watched
+                ('--set-unwatched', 'Episode:12', "Would mark 'E1' as unwatched.")):
+            with self.subTest(flag=flag, target=target), self._plex_with_one_series(watched_in_plex=(12,)) as plex:
+                records, in_plex = copy.deepcopy(plex.records), plex.in_plex()
+                out = plex.media_command(target, flag, '--try')
+                self.assertEqual(_without_the_lookup(out), [f'[DRY-RUN] {expected}'])
+                self.assertEqual((plex.told, plex.in_plex(), plex.records), ([], in_plex, records))
+                self.assertFalse(os.path.exists(plex.cache_file), 'the cache was saved')
+
+    def test_set_watched_with_try_counts_an_episode_once(self):
+        """A title that names an episode and its series: the episode comes
+        first, so the series has one less to mark, as in the real run."""
+        for flags in (('--try',), ()):
+            with self.subTest(flags=flags), self._plex_with_one_series(watched_in_plex=()) as plex:
+                plex.records['Episode:12']['title'] = 'Some Series'
+                out = plex.media_command('Some Series', '--set-watched', *flags)
+                self.assertIn('(1 of 2 episode(s) ', out)
+                self.assertEqual(plex.told, [] if flags else ['watched 12', 'watched 13'])
 
     def test_set_unwatched_of_a_series_reaches_the_cache(self):
         for target in ('Some Series', 'Season:11'):
@@ -29293,7 +29352,8 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         def library_section(name: str) -> NS: return section
         def library_search(query: str) -> list[Movie]: return []
         def library_collection(name: str) -> NS: return NS(title=name)
-        plex = NS(library=NS(section=library_section, search=library_search, collection=library_collection))
+        plex = NS(library=NS(section=library_section, search=library_search, collection=library_collection),
+                  fetchItem=fetch_item)
         def ensure_plex_api(*args: object, **kwargs: object) -> NS: return plex
         media.OBJ_BY_ID = {'Movie:1': {'type': 'Movie', 'type_str': 'Movie*', 'title': 'Film', 'year': 2001,
                                        'id': 1, 'item_id': 1, 'media_id': 91, 'part_id': 901,
@@ -29331,6 +29391,133 @@ class TestResolverHandsBackTheItem(unittest.TestCase):
         with self._quiet():
             media.execute_cmd(obj_args, 'Movie:1', obj_args)
         self.assertEqual(self.calls, [('markWatched',)])
+
+    def test_every_action_with_try_says_what_it_would_do_and_does_nothing(self):
+        """`my-plex <MEDIA> --rm --try` trashed the files, and the other actions
+        told Plex, for real: --try was parsed and passed to none of them.  It
+        counts before the item too, where the main parser takes it."""
+        import copy
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID['Movie:1']['files'] = {'v1': {'filepath': '/vol/a.mkv'}, 'v2': {'filepath': '/vol/b.mkv'}}
+        records, by_path = copy.deepcopy(media.OBJ_BY_ID), copy.deepcopy(media.OBJ_BY_FILEPATH)
+        exists = subprocess.CompletedProcess[str]([], 0, stdout='EXISTS\n', stderr='')
+        trashed = mock.Mock(return_value=(True, '/vol/.Trashes/x'))
+        rm = ["Would trash [1]: /vol/a.mkv", "Would trash [2]: /vol/b.mkv",
+              "Would remove 2 file(s) from the cache entry of 'Film'."]
+        delete = "Would delete Plex entry 'Film' and with it every file it still has."
+        actions: list[tuple[str, list[str], list[str]]] = [
+            ('Movie:1', ['--rm'], rm),
+            ('Movie:1', ['--rm', '--del'], [*rm, delete]),
+            ('ID:1', ['--rm', '--del'], [*rm, delete]),
+            ('Movie:1', ['--set-watched'], ["Would mark 'Film' as watched."]),
+            ('Movie:1', ['--set-unwatched'], ["Would mark 'Film' as unwatched."]),
+            ('Movie:1', ['--set-view-offset', '60000'], ["Would set the view offset of 'Film' to 60000 milliseconds."]),
+            ('Movie:1', ['--set-user-rating', '7'], ["Would set the user rating of 'Film' to 7.0."]),
+            ('Movie:1', ['--clear-user-rating'], ["Would clear the user rating of 'Film'."]),
+            ('Movie:1', ['--refresh'], ["Would refresh 'Film'."])]
+        with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']), move_to_trash=trashed), \
+                mock.patch.object(self.mp.subprocess, 'run', return_value=exists):
+            for target, flags, expected in actions:
+                for before_the_item in (False, True):
+                    with self.subTest(target=target, flags=flags, before_the_item=before_the_item):
+                        obj_args = media.argparser.parse_args(flags if before_the_item else [*flags, '--try'])
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            media.execute_cmd(argparse.Namespace(dry_run=before_the_item), target, obj_args)
+                        self.assertEqual(_without_the_lookup(out.getvalue()), [f'[DRY-RUN] {line}' for line in expected])
+                        self.assertEqual(self.calls, [], 'Plex was told')
+                        trashed.assert_not_called()
+                        self.assertEqual((media.OBJ_BY_ID, media.OBJ_BY_FILEPATH), (records, by_path))
+                        self.assertFalse(os.path.exists(self.cache_file), 'the cache was saved')
+
+    def test_rm_with_try_names_what_stays_and_what_is_gone_already(self):
+        """`my-plex Movie:1 --rm 2-3 --try`, the third file no longer on disk."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID['Movie:1']['files'] = {f'v{n}': {'filepath': f'/vol/{n}.mkv'} for n in (1, 2, 3)}
+
+        def look(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(command, 0, stdout='GONE\n' if '/vol/3.mkv' in command[-1] else 'EXISTS\n')
+
+        out, obj_args = io.StringIO(), media.argparser.parse_args(['--rm', '2-3', '--try'])
+        with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']),
+                                 move_to_trash=mock.Mock(side_effect=AssertionError('trashed'))), \
+                mock.patch.object(self.mp.subprocess, 'run', look), contextlib.redirect_stdout(out):
+            media.execute_cmd(obj_args, 'Movie:1', obj_args)
+        self.assertEqual(out.getvalue().splitlines(), [
+            'Keeping  [1]: /vol/1.mkv', '[DRY-RUN] Would trash [2]: /vol/2.mkv',
+            'Gone     [3]: /vol/3.mkv (already removed from disk)',
+            "[DRY-RUN] Would remove 2 file(s) from the cache entry of 'Film'."])
+        self.assertEqual(list(media.OBJ_BY_ID['Movie:1']['files']), ['v1', 'v2', 'v3'])
+
+    def test_rm_takes_what_is_named_and_each_item_once(self):
+        """`my-plex 'Some Movie' --rm 2`, the title in the path too, took the
+        item twice: the second pass trashed the former [3].  `my-plex Movie:1
+        --rm` took Movie:10 as well, and a title each other item with it in a path."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+
+        def movie(number: int, title: str, *paths: str) -> dict[str, Any]:
+            return {'type': 'Movie', 'type_str': 'Movie', 'title': title, 'id': number, 'item_id': number,
+                    'library': 'library1', 'file': paths[0],
+                    'files': {f'v{n}': {'filepath': path} for n, path in enumerate(paths, 1)}}
+
+        one, two, three = (f'/vol/Some Movie (2001)/{n}.mkv' for n in (1, 2, 3))
+        other, tenth = '/vol/Some Movie Returns/a.mkv', '/vol/Tenth/a.mkv'
+        exists = subprocess.CompletedProcess[str]([], 0, stdout='EXISTS\n', stderr='')
+        for target, versions, expected in (('Some Movie', '2', [two]), ('some movie', 'ALL', [one, two, three]),
+                                           ('Movie:1', 'ALL', [one, two, three]), ('ID:1', '1', [one]),
+                                           (other, 'ALL', [other]), ('/vol/Some Movie (2001)', '3', [three]),
+                                           ('Returns', 'ALL', [other])):
+            for dry_run in (True, False):
+                with self.subTest(target=target, versions=versions, dry_run=dry_run):
+                    media.OBJ_BY_ID = {'Movie:1': movie(1, 'Some Movie', one, two, three),
+                                       'Movie:2': movie(2, 'Some Movie Returns', other), 'Movie:10': movie(10, 'Tenth', tenth)}
+                    media.OBJ_BY_FILEPATH = {path: [key] for key, obj in media.OBJ_BY_ID.items()
+                                             for path in (version['filepath'] for version in obj['files'].values())}
+                    trash, out = mock.Mock(return_value=(True, '')), io.StringIO()
+                    with mock.patch.multiple(self.mp, _ssh_args=mock.Mock(return_value=['ssh', 'plexhost']),
+                                             move_to_trash=trash, update_and_save_cache=mock.Mock(),
+                                             build_media_cache_dict=mock.Mock()), \
+                            mock.patch.object(self.mp.subprocess, 'run', return_value=exists), \
+                            contextlib.redirect_stdout(out):
+                        media.remove(target, rm_spec=versions, dry_run=dry_run)
+                    named = [line.split(']: ')[1] for line in out.getvalue().splitlines() if 'Would trash [' in line]
+                    self.assertEqual(named if dry_run else [call.args[0] for call in trash.call_args_list], expected)
+
+    def test_rm_of_a_key_or_id_not_in_the_cache_takes_nothing(self):
+        """Movie:7 names no item: --rm took Movie:77 for it."""
+        from unittest import mock
+        media = self.mp.PLEX_Media
+        media.OBJ_BY_ID = {'Movie:77': {**media.OBJ_BY_ID['Movie:1'], 'id': 77, 'files': {'v1': {'filepath': '/vol/b.mkv'}}}}
+        for target in ('Movie:7', 'ID:7', 'movie'):
+            with self.subTest(target=target), self._quiet(), self.assertRaises(SystemExit), \
+                    mock.patch.object(self.mp, 'move_to_trash', side_effect=AssertionError('trashed')), \
+                    mock.patch.object(self.mp, '_ssh_args', side_effect=AssertionError('looked for a file')):
+                media.remove(target)
+
+    def test_a_collection_or_playlist_with_try_stays_as_it_is(self):
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        playlist = mock.Mock()
+        plex = NS(library=self.mp.ensure_plex_api().library, playlist=mock.Mock(return_value=playlist))
+        create = mock.Mock()
+        actions: list[tuple[Any, list[str], str]] = [
+            (self.mp.PLEX_Collection, ['--add-to', 'Movie:1'], "Would add 'Film' to collection 'Best'."),
+            (self.mp.PLEX_Collection, ['--remove-from', 'Movie:1'], "Would remove 'Film' from collection 'Best'."),
+            (self.mp.PLEX_Playlist, ['--create-playlist', 'Movie:1'], "Would create playlist 'Best' of: Film"),
+            (self.mp.PLEX_Playlist, ['--add-to', 'Movie:1'], "Would add to playlist 'Best': Film"),
+            (self.mp.PLEX_Playlist, ['--remove-from', 'Movie:1'], "Would remove from playlist 'Best': Film"),
+            (self.mp.PLEX_Playlist, ['--delete'], "Would delete playlist 'Best'.")]
+        with mock.patch.multiple(self.mp, ensure_plex_api=mock.Mock(return_value=plex), Playlist=NS(create=create)):
+            for kind, flags, expected in actions:
+                with self.subTest(kind=kind.__name__, flags=flags):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        kind.execute_cmd(argparse.Namespace(dry_run=True), 'Best', kind.argparser.parse_args(flags))
+                    self.assertEqual(_without_the_lookup(out.getvalue()), [f'[DRY-RUN] {expected}'])
+                    self.assertEqual((self.calls, playlist.mock_calls, create.mock_calls), ([], [], []))
 
     def test_marking_a_movie_reaches_the_saved_cache(self):
         """`my-plex Movie:1 --set-watched`: --list and the watched filter
@@ -29567,7 +29754,7 @@ _UNITTEST_SCOPES = {
                    TestAbsEpIdx, TestInfoScrapedData],
     'disk-map':   [TestDiskMap],
     'rename':     [TestRename, TestRenameShared],
-    'commands':   [TestNearMissFlag, TestStrayWordRefused, TestRemoveCommand, TestDeleteRequiresRemove, TestScan,
+    'commands':   [TestNearMissFlag, TestStrayWordRefused, TestRemoveCommand, TestRemoveWithTry, TestDeleteRequiresRemove, TestScan,
                    TestTrashNotRemove,
                    TestSortNew, TestSortNewDatePrecedence, TestSortNewSeasonWrapper, TestSortNewScanLocations, TestUnmatched, TestUnsorted,
                    TestUncollectedResolveOutcome],
