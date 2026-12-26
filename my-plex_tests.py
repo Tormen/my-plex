@@ -10129,16 +10129,6 @@ class TestJunk(unittest.TestCase):
         self.assertRegex(section, r"\['--orphaned',\s+'--resolve'\]",
             f"PIPELINES['--cleanup'] must run --orphaned --resolve; got: {section}")
 
-    def test_pipeline_dry_run_and_yes_propagation(self):
-        """--junk must be in DRY_RUN_AWARE and YES_AWARE sets so --clean propagates --try / --yes."""
-        content = self._read_script()
-        idx = content.index('DRY_RUN_AWARE = {')
-        end = content.index('}', idx)
-        self.assertIn("'--junk'", content[idx:end])
-        idx2 = content.index('YES_AWARE = {')
-        end2 = content.index('}', idx2)
-        self.assertIn("'--junk'", content[idx2:end2])
-
     def test_default_output_is_per_category_statistics(self):
         """--junk default output = per-category counts; full file list only with -V."""
         content = self._read_script()
@@ -10156,6 +10146,175 @@ class TestJunk(unittest.TestCase):
         # Hint so the operator knows how to see the filenames.
         self.assertIn('Use -V to also list the actual filenames', body,
             "default output must hint that -V lists the actual filenames")
+
+
+class TestPipelines(unittest.TestCase):
+    """What a pipeline hands its phases, and that its --try writes nothing."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='my-plex-pipeline-')
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def _library(self, pipelines: str = '') -> str:
+        """The fixture library with its root in self.d: one movie, its file
+        real and not marked [vu], which Plex's database -- not the cache --
+        says is watched; a junk file; an empty folder. Return its config."""
+        import sqlite3
+        conf = _fixture_library(self.d)
+        root = os.path.join(self.d, 'lib')
+        movie = os.path.join(root, 'library1', 'Some Movie (2001)')
+        os.makedirs(movie)
+        os.makedirs(os.path.join(root, 'library1', 'Gone Movie (1990)'))
+        for name in ('some.movie.2001.mkv', 'Thumbs.db'):
+            with open(os.path.join(movie, name), 'w') as f:
+                f.write(name)
+        cache_file = os.path.join(self.d, 'cache.pkl')
+        with open(cache_file, 'rb') as f:
+            cache = pickle.load(f)
+        cache['library_stats']['locations'] = {'library1': [os.path.join(root, 'library1')]}
+        record = cache['obj_by_id']['Movie:1']
+        path = os.path.join(movie, 'some.movie.2001.mkv')
+        cache['obj_by_filepath'][path] = cache['obj_by_filepath'].pop(record['file'])
+        record['file'] = path
+        for entry in record['files'].values():
+            entry['filepath'] = path
+        with open(cache_file, 'wb') as f:
+            pickle.dump(cache, f)
+        with contextlib.closing(sqlite3.connect(os.path.join(self.d, 'plex.db'))) as db, db:
+            db.execute("CREATE TABLE metadata_items (id, guid, metadata_type)")
+            db.execute("CREATE TABLE metadata_item_settings (guid, view_count, last_viewed_at)")
+            db.execute("INSERT INTO metadata_items VALUES (1, 'm1', 1)")
+            db.execute("INSERT INTO metadata_item_settings VALUES ('m1', 1, 1700000000)")
+        with open(conf, 'a') as f:
+            f.write(f"JUNK_PATTERNS = {{'os_index': {{'SCOPE': {root!r}, 'FILENAME_REGEXP': r'(?i)^thumbs\\.db$',"
+                    f" 'MAX_SIZE_MB': 0, 'RECURSIVE': 'yes'}}}}\n"
+                    f"DISK_PLEX_MAP = {{'WATCHED': {{'scope': ['file'], 'values': {TestSyncCommands.WATCHED_VU!r}}}}}\n"
+                    f"DISK_MAP_FILE = {os.path.join(self.d, 'disk_map.json')!r}\n{pipelines}\n")
+        return conf
+
+    def _on_disk(self) -> dict[str, bytes | None]:
+        """Every folder (None) and file (its bytes) of self.d, the cache included."""
+        found: dict[str, bytes | None] = {}
+        for folder, _dirs, names in os.walk(self.d):
+            found[folder] = None
+            for name in names:
+                if not name.endswith('.lock'):
+                    with open(os.path.join(folder, name), 'rb') as f:
+                        found[os.path.join(folder, name)] = f.read()
+        return found
+
+    def _run(self, conf: str, *words: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True,
+                              timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+
+    def test_cleanup_try_previews_both_phases_and_removes_nothing(self):
+        """`my-plex --cleanup --try` started its second phase, --orphaned
+        --resolve, without --try: with --yes beside it the orphans were gone."""
+        conf = self._library()
+        before = self._on_disk()
+        for words in (['--cleanup', '--try'], ['--cleanup', '--try', '--yes']):
+            with self.subTest(words):
+                r = self._run(conf, *words)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, out)
+                self.assertRegex(r.stdout, r"(?m)^>>> --cleanup :: phase 1/2  →  --junk --resolve --try\b", out)
+                self.assertRegex(r.stdout, r"(?m)^>>> --cleanup :: phase 2/2  →  --orphaned --resolve --try\b", out)
+                self.assertIn('rmdir 1 empty dir(s).  No changes applied.', r.stdout, out)
+                self.assertIn('previewed 2 of 2 phase(s), nothing written.', r.stdout, out)
+                self.assertEqual(self._on_disk(), before, out)
+
+    def test_cleanup_yes_removes_the_empty_folder_unasked(self):
+        """--yes reaches --orphaned too: with no terminal to ask at, the phase
+        stopped at its question."""
+        conf = self._library("PIPELINES = {'--cleanup': [['--orphaned', '--dirs', '--resolve']]}")
+        r = self._run(conf, '--cleanup', '--yes')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.d, 'lib', 'library1', 'Gone Movie (1990)')), r.stdout)
+
+    def test_a_previewed_pipeline_writes_no_file_name_no_cache_and_resolves_nothing(self):
+        """The phases that wrote under a pipeline's --try: --sync and its
+        one-way forms, --remux with its own --yes, the two interactive
+        --resolve; and --update-cache, which has no preview and is not run."""
+        conf = self._library("PIPELINES = {'--tidy': [['--sync', '--yes'], ['--plex-disk-sync', '-Y'],"
+                             " ['--map-from-filename'], ['--map-to-filename'], ['--remux', '--yes'],"
+                             " ['--duplicates', '--resolve'], ['--no-audio-language', '--resolve'],"
+                             " ['--update-cache']]}")
+        before = self._on_disk()
+        r = self._run(conf, '--tidy', '--try', '--yes')
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        for n, words in enumerate(('--sync --yes --try', '--plex-disk-sync -Y --try', '--map-from-filename --try --yes',
+                                   '--map-to-filename --try --yes', '--remux --yes --try',
+                                   '--duplicates --resolve --try --yes', '--no-audio-language --resolve --try --yes',
+                                   '--update-cache'), 1):
+            self.assertIn(f">>> --tidy :: phase {n}/8  →  {words}\n", r.stdout, out)
+        self.assertIn('→ some.movie.2001 [vu].mkv\n', r.stdout, out)      # what --sync would write
+        self.assertIn('>>> not run: --update-cache has no preview (--try)', r.stdout, out)
+        self.assertIn('previewed 7 of 8 phase(s), nothing written.  Not run, no preview: --update-cache', r.stdout, out)
+        self.assertEqual(self._on_disk(), before, out)
+
+    def test_remux_yes_try_converts_nothing(self):
+        """`--remux --yes --try` converted the files: --try was not read."""
+        from unittest import mock
+        mp = _main_module()
+        for words, yes in ((['--yes', '--try'], False), (['--try'], False), (['--yes'], True)):
+            with self.subTest(words), mock.patch.object(mp, 'cmd_remux') as remux, self.assertRaises(SystemExit):
+                args = argparse.Namespace(run_tests=None, remux=[], yes='--yes' in words, dry_run='--try' in words)
+                mp.execute_global_commands(args, args)
+            self.assertEqual(remux.call_args.kwargs['yes'], yes)
+
+    def test_a_list_with_resolve_and_try_asks_nothing(self):
+        """The interactive --duplicates --resolve queues operations and applies
+        them; under --try neither may start."""
+        from unittest import mock
+        mp = _main_module()
+        copies = [('Some Movie (2001)', ['Movie:1', 'Movie:2'])]
+        for dry_run in (True, False):
+            out = io.StringIO()
+            with self.subTest(dry_run=dry_run), contextlib.redirect_stdout(out), \
+                 mock.patch.object(mp.PLEX_Media, '_find_duplicates', return_value=({'x': 1}, set(), set(), 0)), \
+                 mock.patch.object(mp.PLEX_Media, '_sort_duplicates', return_value=copies), \
+                 mock.patch.object(mp.PLEX_Media, '_print_duplicate_list') as listed, \
+                 mock.patch.object(mp.PLEX_Media, '_resolve_duplicates_interactively') as resolved:
+                mp.PLEX_Media.list(argparse.Namespace(dry_run=dry_run), [], None, None, True, True)
+            self.assertEqual(listed.called, dry_run, out.getvalue())
+            self.assertEqual(resolved.called, not dry_run, out.getvalue())
+            self.assertEqual('nothing is resolved' in out.getvalue(), dry_run)
+
+    def test_what_a_phase_is_run_with(self):
+        """Read from all the words of a phase, not from its first."""
+        from unittest import mock
+        mp = _main_module()
+        with mock.patch.object(mp, 'PIPELINES', dict.fromkeys(('--tidy', '--clean'))):
+            def words(phase: list[str], *given: str, scope: str | None = None) -> str | None:
+                argv = mp.phase_argv(phase, scope, 'try' in given, 'yes' in given, 'force' in given)
+                return None if argv is None else ' '.join(argv)
+            self.assertEqual(words(['LIB', '--sync'], 'try'), 'LIB --sync --try')
+            self.assertEqual(words(['--list=year:2001'], 'try'), '--list=year:2001 --try')
+            self.assertEqual(words(['--orphaned', '-n'], 'try'), '--orphaned -n')
+            self.assertEqual(words(['--clean'], 'try', 'yes', 'force'), '--clean --try --yes --force')
+            self.assertEqual(words(['--orphaned', '-Y'], 'yes', scope='LIB'), 'LIB --orphaned -Y')
+            self.assertEqual(words(['--set-watched', 'LIB'], 'yes'), '--set-watched LIB --yes')
+            self.assertEqual(words(['--sort'], 'force'), '--sort --force')
+            self.assertEqual(words(['--sync'], 'force'), '--sync')       # refuses --force
+            for phase in (['--update-cache'], ['--sort-new', '--update-cache'], ['LIB', '--rm'], ['--scan'],
+                          ['--no-such-command'], ['LIB']):
+                self.assertIsNone(words(phase, 'try', 'yes'), phase)
+                self.assertIsNotNone(words(phase, 'yes'), phase)
+
+    def test_every_command_in_the_tables_exists_once(self):
+        mp = _main_module()
+        with open(TOOL_SOURCE) as f:
+            options = {word for call in re.findall(r"\.add_argument\(((?:'-[^']+',\s*)+)", f.read())
+                       for word in re.findall(r"'(-[^']+)'", call)}
+        self.assertEqual((mp.PREVIEWED_COMMANDS | mp.UNPREVIEWED_COMMANDS | mp.FORCED_COMMANDS) - options, set())
+        self.assertEqual(mp.PREVIEWED_COMMANDS & mp.UNPREVIEWED_COMMANDS, set())
+
+    def test_help_pipelines_names_the_phases_with_a_preview(self):
+        r = self._run(_fixture_conf(), '--help', 'pipelines')
+        named = r.stdout.split('PHASES WITH A PREVIEW', 1)[-1].split('FAILURE HANDLING', 1)[0]
+        self.assertEqual(set(re.findall(r'--[a-z][a-z0-9-]+', named)) - {'--try'},
+                         set(_main_module().PREVIEWED_COMMANDS))
 
 
 class TestShowDirDerivation(unittest.TestCase):
@@ -14884,10 +15043,10 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
 
     def test_auto_refresh_gate_order(self):
         """_maybe_refresh_cache_for_state_changing_command must short-circuit
-        in this order: OFFLINE/READ_ONLY/no PLEX_DB_PATH → cache mtime →
+        in this order: OFFLINE/no PLEX_DB_PATH → cache mtime →
         scanned_at diff."""
         src = self._read_script()
-        self.assertRegex(src, r"if OFFLINE or READ_ONLY_MODE or not PLEX_DB_PATH:\s*\n\s*return False")
+        self.assertRegex(src, r"if OFFLINE or not PLEX_DB_PATH:\s*\n\s*return False")
         self.assertRegex(src, r"if _age < _AUTO_UPDATE_CACHE_MAX_AGE_S:\s*\n.*\n.*return False")
         self.assertRegex(src, r"changed(?:\s*:[^=\n]+)?\s*=\s*\[\]")
 
@@ -15561,8 +15720,8 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         self.assertNotIn("'--original-languages': 'original-languages'", src)
         # Reinject block removed
         self.assertNotIn("remaining_args.insert(0, '--original-languages')", src)
-        # Pipeline DRY_RUN_AWARE no longer lists it
-        self.assertNotRegex(src, r"DRY_RUN_AWARE\s*=\s*\{[^}]*'--original-languages'")
+        # No pipeline hands it --try
+        self.assertNotIn('--original-languages', m.PREVIEWED_COMMANDS)
         # Helper function preserved (used by --update-cache)
         self.assertTrue(hasattr(m, 'cmd_original_languages'),
             "cmd_original_languages() helper must be preserved")
@@ -21882,8 +22041,9 @@ class TestReadmeFlagsExist(unittest.TestCase):
     # them.  Kept explicit and short rather than widening the walk to every
     # "--..." string in the file, which would also match the flags my-plex
     # passes to git and ffmpeg and so stop catching a typo.  `--titles` is
-    # taken off argv after --run-tests by take_run_tests_gate_call().
-    HANDLED_OUTSIDE_ARGPARSE = {'--unittest', '--titles'}
+    # taken off argv after --run-tests by take_run_tests_gate_call(); a
+    # pipeline's name is a flag because PIPELINES holds it.
+    HANDLED_OUTSIDE_ARGPARSE = {'--unittest', '--titles', *CONFIG_DEFAULTS['PIPELINES']}
 
     @staticmethod
     def _readme_flags() -> set[str]:
@@ -24214,7 +24374,7 @@ class TestPlexDbPathRequired(unittest.TestCase):
         finally:
             mod.PLEX_DB_PATH, mod.CACHE_FILE, mod.OFFLINE, mod.READ_ONLY_MODE = saved
 
-    def _auto_refresh_with(self, plex_rows: list[tuple[str, ...]]) -> tuple[bool, list[Any]]:
+    def _auto_refresh_with(self, plex_rows: list[tuple[str, ...]], preview: bool = False) -> tuple[bool, list[Any]]:
         """Run the auto-refresh against ada's real cache stamps of
         2026-12-02 (updatedAt the cache's own write time, a datetime;
         plexUpdatedAt Plex's updated_at, an epoch) and the given Plex rows,
@@ -24224,7 +24384,7 @@ class TestPlexDbPathRequired(unittest.TestCase):
                  mod.CACHE, mod.query_plex_database, mod.update_cache_for_library)
         refreshed: list[Any] = []
         mod.PLEX_DB_PATH, mod.CACHE_FILE = '/plex.db', os.path.join(self.d, 'no-cache.pkl')
-        mod.OFFLINE = mod.READ_ONLY_MODE = False
+        mod.OFFLINE, mod.READ_ONLY_MODE = False, preview
         written = _dt.datetime(2026, 12, 2, 0, 59, 6)
         mod.CACHE = {'library_stats': {
             'updatedAt': {'series.en': written, ',unsorted': written},
@@ -24236,7 +24396,8 @@ class TestPlexDbPathRequired(unittest.TestCase):
         mod.query_plex_database = _rows
         mod.update_cache_for_library = _refresh
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
+            self.refresh_said = io.StringIO()
+            with contextlib.redirect_stdout(self.refresh_said):
                 ran = mod._maybe_refresh_cache_for_state_changing_command('--sort-new')
         finally:
             (mod.PLEX_DB_PATH, mod.CACHE_FILE, mod.OFFLINE, mod.READ_ONLY_MODE,
@@ -24256,6 +24417,13 @@ class TestPlexDbPathRequired(unittest.TestCase):
         ran, refreshed = self._auto_refresh_with([
             ('series.en', '1796170151'), (',unsorted', '1796156339')])
         self.assertEqual((ran, refreshed), (True, [None]))
+
+    def test_a_preview_says_its_cache_is_older_and_refreshes_nothing(self):
+        """`--sort-new --try` ran a full --update-cache."""
+        ran, refreshed = self._auto_refresh_with([
+            ('series.en', '1796170151'), (',unsorted', '1796156339')], preview=True)
+        self.assertEqual((ran, refreshed), (False, []))
+        self.assertIn('changes in: series.en — not read for this preview', self.refresh_said.getvalue())
 
     def test_a_cache_command_does_not_ask_for_it(self):
         with open(_fixture_conf()) as f:
@@ -29067,6 +29235,7 @@ _UNITTEST_SCOPES = {
                    TestFilepathIndexKeepsTheOtherKeys, TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
     'prompts':    [TestKeyPrompts],
     'detection':  [TestIntroCreditsDetection],
+    'pipelines':  [TestPipelines],
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,

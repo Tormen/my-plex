@@ -71,6 +71,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - `--orphaned --dirs` — empty directories anywhere under the library roots (BSD-compatible `find -mindepth 1 -type d -empty`). `--resolve` rmdirs them.
   - `--orphaned --my-plex` — stale `~/.my-plex/state-preservation/<rk>.json` sidecars whose cache key no longer exists in `OBJ_BY_ID`.
   - `--orphaned --resolve [--try] [--yes]` trashes files (`move_to_trash`) and rmdirs empty dirs, looping until idle so a dir emptied by sidecar trashing is caught in the next pass. JSON log at `~/.my-plex/logs/orphaned_<TS>.json`.
+  - `--cleanup` runs `--junk --resolve`, then `--orphaned --resolve`. A pipeline (`PIPELINES`) hands its `--try` to every phase that has a preview and does not run one that has none; its `--yes` goes to every phase. See `my-plex --help pipelines`.
   - Scope-aware: `my-plex MOVIE_LIB --orphaned` narrows the walk to one library. See `my-plex --help orphaned`.
 - **Canonical naming** (`--naming`, v3) — template-driven renames from the `NAMING_RULES` CONF dict (opt-in; empty by default):
   - Per object type (`MOVIE_FILE` / `MOVIE_DIR` / `EPISODE_FILE` / `SEASON_DIR` / `SERIES_DIR`) a rule defines a `template` of cache-field variables — `'{{TITLE.lower.nodiacritic.dots}} [{{YEAR}}]'` — plus optional sed-style `transforms` (regex/replacement pairs with backrefs).

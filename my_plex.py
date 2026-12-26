@@ -1652,8 +1652,9 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # value is an ordered list of phases.  Each phase is itself a list of
     # CLI tokens to invoke as a subprocess.  The runner:
     #   • prepends the user's SCOPE (when given) to every phase
-    #   • threads --try / --yes / --force when those flags are on the
-    #     outer pipeline invocation
+    #   • hands the outer call's --try to every phase that has a preview (a
+    #     phase without one is not run), its --yes to every phase, its --force
+    #     to the phases `my-plex --help pipelines` names
     #   • aborts the rest of the pipeline if any phase exits non-zero
     #
     # The default '--clean' pipeline implements the standard maintenance
@@ -3283,7 +3284,9 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # ordered list of phases.  Each phase is itself a list of CLI tokens
 # invoked as a subprocess.  The runner:
 #   • prepends the user's SCOPE (when given) to every phase
-#   • threads --try / --yes / --force when those are on the outer call
+#   • hands the outer call's --try to every phase that has a preview (a
+#     phase without one is not run), its --yes to every phase, its --force
+#     to the phases `my-plex --help pipelines` names
 #   • aborts the rest of the pipeline if any phase exits non-zero
 #
 # Default ships a single safe housekeeping bundle '--cleanup':
@@ -3839,7 +3842,7 @@ FORCE_METADATA = False  # When True with --update-cache, forces recollection of 
 RESCAN_BROKEN = False   # When True with --update-cache, re-queues broken files (ffprobe_error) for metadata collection
 SCAN_LIBRARIES = None   # When set (list of library names), --scan restricts Plex scan + cache update to these libraries only
 AUTO_SCAN_PLEX_LIBRARIES_ON_UPDATE_CACHE = CONFIG_DEFAULTS['AUTO_SCAN_PLEX_LIBRARIES_ON_UPDATE_CACHE']
-READ_ONLY_MODE = CONFIG_DEFAULTS['READ_ONLY_MODE']  # When True, prevents automatic cache rebuilds (for --info, --list, etc.)
+READ_ONLY_MODE = CONFIG_DEFAULTS['READ_ONLY_MODE']  # When True, the cache file is neither rebuilt nor saved (a --try, --verify-cache, ...)
 AUTO_YES = False  # When True with -Y/--yes flag, auto-answers 'yes' to all prompts
 AUTO_NO = False  # When True with -N/--no flag, auto-answers 'no' to all prompts
 
@@ -4713,7 +4716,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Example: 30 Rock east coast vs west coast versions.")
             print()
             print("RESOLVE MODE (--resolve):")
-            print("  my-plex --duplicates --resolve")
+            print("  my-plex --duplicates --resolve [--try]")
+            print("  With --try the duplicates are listed and nothing is resolved.")
             print("  Interactive wizard to resolve duplicates (trash, move, rename files).")
             print("  One key per pair: a digit for an action the menu lists (play, trash,")
             print("  trash-and-move, rename; with 4+ files the digit opens a file submenu,")
@@ -6561,13 +6565,16 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("FLAG THREADING:")
             print("  SCOPE        prepended to every phase (resolved per-phase)")
-            print("  --try / -n   appended to phases that honour dry-run")
-            print("               (--unmatched, --sort-new, --original-languages,")
-            print("                --plex2disk, --disk2plex, --rename, --mv-to, --remux,")
-            print("                --renumber).  Phases like --update-cache ignore --try")
-            print("                because they have nothing to write to disk.")
-            print("  --yes / -Y   appended to --sort-new / --remux / --mv-to / --update-cache")
-            print("  --force      appended to --sort-new / --mv-to / --reencode")
+            print("  --try / -n   appended to every phase that has a preview; a phase without")
+            print("               one (--update-cache, --set-watched, ...) is not run, and the")
+            print("               pipeline says so")
+            print("  --yes / -Y   appended to every phase")
+            print(f"  --force      appended to {', '.join(sorted(FORCED_COMMANDS))} and to a pipeline")
+            print()
+            print("PHASES WITH A PREVIEW (--try):")
+            import textwrap
+            print(textwrap.fill(', '.join(sorted(PREVIEWED_COMMANDS)), 76, initial_indent='  ',
+                                subsequent_indent='  ', break_on_hyphens=False, break_long_words=False))
             print()
             print("FAILURE HANDLING:")
             print("  Each phase runs as a subprocess.  A non-zero exit aborts the rest")
@@ -7125,7 +7132,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("DEFAULT: ALWAYS PREVIEW.  --yes commits.")
             print("  Unlike most commands, --remux defaults to a dry-run preview even")
             print("  WITHOUT --try.  Re-run with --yes to execute the ffmpeg pipeline.")
-            print("  --try is accepted as a synonym for the default preview.")
+            print("  --try is that preview too, beside --yes as well.")
             print()
             print("CANDIDATE CRITERIA (all must hold):")
             print()
@@ -8078,7 +8085,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  -T, --try, --dry, --dry-run, -n        Show what would change, write nothing")
             print()
             print("All synonyms — use whichever you prefer.")
-            print("Supported by all commands that modify files or Plex metadata:")
+            print("The cache file stays as it is too. A pipeline does not run a phase that has")
+            print("no preview (my-plex --help pipelines). For example:")
             print()
             print("  my-plex --renumber --fix --try          # Preview renumber changes")
             print("  my-plex --unsorted --fix --dry-run      # Preview sort changes")
@@ -18823,19 +18831,66 @@ def cmd_uncollected_resolve(scope: str | list[str] | bool | None = None, auto: b
         print(">>> Stopped early (q).")
 
 
+# What a pipeline's --try hands to its phases.  A command stands here when,
+# under --try, it writes nothing: it shows its plan, or only ever lists.
+PREVIEWED_COMMANDS: Final = frozenset((
+    # shows its plan
+    '--add-label', '--bad-structure', '--nested-media', '--disk2plex', '--duplicates',
+    '--intro-credits-detection', '--junk', '--map-from-filename', '--map-to-filename',
+    '--mismatched', '--misplaced', '--wrong-library', '--mv-to', '--move-to', '--naming',
+    '--no-audio-language', '--no-language', '--orphaned', '--plex2disk', '--problems',
+    '--reencode', '--remove-label', '--remux', '--rename', '--renumber', '--sort', '--sort-new',
+    '--sync', '--plex-disk-sync', '--uncollected', '--unmatched', '--unsorted',
+    # only lists
+    '--audio', '--broken', '--collection', '--collections', '--episode-numbering-issues',
+    '--excess-versions', '--filter', '--find', '--info', '--libraries', '--library-language-mismatch',
+    '--list', '--list-label', '--list-labels', '--list-libraries', '--multi-movie-folder',
+    '--no-plex-audio-language', '--renumber-title-mismatch', '--search', '--unrecognized', '--alien',
+    '--unwatched', '--watched',
+))
+
+# Writes whatever --try says, also beside a command that has a preview.
+UNPREVIEWED_COMMANDS: Final = frozenset((
+    '--add-to', '--cache-update', '--clear-user-rating', '--create-library', '--create-playlist',
+    '--del', '--delete', '--get-episode-infos', '--missing', '--refresh', '--remove', '--remove-from',
+    '--rm', '--scan', '--set-unwatched', '--set-user-rating', '--set-view-offset', '--set-watched',
+    '--update-cache', '-U',
+))
+
+DRY_RUN_FLAGS: Final = ('--dry-run', '--dry-mode', '--dry', '--try', '--try-mode', '--try-run', '-n', '-T')
+
+# --force means another thing to each command: only these get a pipeline's.
+FORCED_COMMANDS: Final = frozenset(('--sort', '--sort-new', '--mv-to', '--move-to', '--reencode'))
+
+
+def phase_argv(phase: Sequence[str], scope: str | None, dry_run: bool, yes: bool, force: bool) -> list[str] | None:
+    """The words a pipeline runs PHASE with, or None: --try was asked for and
+    this phase would write all the same, so it must not run.
+
+    A phase is what ALL its flags say, not its first word: ['LIB', '--sync']
+    is a --sync.  A command neither table knows has no preview.  --yes answers
+    every command's questions, so every phase gets it."""
+    flags = {word.split('=', 1)[0] for word in phase if word.startswith('-')}
+    argv = ([scope] if scope else []) + list(phase)
+    if dry_run:
+        if not flags & (PREVIEWED_COMMANDS | PIPELINES.keys()) or flags & UNPREVIEWED_COMMANDS:
+            return None
+        if not flags.intersection(DRY_RUN_FLAGS):
+            argv.append('--try')
+    if yes and not flags & {'--yes', '-Y'}:
+        argv.append('--yes')
+    if force and flags & (FORCED_COMMANDS | PIPELINES.keys()) and '--force' not in flags:
+        argv.append('--force')
+    return argv
+
+
 def cmd_pipeline(name: str, scope: str | None = None, dry_run: bool = False, yes: bool = False, force: bool = False) -> None:
     """v2.34: run a named pipeline from the PIPELINES CONF dict.
 
-    `name` is the pipeline key (e.g. '--clean').  Each phase is invoked as
-    a subprocess so its output streams naturally; any non-zero exit aborts
-    the rest of the pipeline.
-
-    Per-phase flag threading:
-      • SCOPE  — prepended to every phase (each phase resolves it on its own).
-      • --try / --dry-run — appended to every phase whose first token is in
-        DRY_RUN_AWARE_PHASES.  Phases that don't honour --try (like
-        --update-cache) get it skipped automatically.
-      • --yes / -Y, --force — appended when the phase honours them.
+    Each phase is a list of CLI tokens, run as its own my-plex subprocess and
+    aborting the pipeline when it fails; phase_argv() says which of SCOPE,
+    --try, --yes and --force it gets.  Under --try a phase without a preview
+    is not run, and says so.
     """
     import subprocess as _sp
     if name not in PIPELINES:
@@ -18845,14 +18900,8 @@ def cmd_pipeline(name: str, scope: str | None = None, dry_run: bool = False, yes
         print(f">>> Pipeline {name!r} is empty — nothing to do.")
         return
 
-    DRY_RUN_AWARE = {'--unmatched', '--sort-new',
-                     '--plex2disk', '--disk2plex', '--rename', '--mv-to', '--remux',
-                     '--renumber', '--junk'}
-    YES_AWARE = {'--sort-new', '--remux', '--mv-to', '--update-cache', '--junk'}
-    FORCE_AWARE = {'--sort-new', '--mv-to', '--reencode'}
-
     _self = sys.argv[0]
-    _scope_args: list[str] = [scope] if scope else []
+    not_run: list[str] = []
     total = len(phases)
 
     print("=" * 76)
@@ -18863,19 +18912,15 @@ def cmd_pipeline(name: str, scope: str | None = None, dry_run: bool = False, yes
         phase: PlainData = phase_v
         if not isinstance(phase, (list, tuple)) or not phase:
             err("00087", f"Pipeline {name!r} phase #{i}: expected non-empty list of CLI tokens, got {phase!r}")
-        cli_head = phase[0]
-        argv: list[str] = _scope_args + list(phase)
-        if dry_run and cli_head in DRY_RUN_AWARE and '--try' not in argv and '--dry-run' not in argv:
-            argv.append('--try')
-        if yes and cli_head in YES_AWARE and '--yes' not in argv and '-Y' not in argv:
-            argv.append('--yes')
-        if force and cli_head in FORCE_AWARE and '--force' not in argv:
-            argv.append('--force')
-
+        argv = phase_argv(phase, scope, dry_run, yes, force)
         print()
         print("=" * 76)
-        print(f">>> {name} :: phase {i}/{total}  →  {' '.join(argv)}")
+        print(f">>> {name} :: phase {i}/{total}  →  {' '.join(argv or phase)}")
         print("=" * 76)
+        if argv is None:
+            print(f">>> not run: {' '.join(phase)} has no preview (--try), it would write.")
+            not_run.append(' '.join(phase))
+            continue
         rc = _sp.call([_self] + argv)
         if rc != 0:
             print(f"\nERROR: pipeline {name!r} phase {i}/{total} exited with status {rc} — aborting.", file=sys.stderr)
@@ -18883,7 +18928,9 @@ def cmd_pipeline(name: str, scope: str | None = None, dry_run: bool = False, yes
 
     print()
     print("=" * 76)
-    print(f">>> PIPELINE {name}: complete.")
+    print(f">>> PIPELINE {name}: " + ("complete." if not dry_run else
+          f"previewed {total - len(not_run)} of {total} phase(s), nothing written."
+          + (f"  Not run, no preview: {'; '.join(not_run)}" if not_run else '')))
     print("=" * 76)
 
 
@@ -20435,23 +20482,23 @@ def _maybe_refresh_cache_for_state_changing_command(label: str = '') -> bool:
     """Fast-path auto-refresh used by state-changing commands.
 
     Three-stage gate, cheap → expensive:
-      1. OFFLINE / READ_ONLY_MODE / no PLEX_DB → skip entirely.
+      1. OFFLINE / no PLEX_DB → skip entirely.
       2. Cache pickle mtime < 30 s → skip (assumed fresh).
       3. SQLite query of Plex DB section updated_at; compare to
          CACHE['library_stats']['plexUpdatedAt'], the same epoch as
          --update-cache last read it, for each library the cache holds.
          If every one matches → skip.  Otherwise → run
-         update_cache_for_library(None).
+         update_cache_for_library(None); in READ_ONLY_MODE (a --try) say
+         that the preview reads an older cache.
 
     Returns True if a refresh ran, False if skipped.  All errors degrade
     to "skip with a warning" so a misconfigured Plex DB never blocks a
     user-issued command.
     """
     import os as _os, time as _time
-    global OFFLINE, READ_ONLY_MODE
     # No PLEX_DB_PATH is "no Plex DB": skip, never plex_db_path()'s ERROR,
     # which would stop the command this refresh only serves.
-    if OFFLINE or READ_ONLY_MODE or not PLEX_DB_PATH:
+    if OFFLINE or not PLEX_DB_PATH:
         return False
     # Stage 1: cache mtime
     try:
@@ -20488,6 +20535,10 @@ def _maybe_refresh_cache_for_state_changing_command(label: str = '') -> bool:
         return False
     # Stage 3: real work
     prefix = f"  [auto-refresh{(' for ' + label) if label else ''}]"
+    if READ_ONLY_MODE:
+        print(f"{prefix} Plex DB shows changes in: {', '.join(sorted(changed))} — not read for this preview"
+              " (my-plex --update-cache reads them).")
+        return False
     print(f"{prefix} Plex DB shows changes in: {', '.join(sorted(changed))} — refreshing cache…")
     update_cache_for_library(None)
     return True
@@ -34075,6 +34126,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         cover only the items they name.  The duplicate search still compares
         against every library, and keeps the groups holding a scoped item."""
         global FORMAT
+        if resolve_mode and safe_getattr(args, 'dry_run', False):
+            print(">>> --try: nothing is resolved, the list below is what --resolve would ask about.")
+            resolve_mode = False
         if DBG: print(f"{DBGPFX}PLEX_Media.list( library_name = {library_name}', media_type = '{media_type}', duplicates_only = {duplicates_only}, resolve_mode = {resolve_mode}, broken_only = {broken_only}, watched_only = {watched_only}, unwatched_only = {unwatched_only}, audio_filter = {audio_filter}, no_audio_language = {no_audio_language}, excess_versions = {excess_versions} )")
 
         # Apply DEFAULT_SCOPE (merge default filter tokens into explicit flags)
@@ -39587,7 +39641,7 @@ def cmd_plex2disk(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
     # The sweep is a single SQL query joined by GUID — cheap.  Best effort,
     # like the auto-refresh: no PLEX_DB_PATH skips it, never plex_db_path()'s
     # ERROR -- the markers come from the cache.
-    if not OFFLINE and not READ_ONLY_MODE and PLEX_DB_PATH:
+    if not OFFLINE and PLEX_DB_PATH:
         n_changed, _n_total = sync_view_state_into_cache()
         if n_changed:
             print(f"  state-sync: refreshed view-state for {n_changed} item(s) from Plex DB")
@@ -40266,7 +40320,7 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
               "(see `my-plex --help disk2plex`).")
 
     # What is cleared is what Plex says NOW, as in cmd_plex2disk().
-    if force and not OFFLINE and not READ_ONLY_MODE and PLEX_DB_PATH:
+    if force and not OFFLINE and PLEX_DB_PATH:
         n_changed, _n_total = sync_view_state_into_cache()
         if n_changed:
             print(f"  state-sync: refreshed view-state for {n_changed} item(s) from Plex DB")
@@ -40501,8 +40555,7 @@ def cmd_remux(target: ScopeTarget, yes: bool = False, no_audio_language_only: bo
     stream-copy, attaching the resolved audio language as track metadata.
 
     Default UX (no --yes): always print Phase-1 preview and exit.  Only
-    --yes commits Phase 2.  --try is treated as a no-op synonym for the
-    default preview behavior.
+    --yes commits Phase 2, and --try beside it keeps the preview.
 
     Args:
         target: scope target (None, library, cache key, ID, type filter,
@@ -48410,7 +48463,8 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         yes = safe_getattr(args, 'yes', False) or safe_getattr(cmd_args, 'yes', False)
         no_audio_lang_only = (bool(safe_getattr(args, 'no_audio_language', False))
                               or bool(safe_getattr(cmd_args, 'no_audio_language', False)))
-        cmd_remux(target, yes=yes, no_audio_language_only=no_audio_lang_only)
+        dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
+        cmd_remux(target, yes=yes and not dry_run, no_audio_language_only=no_audio_lang_only)
         sys.exit(0)
 
     # --original-languages retired in v3 step 4h.  Backfill is folded into
@@ -50619,7 +50673,9 @@ def main():
     args.plex_url = PLEX_URL
     args.plex_token = PLEX_TOKEN
 
-    READ_ONLY_MODE = args.verify_cache or args.get_episode_infos is not None  # (--info is handled in execute_global_commands)
+    # A preview keeps what it computes to itself: only --update-cache writes the cache beside --try.
+    READ_ONLY_MODE = (args.verify_cache or args.get_episode_infos is not None  # (--info is handled in execute_global_commands)
+                      or (args.dry_run and not FORCE_CACHE_UPDATE))
     if DBG: print(f"{DBGPFX}args : {_namespace_text(args)}\n{DBGPFX}remaining_args : {remaining_args}")
     # ensuring remaining_args has ALL the potential [GLOBAL_CMDs] + [PLEXOBJECTs] + [PLEXOBJ_CMDS]:
     # Re-inject --info (consumed by main_parser to protect its value from CMD_OR_PLEXOBJECT)
