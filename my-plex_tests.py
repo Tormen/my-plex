@@ -23585,6 +23585,90 @@ class TestCheckFindsFilesAndFolders(_RealFiles):
                 self.assertTrue(result[0], said)
                 self.assertFalse(os.path.exists(here), said)
 
+    def test_remote_operations_never_use_local_mount_path(self):
+        """ADVERSARIAL: with a file on a local mount and ALTERNATIVE_ROOTPATHS
+        mapping `/server/` <-> `<mount>/`, remote operations must resolve on the
+        server only (never picking `<mount>/...` over ssh), and when no path
+        exists on the server CHECK returns (False, None) and RENAME/TRASH/MOVE
+        return (False, None) without modifying the mount."""
+        from unittest import mock
+        mp = _main_module()
+        mount = os.path.join(self.files, 'mount')
+        os.makedirs(mount)
+        mount_file = os.path.join(mount, 'film.mkv')
+        with open(mount_file, 'w') as f:
+            f.write('mounted')
+        listing = os.path.join(self.dir, 'server-files')
+        words = os.path.join(self.dir, 'ssh-words')
+
+        def run_remote(server_lines: list[str], act: Callable[[], Any]) -> tuple[Any, list[list[str]]]:
+            with open(listing, 'w') as f:
+                f.write(''.join(f"{ln}\n" for ln in server_lines))
+            if os.path.exists(words):
+                os.remove(words)
+            with mock.patch.dict(os.environ, _fake_ssh_env(find_listing=listing, words=words), clear=True), \
+                    mock.patch.object(mp, 'SSH_CONFIG_FILE', ''), \
+                    mock.patch.object(mp, 'ALTERNATIVE_ROOTPATHS', [('/server/', mount + '/')]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                result = act()
+            if os.path.exists(words):
+                with open(words) as f:
+                    cmds: list[list[str]] = [json.loads(ln) for ln in f]
+            else:
+                cmds = []
+            return result, cmds
+
+        # 1. File exists on server AND on local mount: every ssh command uses /server/...
+        server_entry = '1024 /server/film.mkv'
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation('CHECK', '/server/film.mkv', 'fixture-server'))
+        self.assertEqual(res, (True, '/server/film.mkv'))
+        self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
+
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
+            'RENAME', '/server/film.mkv', 'fixture-server', new_filename='Film 2.mkv'))
+        self.assertIn(['mv', '/server/film.mkv', '/server/Film 2.mkv'], cmds)
+        self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
+
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
+            'TRASH', '/server/film.mkv', 'fixture-server', trash_dir='/server/.Trash'))
+        mvs = [c for c in cmds if c[0] == 'mv']
+        self.assertEqual(len(mvs), 1, cmds)
+        self.assertEqual(mvs[0][1], '/server/film.mkv')
+        self.assertTrue(mvs[0][2].startswith('/server/.Trash/'), mvs)
+        self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
+
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
+            'MOVE', '/server/film.mkv', 'fixture-server', dest_path='/server/other/film.mkv'))
+        self.assertIn(['mv', '/server/film.mkv', '/server/other/film.mkv'], cmds)
+        self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
+
+        # Caller passing the mount path with a remote host still resolves to /server/film.mkv
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation('CHECK', mount_file, 'fixture-server'))
+        self.assertEqual(res, (True, '/server/film.mkv'))
+        res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
+            'RENAME', mount_file, 'fixture-server', new_filename='Film 2.mkv'))
+        self.assertIn(['mv', '/server/film.mkv', '/server/Film 2.mkv'], cmds)
+
+        # 2. File ONLY on local mount, no path on server: CHECK and mutating ops return (False, None)
+        res, cmds = run_remote([], lambda: mp.my_plex_file_operation('CHECK', '/server/film.mkv', 'fixture-server'))
+        self.assertEqual(res, (False, None))
+
+        for op_name, missing_act in (
+            ('RENAME', lambda: mp.my_plex_file_operation('RENAME', '/server/film.mkv', 'fixture-server', new_filename='Film 2.mkv')),
+            ('TRASH', lambda: mp.my_plex_file_operation('TRASH', '/server/film.mkv', 'fixture-server', trash_dir='/server/.Trash')),
+            ('MOVE', lambda: mp.my_plex_file_operation('MOVE', '/server/film.mkv', 'fixture-server', dest_path='/server/other/film.mkv')),
+        ):
+            with self.subTest(missing_on_server=op_name):
+                res, cmds = run_remote([], missing_act)
+                self.assertEqual(res, (False, None))
+                self.assertFalse(any(c[0] == 'mv' and mount in ' '.join(c) for c in cmds), cmds)
+        self.assertTrue(os.path.exists(mount_file))
+
+        # 3. Local-only (remote_host=None) still resolves through ALTERNATIVE_ROOTPATHS to the mount
+        with mock.patch.object(mp, 'ALTERNATIVE_ROOTPATHS', [('/server/', mount + '/')]):
+            self.assertEqual(mp.resolve_path('/server/film.mkv', None), (mount_file, True))
+            self.assertEqual(mp.my_plex_file_operation('CHECK', '/server/film.mkv', None), (True, mount_file))
+
 
 class TestRenameKeepsWhatIsThere(_RealFiles):
     """RENAME onto a name another file or folder has changes nothing and says

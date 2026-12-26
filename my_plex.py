@@ -10858,8 +10858,9 @@ def get_alternative_paths(path: str, including_path: bool = False, path_2nd: str
 def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'file') -> tuple[str, bool]:
     """Resolve a path by checking all ALTERNATIVE_ROOTPATHS and returning the first existing one.
 
-    This is the SINGLE function for resolving any path (file or directory) across
-    alternative root paths, with optional SSH fallback for remote checks.
+    When remote_host is given, checks remote_host only via SSH (never local
+    mounts, whose paths are not the server's); when remote_host is None, checks
+    the local filesystem.
 
     Args:
         filepath: Original path to resolve
@@ -10876,21 +10877,6 @@ def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'fi
     if DEEPDBG:
         print(f"{DBGPFX}resolve_path({check}): checking {len(paths_to_check)} paths for '{filepath}'")
 
-    local_check = {'file': os.path.isfile, 'dir': os.path.isdir, 'any': os.path.exists}.get(check, os.path.isfile)
-
-    for check_path in paths_to_check:
-        # Local check first
-        try:
-            if local_check(check_path):
-                if DEEPDBG: print(f"{DBGPFX}  -> FOUND locally: {check_path}")
-                return (check_path, True)
-        except OSError:
-            pass
-
-        if DEEPDBG:
-            print(f"{DBGPFX}  -> not found locally: {check_path}")
-
-    # SSH fallback: if remote_host given, check all paths on remote
     if remote_host:
         for check_path in paths_to_check:
             escaped_path = shlex.quote(check_path)
@@ -10901,6 +10887,18 @@ def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'fi
                 return (check_path, True)
             elif DEEPDBG:
                 print(f"{DBGPFX}  -> not found on remote {remote_host}: {check_path}")
+    else:
+        local_check = {'file': os.path.isfile, 'dir': os.path.isdir, 'any': os.path.exists}.get(check, os.path.isfile)
+        for check_path in paths_to_check:
+            try:
+                if local_check(check_path):
+                    if DEEPDBG: print(f"{DBGPFX}  -> FOUND locally: {check_path}")
+                    return (check_path, True)
+            except OSError:
+                pass
+
+            if DEEPDBG:
+                print(f"{DBGPFX}  -> not found locally: {check_path}")
 
     if DEEPDBG:
         print(f"{DBGPFX}  -> NOT FOUND in any alternative path, returning original: {filepath}")
@@ -11712,13 +11710,15 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
         For TRASH/RENAME/MOVE: (success: bool, result_path: str or None)
         For REMOVE_REPLACED/RMDIR: (success: bool, None)
         For LIST_DIR: (success: bool, list_of_files: list or None)
+        With remote_host, when no alternative path exists on remote_host (even
+        if one exists on a local mount), CHECK returns (False, None) and other
+        operations run against the original filepath on remote_host and fail
+        with (False, None).
     """
     # Resolve filepath using alternative paths (unless explicitly disabled)
     skip_alternatives = kwargs.get('skip_alternatives', False)
     if not skip_alternatives:
-        # A folder counts as a file does.  With a remote host it is looked for
-        # there only: a folder on a mount here says nothing about the server.
-        resolved_filepath, exists = resolve_path(filepath, remote_host, check='file' if remote_host else 'any')
+        resolved_filepath, exists = resolve_path(filepath, remote_host, check='any')
         if operation == 'CHECK':
             # For CHECK operation, return the resolved path if it exists
             return (exists, resolved_filepath if exists else None)
