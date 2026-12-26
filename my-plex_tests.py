@@ -6894,7 +6894,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00234, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00239, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -6911,7 +6911,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                                    capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
-                self.assertRegex(r.stderr, rf'ERROR 00210 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+                self.assertRegex(r.stderr, rf'ERROR 00215 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
         self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
         with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
             self.assertEqual(f.read(), 'library_fr\n')
@@ -6967,7 +6967,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00252', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00258', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -14044,7 +14044,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00248; Plex says unwatched, whoever wrote the marker."""
+        00253; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -14091,7 +14091,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00248; the movie is watched in Plex and has no marker."""
+        00253; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -14535,7 +14535,7 @@ class TestSyncCommands(unittest.TestCase):
                 r = self._run_tool(*argv, '--dry-run')
                 self.assertIn('=== Phase 2: Syncing Plex metadata', r.stdout, "control: runs without --force")
 
-    def test_the_help_and_error_00238_name_the_same_commands(self):
+    def test_the_help_and_error_00243_name_the_same_commands(self):
         def commands(what: str, text: str) -> set[str]:
             found = re.search(what, text, re.S)
             assert found is not None, text
@@ -16270,6 +16270,146 @@ class TestPlexConnectNotRequired(unittest.TestCase):
         self.assertIsNone(why, "a fatal connect has nothing to hand back")
 
 
+class TestIntroCreditsDetection(unittest.TestCase):
+    """--intro-credits-detection shows and sets when Plex looks for intros and
+    credits, against a local server that answers as Plex does and records every
+    write.  The case: a rename of 440 files under `asap` had Plex detect the
+    credits of 472 items at once, by day."""
+
+    TOKEN = 'secretTOKEN-must-not-leak'
+    WORDS = 'never:never|scheduled:as a scheduled task|asap:as a scheduled task and when media is added'
+    INTRO, CREDITS = 'GenerateIntroMarkerBehavior', 'GenerateCreditsMarkerBehavior'
+
+    def setUp(self):
+        import http.server, threading
+        from urllib.parse import parse_qsl, urlsplit
+        self.prefs = {self.INTRO: 'asap', self.CREDITS: 'asap', 'FriendlyName': 'neutral'}
+        self.writes: list[dict[str, str]] = []
+        self.setting_type = 'text'
+        self.takes_writes = True
+        test = self
+        class _Plex(http.server.BaseHTTPRequestHandler):
+            def _answer(self, inner: str = '', attributes: str = '') -> None:
+                body = f'<?xml version="1.0"?><MediaContainer {attributes}>{inner}</MediaContainer>'.encode()
+                self.send_response(200); self.send_header('Content-Type', 'text/xml')
+                self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                if urlsplit(self.path).path != '/:/prefs':
+                    self._answer(attributes='friendlyName="neutral" machineIdentifier="m" version="1.43.6"')
+                    return
+                self._answer(''.join(
+                    f'<Setting id="{name}" label="l" summary="s" type="{test.setting_type}" default="asap" '
+                    f'value="{value}" hidden="0" advanced="0" group="butler"'
+                    + (f' enumValues="{test.WORDS}"' if name.endswith('Behavior') else '') + '/>'
+                    for name, value in test.prefs.items()))
+            def do_PUT(self):
+                written = dict(parse_qsl(urlsplit(self.path).query))
+                test.writes.append(written)
+                if test.takes_writes:
+                    test.prefs.update(written)
+                self._answer()
+            def log_message(self, format: str, *args: Any) -> None: pass
+        self.httpd = http.server.HTTPServer(('127.0.0.1', 0), _Plex)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.server_close); self.addCleanup(self.httpd.shutdown)
+        self.d = tempfile.mkdtemp(prefix='my-plex-detection-')
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.conf = os.path.join(self.d, 'my-plex.conf')
+        with open(self.conf, 'w') as f:
+            f.write(f"CACHE_FILE = {os.path.join(self.d, 'cache.pkl')!r}\n"
+                    f"LOCK_FILE = {os.path.join(self.d, 'cache.lock')!r}\n")
+
+    def run_it(self, *words: str) -> tuple[int, str]:
+        r = subprocess.run([MAIN_SCRIPT, '--config', self.conf,
+                            '--plex-url', f'http://127.0.0.1:{self.httpd.server_address[1]}',
+                            '--plex-token', self.TOKEN, *words],
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT)
+        out = r.stdout + r.stderr
+        self.assertNotIn(self.TOKEN, out)
+        self.assertNotIn('Traceback', out)
+        return r.returncode, out
+
+    def test_bare_shows_both_with_the_raw_value_and_writes_nothing(self):
+        self.prefs[self.INTRO] = 'scheduled'
+        rc, out = self.run_it('--intro-credits-detection')
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, rf'(?m)^intros +scheduled +as a scheduled task +{self.INTRO}$')
+        self.assertRegex(out, rf'(?m)^credits +asap +as a scheduled task and when media is added +{self.CREDITS}$')
+        self.assertEqual(self.writes, [])
+
+    def test_scheduled_sets_both_and_a_second_run_writes_nothing(self):
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.writes, [{self.INTRO: 'scheduled', self.CREDITS: 'scheduled'}])
+        self.assertIn('credits: asap -> scheduled (as a scheduled task)', out)
+        self.assertIn('SUMMARY: 2 of 2 settings changed', out)
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.writes), 1, "the second run wrote again")
+        self.assertIn('SUMMARY: 0 of 2 settings changed', out)
+
+    def test_only_the_setting_that_differs_is_written(self):
+        self.prefs[self.INTRO] = 'scheduled'
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.writes, [{self.CREDITS: 'scheduled'}])
+
+    def test_a_setting_of_type_enum_is_set_too(self):
+        """plexapi's own Setting.set() dies on that type with a KeyError."""
+        self.setting_type = 'enum'
+        rc, out = self.run_it('--intro-credits-detection=scheduled')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.prefs[self.CREDITS], 'scheduled')
+
+    def test_try_shows_the_change_and_writes_nothing(self):
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled', '--try')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('intros: asap -> scheduled', out)
+        self.assertIn('nothing written', out)
+        self.assertEqual(self.writes, [])
+
+    def test_a_value_plex_does_not_offer_is_refused_with_those_it_does(self):
+        rc, out = self.run_it('--intro-credits-detection', 'nightly')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('Plex offers no such value', out)
+        self.assertIn('scheduled  as a scheduled task', out)
+        self.assertEqual(self.writes, [])
+
+    def test_a_change_plex_did_not_keep_is_an_error(self):
+        self.takes_writes = False
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('still says intros asap, credits asap, not scheduled', out)
+        self.assertNotIn('SUMMARY', out)
+
+    def test_a_server_without_the_setting_is_an_error_that_names_it(self):
+        del self.prefs[self.CREDITS]
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f'has no setting {self.CREDITS}', out)
+        self.assertEqual(self.writes, [])
+
+    def test_a_word_beside_it_is_refused_never_ignored(self):
+        """It holds for the whole server: `scheduled library1` must not look
+        as if it had been set for library1 alone."""
+        for words in (('scheduled', 'library1'), ('scheduled', 'year>2024'), ('scheduled', '--scan'),
+                      ('scheduled', '--update-cache')):
+            with self.subTest(words=words):
+                rc, out = self.run_it('--intro-credits-detection', *words)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(words[1], out)
+                self.assertNotIn('title~', out, "the message names a word nobody typed")
+                self.assertEqual(self.writes, [])
+
+    def test_its_help_writes_nothing(self):
+        rc, out = self.run_it('--intro-credits-detection', '--help')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('INTRO-CREDITS-DETECTION HELP', out)
+        rc, out = self.run_it('--intro-credits-detection', 'scheduled', '--help')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.writes, [], "a help call changed the server")
+
+
 def _link_my_term(work: str) -> str:
     """Make the tool copy in `work` what a checkout holds: my_term.py a link to
     the my-term beside it, outside its repo; returns the file behind it."""
@@ -17443,8 +17583,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00250'), (('--naming', 'library_fr', '--rename-list', path), '00228'),
-                           (('--naming', '--revert', '--rename-list', path), '00228')):
+        for argv, code in ((('--rename-list', path), '00255'), (('--naming', 'library_fr', '--rename-list', path), '00233'),
+                           (('--naming', '--revert', '--rename-list', path), '00233')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -18508,12 +18648,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00248."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00253."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00248', r.stderr)
+                self.assertNotIn('00253', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -18521,7 +18661,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00248', r.stderr)
+                    self.assertIn('ERROR 00253', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -27384,7 +27524,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00190', errs)
+        self.assertIn('ERROR 00195', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -28926,6 +29066,7 @@ _UNITTEST_SCOPES = {
                    TestObjByLibraryDedup, TestFilepathIndexIsAList,
                    TestFilepathIndexKeepsTheOtherKeys, TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
     'prompts':    [TestKeyPrompts],
+    'detection':  [TestIntroCreditsDetection],
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
                    TestClassifyMultiVersion, TestDuplicatesIgnoreLibraryCombinations,
                    TestExcessVersions, TestExcessVersionsMainParser,

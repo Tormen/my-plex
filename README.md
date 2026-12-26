@@ -12,7 +12,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **List libraries** (`--list`, `--libraries`) with supported/unsupported status
 - **List media** across all libraries with flexible filtering (by type, language, watch status, labels)
 - **Filter tokens** — intuitive shorthand: `watched:no rating>7 genre` (bare field names add display columns without filtering)
-- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00221) instead of being ignored.
+- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00226) instead of being ignored.
 - **Column hiding** — `-field` removes columns: `my-plex lib1 -file` hides FILEPATH
 - **A filter hides its own column** — `genre:comedy`, `rating>7` (any filter token) filter and hide the column they filter on, whose every cell would repeat the filter; `FILTER_HIDES_COLUMN = False` in `~/.my-plex.conf` shows it instead. `+field:value` always filters AND shows the column (`my-plex lib1 +genre:comedy`), `-field:value` always filters AND hides it, and a bare field (`genre`) still adds the column. DEFAULT_SCOPE's tokens hide nothing
 - **Sort** — `sort:<field>` orders the listing by that field and shows its column: `my-plex type:movie genre:romance genre:comedy unwatched sort:rating` lists by RATING, highest first. A number sorts highest first, text A-Z; `sort:<field>+` sorts lowest first (A-Z) and `sort:<field>-` highest first (Z-A). Rows without the value come last. Without `sort:`, a filter sets the order (`bitrate>` highest bitrate, `unwatched` highest rating, `year>` newest); with no filter, rows are ordered by filepath. `my-plex --help scope` lists the sortable fields.
@@ -169,6 +169,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Playlist management** — create, modify, delete playlists
 - **Installing** (`--install`, as root) — the firewall rules my-plex needs and the ssh Host entry it connects through, and on the Plex server the nightly re-encode LaunchDaemon; see [Installing](#installing---install-as-root)
 - **Re-encoding** (`--reencode --resolve`) — encode what is labelled `[reencode]`, checked before it replaces the original, in a nightly window; see [Re-encoding](#re-encoding-what-is-labelled---reencode---resolve)
+- **Intro and credits detection** (`--intro-credits-detection [WHEN]`) — show when Plex looks for the intro and the credits of new videos, or set both: `scheduled` leaves it to Plex's nightly maintenance, where `asap` also starts one at once for every new or renamed file
 - **`--test-mail`** — one mail through `MAIL_CMD`, the call every warning takes; exit 75 when it could only be queued
 
 ### Output control
@@ -984,6 +985,16 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-26 10:18  #FROM:the Plex Media Server logs of 2026-12-25 and 26 (`Plex Media Server*.log`; v1.43.6.11212-fa660d0cd)
+
+- A detection started for a new file, at any hour, logs `[LongRunningJobManager/CreditsDetector] Scheduling job for item <ID>`; one of the nightly maintenance logs `Butler: Scheduling credits marker creation for`. Most items of a night are skipped as `Already up to date`.
+- A credits detection that yields nothing counts as failed and is tried again the next night; after the 4th failure Plex logs `has failed too many times, we will not retry again`. Of the 294 detections of both nights 3 succeeded; those looked at took 14 to 30 s each. That the videos have no credits Plex can find is inferred: the scanner's log names no error.
+
+### 2026-12-26 10:18  #FROM:plexapi 4.18.3 (`plexapi/settings.py`, `plexapi/server.py`)
+
+- `PlexServer.settings` is read once and kept: a change is only seen by asking `server.query('/:/prefs')` again.
+- `Setting.set()` knows the types `bool`, `double`, `int` and `text`; one of type `enum` raises KeyError.
 
 ### 2026-12-25 10:34  #FROM:https://www.fernsehserien.de/quarks
 
