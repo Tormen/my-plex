@@ -42,7 +42,7 @@ from my_plex import (
     extract_episode_date, is_special_episode, _BUILTIN_EXTRACTORS,
     scrape_episodes, cmd_missing, EMPTY_LIBRARY_STATS, CONFIG_DEFAULTS,
     _extract_fernsehserien_series_id, _find_fernsehserien_pages, is_episodes_list_of_another_series,
-    _scrape_fernsehserien_de, EpisodeSourceFailed, cmd_sort_new,
+    _scrape_fernsehserien_de, _json_from_source, EpisodeSourceFailed, cmd_sort_new,
     write_episodes_err, read_episodes_err, clear_episodes_err,
     get_episodes_err_path, validate_disk_plex_map, compute_markers_dpm,
     read_markers_from_disk, resolve_disk_map_variables, strip_our_markers,
@@ -8427,37 +8427,9 @@ class TestTsvScrapersE2E(unittest.TestCase):
             pass
         return None
 
-    def _run_scraper_tmdb(self, tmdb_id: str, series_title: str) -> dict[str, Any]:
-        """Call TMDB API directly and return {'episodes': N, 'max_season': M} or {'error': ...}."""
-        import json
-        api_key = self._get_tmdb_api_key()
-        if not api_key:
-            return {'error': 'no TMDB_API_KEY configured'}
-        code = f"""
-import json, sys
-try:
-    import urllib.request
-    url = f'https://api.themoviedb.org/3/tv/{tmdb_id}?language=en-US'
-    headers = {{'Authorization': 'Bearer {api_key}', 'Accept': 'application/json'}}
-    req = urllib.request.Request(url, headers=headers)
-    resp = urllib.request.urlopen(req, timeout=15)
-    data = json.loads(resp.read())
-    num_seasons = data.get('number_of_seasons', 0)
-    num_episodes = data.get('number_of_episodes', 0)
-    print(json.dumps({{'episodes': num_episodes, 'max_season': num_seasons, 'title': data.get('name', '')}}))
-except Exception as e:
-    print(json.dumps({{'error': str(e)}}))
-"""
-        result = subprocess.run([sys.executable, '-c', code],
-            capture_output=True, text=True, timeout=30)
-        try:
-            return json.loads(result.stdout.strip().split('\n')[-1])
-        except (json.JSONDecodeError, IndexError):
-            return {'error': f'parse failed: {result.stderr[:200]}'}
-
     @contextlib.contextmanager
     def _skipped_when_unanswered(self) -> Generator[None]:
-        """Skip the test when fernsehserien.de does not answer a request, with the reason."""
+        """Skip the test when a site does not answer a request, with the reason."""
         try:
             yield
         except EpisodeSourceFailed as failed:
@@ -8470,30 +8442,34 @@ except Exception as e:
         assert read is not None, f"fernsehserien.de answered, but has no page of '{title}'"
         return len(read[1]), max((row['season'] for row in read[1]), default=0)
 
+    def _tmdb_counts(self, title: str, tmdb_id: str) -> tuple[int, int]:
+        """(episodes, seasons) TMDB says a series has.  Asked in this process: the
+        command line of another one would show the key to every user of the machine."""
+        api_key = self._get_tmdb_api_key()
+        if not api_key:
+            self.skipTest('no TMDB_API_KEY in ~/.my-plex.conf')
+        with self._skipped_when_unanswered():
+            series = _json_from_source('TMDB', f'https://api.themoviedb.org/3/tv/{tmdb_id}',
+                                       {'Authorization': f'Bearer {api_key}', 'Accept': 'application/json'})
+        assert series is not None, f"TMDB answered, but has no series '{title}' (tmdb:{tmdb_id})"
+        return series.get('number_of_episodes', 0), series.get('number_of_seasons', 0)
+
     def test_tmdb_friends(self):
         """TMDB API: Friends should return ~228 episodes in 10 seasons."""
-        data = self._run_scraper_tmdb('1668', 'Friends')
-        if 'error' in data:
-            self.skipTest(f"TMDB API failed: {data['error']}")
-        self.assertGreater(data['episodes'], 200, f"Friends should have >200 episodes, got {data['episodes']}")
-        self.assertEqual(data['max_season'], 10, f"Friends should have 10 seasons, got {data['max_season']}")
+        episodes, seasons = self._tmdb_counts('Friends', '1668')
+        self.assertGreater(episodes, 200, f"Friends should have >200 episodes, got {episodes}")
+        self.assertEqual(seasons, 10, f"Friends should have 10 seasons, got {seasons}")
 
     def test_tmdb_firefly(self):
         """TMDB API: Firefly should return ~11 episodes in 1 season."""
-        data = self._run_scraper_tmdb('1437', 'Firefly')
-        if 'error' in data:
-            self.skipTest(f"TMDB API failed: {data['error']}")
-        self.assertGreaterEqual(data['episodes'], 11, f"Firefly should have >=11 episodes, got {data['episodes']}")
-        self.assertEqual(data['max_season'], 1, f"Firefly should have 1 season, got {data['max_season']}")
+        episodes, seasons = self._tmdb_counts('Firefly', '1437')
+        self.assertGreaterEqual(episodes, 11, f"Firefly should have >=11 episodes, got {episodes}")
+        self.assertEqual(seasons, 1, f"Firefly should have 1 season, got {seasons}")
 
     def test_tmdb_different_shows_different_data(self):
         """TMDB API: Different shows must return different data."""
-        show1 = self._run_scraper_tmdb('1668', 'Friends')
-        show2 = self._run_scraper_tmdb('1437', 'Firefly')
-        if 'error' in show1 or 'error' in show2:
-            self.skipTest("One or both TMDB calls failed")
-        self.assertNotEqual(show1['episodes'], show2['episodes'],
-            f"Friends and Firefly should not have the same episode count: {show1['episodes']}")
+        self.assertNotEqual(self._tmdb_counts('Friends', '1668'), self._tmdb_counts('Firefly', '1437'),
+                            "Friends and Firefly returned the same (episodes, seasons)")
 
     def test_fernsehserien_tatortreiniger(self):
         """fernsehserien.de: Der Tatortreiniger should return ~31 episodes in 7 seasons."""
@@ -8563,18 +8539,26 @@ def _web_answering(answers: Mapping[str, str | Exception]) -> Callable[..., io.B
 
 
 class TestTsvScrapersE2ESkip(unittest.TestCase):
-    """When the tests of TestTsvScrapersE2E that fetch fernsehserien.de skip, and when they fail."""
+    """When the tests of TestTsvScrapersE2E that fetch skip, when they fail, and that
+    the TMDB key they send stays in their process."""
 
-    FETCHING = ('test_fernsehserien_different_shows_different_data', 'test_fernsehserien_seasonless_quiz_champion',
-                'test_fernsehserien_tatortreiniger', 'test_fernsehserien_ted_lasso')
+    FERNSEHSERIEN = ('test_fernsehserien_different_shows_different_data', 'test_fernsehserien_seasonless_quiz_champion',
+                     'test_fernsehserien_tatortreiniger', 'test_fernsehserien_ted_lasso')
+    TMDB = ('test_tmdb_different_shows_different_data', 'test_tmdb_firefly', 'test_tmdb_friends')
+    KEY = 'tmdb-key-canary'
 
-    def _run_against(self, web: Callable[..., io.BytesIO], test: str) -> unittest.TestResult:
-        """What TEST comes to when WEB answers its requests."""
+    def _run_against(self, web: Callable[..., io.BytesIO], test: str,
+                     conf: str = f"TMDB_API_KEY = '{KEY}'\n") -> unittest.TestResult:
+        """What TEST comes to when WEB answers its requests and ~/.my-plex.conf holds CONF."""
         from unittest import mock
         result = unittest.TestResult()
-        with mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
-             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            TestTsvScrapersE2E(test).run(result)
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, '.my-plex.conf'), 'w') as f:
+                f.write(conf)
+            with mock.patch.dict(os.environ, HOME=home), \
+                 mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                TestTsvScrapersE2E(test).run(result)
         return result
 
     def test_a_site_that_does_not_answer_skips_them_and_says_why(self):
@@ -8584,22 +8568,51 @@ class TestTsvScrapersE2ESkip(unittest.TestCase):
 
         def refused(req: Any, timeout: int = 10) -> io.BytesIO:
             raise urllib.error.URLError('Tunnel connection failed: 403 user denied')
-        for test in self.FETCHING:
-            with self.subTest(test):
-                result = self._run_against(refused, test)
-                self.assertEqual((result.failures, result.errors), ([], []))
-                self.assertEqual(len(result.skipped), 1)
-                self.assertRegex(result.skipped[0][1], r'fernsehserien\.de did not answer https://.*403 user denied')
+        for source, tests in (('fernsehserien.de', self.FERNSEHSERIEN), ('TMDB', self.TMDB)):
+            for test in tests:
+                with self.subTest(test):
+                    result = self._run_against(refused, test)
+                    self.assertEqual((result.failures, result.errors), ([], []))
+                    self.assertEqual(len(result.skipped), 1)
+                    self.assertRegex(result.skipped[0][1],
+                                     re.escape(source) + r' did not answer https://.*403 user denied')
 
     def test_a_page_without_an_episode_list_fails_them(self):
         """Whether the site answers with a page that lists nothing or that it has no such page."""
         def empty(req: Any, timeout: int = 10) -> io.BytesIO:
-            return io.BytesIO(b'<html></html>')
+            return io.BytesIO(b'{}' if 'themoviedb' in req.full_url else b'<html></html>')
         for answer, web in (('an empty page', empty), ('404', _web_answering({}))):
-            for test in self.FETCHING:
+            for test in self.FERNSEHSERIEN + self.TMDB:
                 with self.subTest(test, answer=answer):
                     result = self._run_against(web, test)
                     self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+
+    def test_without_a_tmdb_key_they_skip_and_say_so(self):
+        for test in self.TMDB:
+            with self.subTest(test):
+                result = self._run_against(_web_answering({}), test, conf='')
+                self.assertEqual([reason for _test, reason in result.skipped], ['no TMDB_API_KEY in ~/.my-plex.conf'])
+
+    def test_the_tmdb_key_is_on_no_command_line(self):
+        """The real case: each TMDB test started python3 -c '... Bearer <the key> ...',
+        which ps shows to every user of the machine."""
+        from unittest import mock
+        site = 'https://api.themoviedb.org/3/tv/'
+        answering = _web_answering({
+            site + '1668': json.dumps({'number_of_episodes': 228, 'number_of_seasons': 10}),
+            site + '1437': json.dumps({'number_of_episodes': 14, 'number_of_seasons': 1})})
+        for test in self.TMDB:
+            with self.subTest(test):
+                sent: list[str] = []
+
+                def web(req: Any, timeout: int = 10, sent: list[str] = sent) -> io.BytesIO:
+                    sent.append(req.get_header('Authorization'))
+                    return answering(req, timeout)
+                with mock.patch('subprocess.Popen', side_effect=OSError('no program runs here')) as started:
+                    result = self._run_against(web, test)
+                self.assertNotIn(self.KEY, str(started.call_args_list))
+                self.assertEqual((result.failures, result.errors, result.skipped), ([], [], []))
+                self.assertEqual(set(sent), {f'Bearer {self.KEY}'})
 
 
 class TestFernsehserienSeasonless(unittest.TestCase):
