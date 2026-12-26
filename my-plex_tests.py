@@ -21185,6 +21185,49 @@ class TestRunTestsTAP(unittest.TestCase):
                       "        return _run_unittest_only(_UNITTEST_CLASSES)", src,
                       "bare --run-tests must run every class")
 
+    def test_an_exact_scope_runs_even_when_another_scope_contains_it(self):
+        """ADVERSARIAL: 'move' is a substring of 'move-taken', so matching
+        scopes by substring alone made `--run-tests move` fail as ambiguous.
+        An exact scope match (ignoring case) wins before substring matching,
+        while a substring matching multiple scopes ('taken') stays ambiguous."""
+        from unittest import mock
+
+        class _Ran(BaseException):
+            def __init__(self, classes: Iterable[type[unittest.TestCase] | unittest.TestCase]) -> None:
+                self.classes = list(classes)
+
+        def fake_run(classes: Iterable[type[unittest.TestCase] | unittest.TestCase]) -> NoReturn:
+            raise _Ran(classes)
+
+        with mock.patch.dict(globals(), {'_run_unittest_only': fake_run}):
+            for name, scope_key in (('move', 'move'), ('MOVE', 'move'),
+                                    ('rename', 'rename'), ('move-taken', 'move-taken'),
+                                    ('disk', 'disk-map')):
+                with self.subTest(scope=name):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        with self.assertRaises(_Ran) as cm_run:
+                            run_regression_tests(name)
+                    self.assertEqual(cm_run.exception.classes, list(_UNITTEST_SCOPES[scope_key]))
+                    self.assertIn(f"scope {scope_key}:", buf.getvalue())
+
+            for ambiguous in ('taken',):
+                with self.subTest(ambiguous=ambiguous):
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        with self.assertRaises(SystemExit) as cm_exit:
+                            run_regression_tests(ambiguous)
+                    self.assertEqual(cm_exit.exception.code, 1)
+                    self.assertIn("Ambiguous scope", err_buf.getvalue())
+
+        r = subprocess.run([sys.executable, '-B', MAIN_SCRIPT, '--run-tests', 'move'],
+                           capture_output=True, text=True, timeout=300)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out[-800:])
+        self.assertIn('scope move: TestMove', out, out[-800:])
+        self.assertRegex(out, r'(?m)^1\.\.\d+$', out[-800:])
+        self.assertNotIn('Ambiguous', out, out[-800:])
+
 
 class TestSuiteRunList(unittest.TestCase):
     """The run list -- what the bare --run-tests runs, --list prints and
@@ -30779,7 +30822,8 @@ def run_regression_tests(scope: str | None = None) -> None:
         return _run_unittest_only(_UNITTEST_CLASSES)
 
     scope_lower = scope.lower()
-    matched = {k: v for k, v in _UNITTEST_SCOPES.items() if scope_lower in k.lower()}
+    exact = {k: v for k, v in _UNITTEST_SCOPES.items() if k.lower() == scope_lower}
+    matched = exact or {k: v for k, v in _UNITTEST_SCOPES.items() if scope_lower in k.lower()}
     if len(matched) > 1:
         print(f"ERROR: Ambiguous scope '{scope}' matches: {', '.join(matched.keys())}",
               file=sys.stderr)
