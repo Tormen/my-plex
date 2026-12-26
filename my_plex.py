@@ -6789,6 +6789,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex <SERIES> --rename [--dry-run]")
             print("       my-plex <SEASON> --rename [--dry-run]")
             print("       my-plex <EPISODE> --rename [--dry-run]")
+            print("       my-plex --rename <SCOPE...> [--dry-run]")
             print()
             print("  Rename episode files according to EPISODE_NAME_PATTERN (config).")
             print("  What a name says of its broadcast stays in it: its S0xE0x, its day and its")
@@ -6796,6 +6797,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  a complete episode list that has that very day under another single episode")
             print("  changes the S0xE0x (--help renumber).")
             print("  Only works for Show, Season, and Episode objects — Movie libraries print an error.")
+            print("  Several words (titles, libraries, filters) rename the episodes that match ALL")
+            print("  of them; when no episode does, nothing is renamed and an error says so.")
             print("  What was watched of a file goes with it, so Plex must be reachable;")
             print("  --naming --revert takes the new names back.")
             print()
@@ -6836,6 +6839,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    → S05E12 Sondersendung [vu@2026-02-14].avi")
             print()
             print("  my-plex 'Tagesschau' --rename --dry-run     # Preview renames")
+            print("  my-plex --rename 'Tagesschau' 'year>2020' --dry-run   # Only its episodes since 2021")
             print("  my-plex lib6 --rename                   # Rename all in library")
             print("  my-plex ID:12345 --rename                    # Rename single episode")
             print()
@@ -29199,9 +29203,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         obj_library = obj.get('library', '')
         lib_type = PLEX_Library.OBJ_DICT_TYPE.get(obj_library, '')
         if lib_type != 'Series':
-            err("00131", f"--rename is only available for objects in Series libraries, not {lib_type} library '{obj_library}'")
-
-        pattern = EPISODE_NAME_PATTERN
+            err("00131", f"--rename renames episodes, and '{obj.get('title', '')}' ({key}) is none: its library holds no series")
 
         if obj['type'] == 'Series':
             series_key = key
@@ -29224,6 +29226,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         else:
             err("00132", f"--rename cannot operate on {obj['type']} objects (no episode files)")
 
+        return PLEX_Media.rename_these_episodes(episode_keys, dry_run)
+
+    @staticmethod
+    def rename_these_episodes(episode_keys: list[str], dry_run: bool) -> int:
+        """Rename the files of EPISODE_KEYS according to EPISODE_NAME_PATTERN and
+        print the count.  Returns how many renames failed."""
         plan: list[dict[str, str]] = []
         skipped_count = 0
         multi_ep_skipped = 0
@@ -29246,7 +29254,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             of_series = ep.get('series_key') or ''
             if of_series not in lists:
                 lists[of_series] = episode_list_of(of_series)
-            if entry := PLEX_Media._renamed_by_pattern(ep, ep_key, pattern, lists[of_series]):
+            if entry := PLEX_Media._renamed_by_pattern(ep, ep_key, EPISODE_NAME_PATTERN, lists[of_series]):
                 plan.append(entry)
             else:
                 skipped_count += 1
@@ -48499,13 +48507,39 @@ _ARGV_REWRITTEN: list[tuple[str, str]] = []
 VariadicArg = list[str] | str | bool | None
 
 
+def cmd_rename_matching_all(words: list[str], dry_run: bool) -> None:
+    """--rename with several scope words: rename the episodes that match ALL of them,
+    or err naming the words when none does.  Exits 1 when a rename failed."""
+    if not dry_run:
+        _give_back_moved_states(set())      # what a stopped run left; the match needs the cache of after it
+    typed = " ".join(f"'{w}'" for w in words)
+    matches = _get_universal_scope(words)
+    if not matches:
+        err("00226", f"--rename {typed}: nothing matches all of these words together")
+    episode_keys = [key for key, obj in matches if obj.get('type') == 'Episode']
+    if not episode_keys:
+        err("00227", f"--rename {typed}: no episode matches all of these words together,\n"
+                     f"only {len(matches)} other item(s), e.g. '{matches[0][1].get('title', '')}' ({matches[0][0]})")
+    print(f"\n{typed} ({len(episode_keys)} episodes)")
+    failed = PLEX_Media.rename_these_episodes(episode_keys, dry_run)
+    _write_resolve_log('rename', {
+        'command':    'rename',
+        'finished':   datetime.now().isoformat(timespec='seconds'),
+        'dry_run':    dry_run,
+        'scope_kind': 'words',
+        'scope':      typed,
+    })
+    if failed:
+        sys.exit(1)
+
+
 def _refuse_words_rewritten_beside(flag: str, takes: str) -> None:
     """err when a word beside FLAG became a --list filter that FLAG's command
     never reads.  TAKES names what FLAG does take, for the message."""
     if not _ARGV_REWRITTEN:
         return
     words = ", ".join(f"'{w}'" for w, _ in _ARGV_REWRITTEN)
-    err("00226", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
+    err("00228", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
                  f"which takes only {takes} and exits before any --list filter is read.\n"
                  "Possible reasons:\n"
                  "  - the word was meant for another option, or as a second value\n"
@@ -48540,7 +48574,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     if _missing_val is not None:
         # v2.0 (nargs='*'): bare --missing gives [] — treat as "no series ref"
         if _missing_val is True or _missing_val == [] or _missing_val == '':
-            err("00227", "--missing requires a series reference (title, Plex ID, or filepath)\n"
+            err("00229", "--missing requires a series reference (title, Plex ID, or filepath)\n"
                 "  Usage: my-plex --missing <show>\n"
                 "         my-plex <library> --missing  (all series in library)\n"
                 "         my-plex <show> --missing     (specific series)\n"
@@ -48598,7 +48632,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         sync_target = safe_getattr(args, 'plex_disk_sync', None)
     if sync_target is not None:
         if args.force:
-            err("00228", SYNC_REFUSES_FORCE)
+            err("00230", SYNC_REFUSES_FORCE)
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         target = _collapse_scope_arg(sync_target)
         print("=== Phase 1: Syncing disk markers → Plex ===")
@@ -48861,7 +48895,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     # Validate parameter dependencies BEFORE checking if commands should run
     # Check if --type is used without --list, --duplicates, or --broken
     if safe_getattr(cmd_args, 'type', None) and not (safe_getattr(cmd_args, 'list', False) or safe_getattr(cmd_args, 'duplicates', False) or safe_getattr(cmd_args, 'broken', False)):
-        err("00229", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
+        err("00231", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
 
     # Check if --resolve is used without a resolve-capable command.
     # Resolve-capable commands today: --duplicates, --no-audio-language,
@@ -48879,14 +48913,14 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         or safe_getattr(cmd_args, 'problems', None) is not None
     )
     if safe_getattr(cmd_args, 'resolve', False) and not _resolve_capable_flags:
-        err("00230", "--resolve can only be used together with one of:\n"
+        err("00232", "--resolve can only be used together with one of:\n"
                   "  --duplicates / --no-audio-language / --junk / --naming /\n"
                   "  --unmatched / --bad-structure / --problems\n"
                   "Example: my-plex --problems --resolve")
 
     # Check if --collections is used without a library (global context = no library)
     if safe_getattr(cmd_args, 'collections', False):
-        err("00231", "--collections requires a library name.\nExample: my-plex lib1 --collections")
+        err("00233", "--collections requires a library name.\nExample: my-plex lib1 --collections")
 
     # Handle --problems: run all problem detection checks with summary
     problems_val = safe_getattr(cmd_args, 'problems', None)
@@ -48985,7 +49019,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
 
     # --tsv/--scrape requires --problems (which already returned above)
     if safe_getattr(cmd_args, 'tsv', False):
-        err("00232", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
+        err("00234", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
 
     # Handle --unmatched [SCOPE]: list items not matched by Plex metadata agent
     unmatched_val = safe_getattr(cmd_args, 'unmatched', None)
@@ -49099,7 +49133,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                                    or safe_getattr(args, 'rename_list', None))
         scope = naming_val if isinstance(naming_val, list) and naming_val else None
         if rename_list and (scope or revert):
-            err("00233", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
+            err("00235", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
                          "Example: my-plex --naming --rename-list renames.tsv")
         _mode = '--revert' if revert else ('--resolve' if resolve else 'preview')
         print(f"\n--- Naming ({_mode}) ---")
@@ -49371,14 +49405,14 @@ def detect_PLEX_OBJ_TYPE(args: argparse.Namespace, obj: str) -> str | None: # de
         else:
             if DBG: print( f"{DBGPFX}detect_PLEX_OPJ_TYPE: obj is NOT of type '{obj_type}'" )
     return None
-    #err("00234", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
+    #err("00236", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
 
 def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args_list: list[str]) -> list[str]:
     """ obj_args_list will be all remaining_args when PLEX_OBJ was found.
         --> we will try parse ALL. If this fails pop off last one, try again, ... until we might succeed."""
     if DBG: print( f"{DBGPFX}execute_plex_cmd(args={_namespace_text(args)}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
-    if obj_type not in PLEXOBJ[PARSER]: err("00235", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
-    if obj_type not in PLEXOBJ[FN]: err("00236", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[PARSER]: err("00237", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[FN]: err("00238", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     obj_parser: argparse.ArgumentParser = PLEXOBJ[PARSER][obj_type]
     remaining_args: list[str] = []
     no_args_given = len(obj_args_list) == 0
@@ -49431,7 +49465,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         _early_sync = safe_getattr(args, 'sync', None)
     if _early_sync is not None and not remaining_args:
         if args.force:
-            err("00237", SYNC_REFUSES_FORCE)
+            err("00239", SYNC_REFUSES_FORCE)
         _dry_run = safe_getattr(args, 'dry_run', False)
         # Inline equivalent of execute_global_commands._collapse_scope_arg.
         if _early_sync is True:
@@ -49470,7 +49504,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     # If arg is still in unparsed, it means it wasn't recognized as a valid global command flag
                     if cmd_args is not None and arg in unparsed:
                         # The flag wasn't recognized - it's an invalid flag
-                        err("00238", f"Invalid flag '{arg}'. Not a recognized global command flag."
+                        err("00240", f"Invalid flag '{arg}'. Not a recognized global command flag."
                                      + _flag_hint(arg))
                     if cmd_args is not None: # if we found GLOBAL_CMD: execute && continue
                         if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {_namespace_text(cmd_args)}" )
@@ -49497,10 +49531,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         else:                      # no PLEXOBJECT and NO GLOBAL_CMD
             match state:
                 case 0:            # in state 0 this should not be: every param needs to be /either/ PLEXOBJECT /or/ GLOBAL_CMD!
-                    if obj is None: err("00239", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
+                    if obj is None: err("00241", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
                     # Series helpful error with available libraries
                     available_libs = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-                    err("00240", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
+                    err("00242", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
                 case 1: # PLEXOBJECT of obj_type found (before): And now NO GLOBAL_CMD & NO new PLEXOBJ --> add arg to obj_args_list
                     obj_args_list.append(arg)
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1| Found new arg for obj_args_list --> now {len(obj_args_list)} items." )
@@ -49508,10 +49542,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1 --> state 3| as no remaining_args left!" )
                     state = 3;
                 case _: # state 2 should NEVER happen here as state 2 should only be set IF PLEXOBJECT FOUND and then directly USED below!
-                    err("00241", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+                    err("00243", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         # We have PLEX_OBJECT obj + obj_args_list + obj_type and EITHER
-        if (state != 2 and state != 3): err("00242", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+        if (state != 2 and state != 3): err("00244", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         execute_plex_cmd(args, obj, obj_type, obj_args_list)  # pyright: ignore[reportArgumentType]  # states 2 and 3 come only after obj and obj_type were set
         match state:
@@ -49567,7 +49601,7 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
             with open(path) as f:
                 return f.readline().strip()
         except OSError as e:
-            err("00243", f"{flag} @{path}: cannot read it -- {e}")
+            err("00245", f"{flag} @{path}: cannot read it -- {e}")
     print(f"\n\u26a0  WARNING: {flag} was given its value on the command line.\n"
           f"   It is now in your shell history, and `ps auxww` showed it to every\n"
           f"   user on this machine while my-plex ran.\n"
@@ -49612,7 +49646,7 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
     msg = ("Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
     if _config_must_stop(msg):
-        err("00244", msg)
+        err("00246", msg)
 
 
 def main():
@@ -49717,7 +49751,7 @@ def main():
     # config its old twin --config-file names is not read first.
     _before_dashdash = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
     if any(a.split('=', 1)[0] == '--create' for a in _before_dashdash):
-        err("00245", "Invalid flag '--create'." + _flag_hint('--create'))
+        err("00247", "Invalid flag '--create'." + _flag_hint('--create'))
     # No abbreviations, as in every other parser of the tool: here a prefix of
     # --create-config ('--creat FILE') would write a config nobody asked for.
     config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -49760,7 +49794,7 @@ def main():
             if any(w in _CREATE_CONFIG_QUIET for w in _beside):
                 _hint += ("\n  Without a FILE the template on stdout is this run's only output:"
                           " -Q would silence it.")
-            err("00246", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
+            err("00248", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
                          + ", ".join(f"'{w}'" for w in _beside)
                          + " beside --create-config, which takes only its FILE, -V, -VV, -D, -DD,"
                            " and -Q only with a FILE."
@@ -49779,16 +49813,16 @@ def main():
             # the link first: isdir and isfile look through it
             _kind = ('a link' if os.path.islink(target) else 'a directory' if os.path.isdir(target)
                      else 'a file' if os.path.isfile(target) else 'something else')
-            err("00247", f"refusing to write the config: {target} exists ({_kind})")
+            err("00249", f"refusing to write the config: {target} exists ({_kind})")
         except OSError as e:
-            err("00248", f"cannot create the config {target}: {e.strerror}")
+            err("00250", f"cannot create the config {target}: {e.strerror}")
         try:
             os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask took away
             with os.fdopen(fd, 'w') as f:
                 f.write(config_content)
         except OSError as e:
             os.unlink(target)  # created by this run a moment ago: no half config left
-            err("00249", f"cannot write the config {target}: {e.strerror}")
+            err("00251", f"cannot write the config {target}: {e.strerror}")
         print(f"Created config file: {target} (mode 0600)")
         print(f"Please edit this file to set your PLEX_URL and PLEX_TOKEN (or PLEX_XML_URL)")
         sys.exit(0)
@@ -50636,7 +50670,7 @@ def main():
     try:
         (args, remaining_args) = main_parser.parse_known_args()
     except (argparse.ArgumentError, SystemExit) as e:
-        err("00250", f"{e}\nUse --help to see available options.")
+        err("00252", f"{e}\nUse --help to see available options.")
     # A near-miss is answered by the flag it misses, before any positional
     # word is judged: otherwise `--creat FILE` is refused for its FILE.
     _known = {o for p in (main_parser, GLOBAL_CMD_PARSER)
@@ -50644,14 +50678,14 @@ def main():
     for _w in remaining_args:
         _m = _meant_flag(_w, _known)
         if _m is not None:
-            err("00251", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
+            err("00253", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
     # The second root check.  The first one, in my_plex_boot.main(), judged
     # argv before any parser existed; whether this run IS a help request is
     # the parser's answer, so a root run it misjudged as print-only stops
     # here, before any command runs.  (The bare run is the usage, and
     # --version was answered at import.)
     if _AS_ROOT and args.help is None and len(sys.argv) > 1:
-        err("00252", _boot.root_refusal())
+        err("00254", _boot.root_refusal())
     DBG = args.debug
     DEEPDBG = args.deepdebug
     VRB = args.verbose
@@ -50686,24 +50720,24 @@ def main():
             args.update_cache or args.sort_new or args.mv or args.reencode is not None
             or args.plex2disk is not None or safe_getattr(args, 'map_to_filename', None) is not None
             or args.disk2plex is not None
-            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00228 / 00237
+            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00230 / 00239
             or (args.unsorted and args.fix)
             or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
-        err("00253", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
+        err("00255", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
             " --plex2disk, --disk2plex or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache and not args.help:
-        err("00254", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
+        err("00256", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
     # Check if --rename-list is used without --naming
     if args.rename_list and args.naming is None and not args.help:
-        err("00255", "--rename-list can only be used together with --naming.\n"
+        err("00257", "--rename-list can only be used together with --naming.\n"
                      "Example: my-plex --naming --rename-list renames.tsv")
 
     # Before the confirmations below: nobody is asked about an update that cannot run
     if args.offline and (args.update_cache or args.scan) and not args.help:
-        err("00256", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
+        err("00258", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
             "but --offline is active (-O, or OFFLINE in the config): nothing was updated.")
 
     # Confirm --force-plex operation (deletes cache and rebuilds)
@@ -50952,7 +50986,7 @@ def main():
         _refuse_words_rewritten_beside('--intro-credits-detection', 'one value after it')
         beside = [w for w in (args.CMD_OR_PLEXOBJECT, '--update-cache' if args.update_cache else '', *remaining_args) if w]
         if beside:
-            err("00257", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
+            err("00259", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
                          f"other command: {' '.join(beside)}")
         cmd_intro_credits_detection(args.intro_credits_detection, args.dry_run)    # exits, always
 
@@ -51157,9 +51191,11 @@ def main():
     # Two cases (mimics --info/--missing pattern):
     #   1. --rename <TARGETS...> (no CMD_OR_PLEXOBJECT) → targets become PLEX objects, --rename is obj_arg
     #   2. <PLEXOBJ> --rename (bare --rename with CMD_OR_PLEXOBJECT) → append as obj_arg
+    rename_words: list[str] = []      # what --rename is asked to rename, beside it or before it
     if safe_getattr(args, 'rename', None) is not None:
         _rename_arg: VariadicArg = args.rename
         _rename_vals = _rename_arg if isinstance(_rename_arg, list) else ([_rename_arg] if _rename_arg and _rename_arg is not True else [])
+        rename_words = [a for a in remaining_args if not a.startswith('-')] + _rename_vals
         if _rename_vals:
             for _i, _v in enumerate(_rename_vals):
                 remaining_args.insert(_i, _v)
@@ -51184,7 +51220,7 @@ def main():
         try:
             _request_text = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8')
         except UnicodeDecodeError as e:
-            err("00258", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
+            err("00260", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
         cmd_get_episode_infos(args.get_episode_infos, _request_text)
         sys.exit(0)
 
@@ -51202,6 +51238,10 @@ def main():
         print("         my-plex <EPISODE> --rename           (rename a single episode)", file=sys.stderr)
         print("  Use --help rename for details.", file=sys.stderr)
         sys.exit(1)
+
+    if len(rename_words) > 1:
+        cmd_rename_matching_all(rename_words, dry_run=bool(args.dry_run))
+        sys.exit(0)
 
     parse_and_execute_CMD_OR_PLEXOBJECT(args, remaining_args)
 
@@ -51281,7 +51321,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00259",
+    err("00261",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -51296,7 +51336,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00260",
+    err("00262",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"

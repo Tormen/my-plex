@@ -6940,7 +6940,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00239, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00241, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -7013,7 +7013,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00258', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00260', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -7662,6 +7662,54 @@ class TestRename(unittest.TestCase):
         """The object form, `my-plex SERIES --rename --dry-run`, does the same."""
         self._assert_dry_run(*_run_on_fixture_server('Une Serie', '--rename', '--dry-run'))
 
+    def _assert_refused(self, words: tuple[str, ...], *argv: str) -> str:
+        """ARGV ends in an ERROR naming every one of WORDS, plans and moves no
+        file, and names no library that was not typed.  Returns the output."""
+        r, calls = _run_on_fixture_server(*argv)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out[-1500:])
+        self.assertIn('ERROR 0', r.stderr)
+        for word in words:
+            self.assertIn(f"'{word}'", r.stderr)
+        for library in ('library1', 'library_de', 'library_fr'):
+            if library not in argv:
+                self.assertNotIn(library, out, "it names a library nobody typed")
+        self.assertNotIn('une.serie.s01e01', out, "it plans a rename it should have refused")
+        self.assertFalse(any(c.split(' fixture-server ', 1)[1].startswith(('mv ', 'rmdir ')) for c in calls),
+                         f"it moved or removed something: {calls}")
+        return out
+
+    def test_rename_two_words_matching_nothing_together(self):
+        """The real case (2026-12-26): --rename 'Tagesschau' 'year<1980', the title
+        a film's and the film newer, blamed that film's library, never typed."""
+        words = ('Some Movie', 'year<1980')
+        self.assertIn('nothing matches', self._assert_refused(words, '--rename', *words))
+
+    def test_rename_series_and_a_filter_it_fails(self):
+        """A filter beside a series counts: it was dropped, and the whole series renamed."""
+        words = ('Une Serie', 'year<1980')
+        self.assertIn('nothing matches', self._assert_refused(words, '--rename', *words, '--dry-run'))
+
+    def test_rename_words_around_the_flag(self):
+        """`my-plex WORD WORD --rename` and `my-plex WORD --rename WORD` are the same request."""
+        words = ('Une Serie', 'year<1980')
+        self._assert_refused(words, *words, '--rename', '--dry-run')
+        self._assert_refused(words, words[0], '--rename', words[1], '--dry-run')
+
+    def test_rename_words_matching_films_only(self):
+        """Words that match films together are refused for that: none of them is an episode."""
+        words = ('Some Movie', 'year>1980')
+        self.assertIn('no episode', self._assert_refused(words, '--rename', *words))
+
+    def test_rename_one_word_naming_a_film(self):
+        """One word that is a film's title: the refusal names the film, not its library."""
+        self.assertIn('Movie:1', self._assert_refused(('Some Movie',), '--rename', 'Some Movie'))
+
+    def test_rename_two_words_matching_together(self):
+        """Two words that match episodes together rename those episodes."""
+        self._assert_dry_run(*_run_on_fixture_server('--rename', 'Une Serie', 'year>1980', '--dry-run'))
+        self._assert_dry_run(*_run_on_fixture_server('--rename', 'library_fr', 'Une Serie', '--dry-run'))
+
     def _read_script(self):
         with open(TOOL_SOURCE, 'r') as f:
             return f.read()
@@ -7735,7 +7783,7 @@ class TestRenameShared(unittest.TestCase):
         with open(TOOL_SOURCE, encoding='utf-8') as f:
             src = f.read()
         i, j = src.index('    def _rename_planned('), src.index('    def _naming_revert(')
-        for name in ('def rename_episodes(', 'def _fix_renumber_candidates('):
+        for name in ('def rename_these_episodes(', 'def _fix_renumber_candidates('):
             at = src.index(name)
             body = src[at:src.index('\n    @staticmethod', at)]
             self.assertIn('_rename_episode_files(', body, name)
@@ -10766,11 +10814,11 @@ class TestMultiEpisodeSiblings(unittest.TestCase):
         self.assertIn('_is_multi_ep_non_leader', section)
 
     def test_rename_skips_multi_episode_files(self):
-        """rename_episodes must skip Plex multi-episode files entirely
+        """rename_these_episodes must skip Plex multi-episode files entirely
         (both leader and non-leader) — the template can't safely encode
         the sNNeXX-eYY marker."""
         content = self._read_script()
-        idx = content.index('def rename_episodes(')
+        idx = content.index('def rename_these_episodes(')
         end = content.index('\n    @staticmethod', idx + 1)
         section = content[idx:end]
         self.assertIn('multi_episode_siblings', section)
@@ -14320,7 +14368,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00253; Plex says unwatched, whoever wrote the marker."""
+        00255; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -14367,7 +14415,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00253; the movie is watched in Plex and has no marker."""
+        00255; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -14881,7 +14929,7 @@ class TestSyncCommands(unittest.TestCase):
                 r = self._run_tool(*argv, '--dry-run')
                 self.assertIn('=== Phase 2: Syncing Plex metadata', r.stdout, "control: runs without --force")
 
-    def test_the_help_and_error_00243_name_the_same_commands(self):
+    def test_the_help_and_error_00245_name_the_same_commands(self):
         def commands(what: str, text: str) -> set[str]:
             found = re.search(what, text, re.S)
             assert found is not None, text
@@ -18140,8 +18188,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00255'), (('--naming', 'library_fr', '--rename-list', path), '00233'),
-                           (('--naming', '--revert', '--rename-list', path), '00233')):
+        for argv, code in ((('--rename-list', path), '00257'), (('--naming', 'library_fr', '--rename-list', path), '00235'),
+                           (('--naming', '--revert', '--rename-list', path), '00235')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -19205,12 +19253,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00253."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00255."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00253', r.stderr)
+                self.assertNotIn('00255', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -19218,7 +19266,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00253', r.stderr)
+                    self.assertIn('ERROR 00255', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
