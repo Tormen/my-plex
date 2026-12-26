@@ -79,8 +79,8 @@ from __future__ import annotations
 # writes both in one commit.  Together they ARE the release, on a machine
 # with no git and no checkout too; a tag is the user's.  Empty = unstamped.
 # ---------------------------------------------------------------------------
-SCRIPT_VERSION = "v62"
-SCRIPT_COMMIT  = "dcb5d26"
+SCRIPT_VERSION = "v63"
+SCRIPT_COMMIT  = "1146e49"
 SCRIPT_COPYRIGHT = "Copyright (C) 2026 Tormen <tormen@mail.ch>"
 SCRIPT_LICENSE_SHORT = "GPL-3.0-or-later (copyleft)"
 SCRIPT_LICENSE_URL   = "https://www.gnu.org/licenses/gpl-3.0.html"
