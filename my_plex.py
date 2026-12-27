@@ -6940,7 +6940,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                            [german]            → [de]")
             print("                            [vu]                → [vu@2026-03-22]")
             print("                            [WATCHED-OLD-2025]  → [vu@2025-…]")
-            print("  --strip                 Strip tracked markers from disk, keeping manual marks (reverse of --plex2disk)")
+            print("  --strip                 Strip tracked markers from disk, keeping manual marks (reverse of --plex2disk).")
+            print("                          A watched marker goes only from the very file or folder my-plex")
+            print("                          wrote it on: one on a file replaced or changed since, or taken")
+            print("                          over from a duplicate, stays and is named, with --force too.")
             print()
             print("  A non-dry run that renamed something triggers a Plex scan of each")
             print("  affected library, waits for it, and refreshes the cache (unless")
@@ -11702,11 +11705,11 @@ def _report_path_taken(refused: str, src_path: str, there: str) -> None:
     print(f"ERROR: {refused}: {src_path} -- there is a {there} already, both stay as they are", file=sys.stderr)
 
 
-def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'],
+def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR', 'IDENTITY'],
                            filepath: str, remote_host: str | None = None,
                            **kwargs: Any) -> tuple[bool, Any]:
     # **kwargs: Any -- each operation reads its own keys (a path, a flag, a depth).
-    # The result's Any: a path (str), LIST_DIR's listing (list[str]) or None --
+    # The result's Any: a path or an identity (str), LIST_DIR's listing (list[str]) or None --
     # a type chosen by an argument, which only an @overload could name.
     """Central function for all file operations - executes check + action in ONE SSH call
 
@@ -11724,7 +11727,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
     it will automatically use the existing alternative path.
 
     Args:
-        operation: Operation to perform - 'CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR'
+        operation: Operation to perform - 'CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'RMDIR', 'LIST_DIR', 'IDENTITY'
             (REMOVE_REPLACED deletes a file for good, only once its
             replacement is there, not empty, and flushed to disk -- over ssh by
             `sync`, which macOS starts and does not wait for; every other
@@ -11750,6 +11753,10 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
         For TRASH/RENAME/MOVE: (success: bool, result_path: str or None)
         For REMOVE_REPLACED/RMDIR: (success: bool, None)
         For LIST_DIR: (success: bool, list_of_files: list or None)
+        For IDENTITY: (success: bool, a str or None) -- the str stays the same
+            when the file or folder is renamed or moved, and differs for another
+            one at the same path: a file's size and time of change, a folder's
+            inode and time of birth
         With remote_host, when no alternative path exists on remote_host (even
         if one exists on a local mount), CHECK returns (False, None) and other
         operations run against the original filepath on remote_host and fail
@@ -11919,6 +11926,24 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                                    extra_context={'directory': filepath})
                 return (False, None)
 
+        elif operation == 'IDENTITY':
+            # GNU's stat first: BSD's refuses -c and prints nothing on stdout.
+            cmd = [*_ssh_args(remote_host),
+                   f"if [ -d {escaped_src} ]; then"
+                   f" stat -L -c 'folder %i %W' {escaped_src} 2>/dev/null || stat -L -f 'folder %i %B' {escaped_src};"
+                   f" else"
+                   f" stat -L -c 'file %s %Y' {escaped_src} 2>/dev/null || stat -L -f 'file %z %m' {escaped_src};"
+                   f" fi"]
+            result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
+            identity = result.stdout.strip()
+            # A birth time of 0 is a file system that keeps none.
+            if result.returncode == 0 and re.fullmatch(r'file \d+ \d+|folder \d+ [1-9]\d*', identity):
+                return (True, identity)
+            if VRB:
+                print_ssh_error(remote_host, "identify file or folder", cmd=cmd, stderr=result.stderr,
+                               extra_context={'path': filepath})
+            return (False, None)
+
         else:
             print(f"ERROR: Unknown operation '{operation}'", file=sys.stderr)
             return (False, None)
@@ -12021,6 +12046,18 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 if VRB:
                     print(f"{VRBPFX}Warning: Could not access directory {filepath}: {e}")
                 return (False, None)
+
+        elif operation == 'IDENTITY':
+            try:
+                status = os.stat(filepath)
+            except OSError as e:
+                if VRB:
+                    print(f"{VRBPFX}Warning: Could not identify {filepath}: {e}")
+                return (False, None)
+            if not os.path.isdir(filepath):
+                return (True, f'file {status.st_size} {int(status.st_mtime)}')
+            born = int(getattr(status, 'st_birthtime', 0))    # not kept by every file system
+            return (True, f'folder {status.st_ino} {born}') if born else (False, None)
 
         else:
             print(f"ERROR: Unknown operation '{operation}'", file=sys.stderr)
@@ -14129,7 +14166,8 @@ def save_disk_map_sidecar(sidecar: Mapping[str, Any]) -> None:
     _write_atomically(DISK_MAP_FILE, json.dumps(sidecar, indent=2, ensure_ascii=False), mode=0o644)
 
 def update_sidecar_entry(sidecar: dict[str, Any], old_path: str | None, new_path: str,
-                         markers: Mapping[str, str], clean_name: str, is_dir: bool = False) -> None:
+                         markers: Mapping[str, str], clean_name: str, is_dir: bool = False,
+                         watched_written_on: str | None = None) -> None:
     """Update sidecar: remove old_path entry, add new_path entry.
 
     Args:
@@ -14139,6 +14177,9 @@ def update_sidecar_entry(sidecar: dict[str, Any], old_path: str | None, new_path
         markers: dict of aspect → marker string (only non-empty ones)
         clean_name: The base filename/dirname without our markers
         is_dir: True if this is a directory entry
+        watched_written_on: the IDENTITY (my_plex_file_operation) of the recording
+            or folder my-plex wrote the WATCHED marker of MARKERS on; None when
+            that marker may be somebody else's, which --strip then keeps
     """
     from datetime import date
     # --naming bookkeeping (naming_original / renamed_at) must SURVIVE a
@@ -14162,12 +14203,39 @@ def update_sidecar_entry(sidecar: dict[str, Any], old_path: str | None, new_path
         }
         if active_markers:
             entry['markers'] = active_markers
+            if watched_written_on:
+                entry['watched_written_on'] = watched_written_on
         if is_dir:
             entry['is_dir'] = True
         entry.update(_naming_keys)
         sidecar[new_path] = entry
     elif new_path in sidecar:
         del sidecar[new_path]
+
+
+def _wrote_watched_marker_here(sidecar_entry: Mapping[str, Any] | None, path: str,
+                               remote_host: str | None) -> bool:
+    """True when SIDECAR_ENTRY shows that my-plex wrote its WATCHED marker on the
+    very file or folder that is now at PATH.  An entry alone shows only that
+    something at this path once had the marker."""
+    written_on = (sidecar_entry or {}).get('watched_written_on')
+    return bool(written_on) and my_plex_file_operation('IDENTITY', path, remote_host) == (True, written_on)
+
+
+WATCHED_MARKER_KEPT = "the watched marker stays, nothing shows that my-plex wrote it on this recording"
+
+
+def _without_unproven_watched(sidecar_entry: dict[str, Any] | None, path: str,
+                              remote_host: str | None) -> dict[str, Any] | None:
+    """SIDECAR_ENTRY as far as its markers may be stripped from the name of PATH:
+    without the WATCHED marker unless my-plex wrote it on what is there now.
+    The recording may have been replaced since, and the same marker in its name
+    be handwritten: the only record that it was watched."""
+    markers: dict[str, Any] = (sidecar_entry or {}).get('markers') or {}
+    others = {aspect: marker for aspect, marker in markers.items() if aspect.upper() != 'WATCHED'}
+    if sidecar_entry is None or len(others) == len(markers) or _wrote_watched_marker_here(sidecar_entry, path, remote_host):
+        return sidecar_entry
+    return {**sidecar_entry, 'markers': others}
 
 
 def _cleanup_managed_orphans():
@@ -39832,8 +39900,15 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
         prefix = f"{lib}|{cache_key}| "
         sidecar_entry = sidecar.get(path)
 
-        # Strip markers we previously wrote (sidecar-tracked).
-        clean = strip_fn(name, sidecar_entry)
+        # Compute new markers from Plex via the DPM engine.
+        plex_vars = resolve_disk_map_variables(obj, cache_key, plex_only=force)
+        new_markers = compute_markers_dpm(DISK_PLEX_MAP, plex_vars, scope)
+
+        # Strip markers we previously wrote (sidecar-tracked).  Without --force
+        # a WATCHED marker that no new one replaces goes only when it is ours.
+        ours = (sidecar_entry if force or new_markers.get('WATCHED')
+                else _without_unproven_watched(sidecar_entry, path, PLEX_DB_REMOTE_HOST))
+        clean = strip_fn(name, ours)
         # If --replace, also strip every disk2plex match (non-canonical markers).
         if replace and _replace_patterns:
             stripped = clean
@@ -39843,10 +39918,8 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
             stripped = re.sub(r'\s{2,}', ' ', stripped).strip()
             if stripped and stripped != clean:
                 clean = stripped
-
-        # Compute new markers from Plex via the DPM engine.
-        plex_vars = resolve_disk_map_variables(obj, cache_key, plex_only=force)
-        new_markers = compute_markers_dpm(DISK_PLEX_MAP, plex_vars, scope)
+        if (VRB or dry_run) and ours is not sidecar_entry and strip_fn(clean, sidecar_entry) != clean:
+            print(f"{prefix}{name}: {WATCHED_MARKER_KEPT}")
 
         # v2.69 bugfix: also strip any EXISTING same-aspect marker from the
         # filename when we're about to write that aspect.  Without this,
@@ -39872,8 +39945,8 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
         # is essential for WATCHED (a series that was fully watched and
         # had new episodes added becomes "not fully watched" → the old
         # series-level [vu] must be removed).
-        if sidecar_entry and 'markers' in sidecar_entry and not (replace or force):
-            for aspect, old_val in sidecar_entry['markers'].items():
+        if ours and 'markers' in ours and not (replace or force):
+            for aspect, old_val in ours['markers'].items():
                 if old_val and not new_markers.get(aspect):
                     _aspec: PlainData = (DISK_PLEX_MAP.get(aspect) or {})
                     _merge_mode = _aspec.get('merge', 'disk') if isinstance(_aspec, dict) else 'disk'
@@ -39924,11 +39997,17 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
             rename_file_siblings(path, new_path, beside, PLEX_DB_REMOTE_HOST,
                                  dry_run=True, log_prefix=prefix)
         else:
+            # A marker the name had already is ours only if we wrote it here before.
+            watched, written_on = sidecar_shape.get('WATCHED'), None
+            if watched and (f'[{watched}]' not in name
+                            or _wrote_watched_marker_here(sidecar_entry, path, PLEX_DB_REMOTE_HOST)):
+                written_on = my_plex_file_operation('IDENTITY', path, PLEX_DB_REMOTE_HOST)[1]
             success, _ = rename_file(path, new_name, PLEX_DB_REMOTE_HOST)
             if success:
                 renamed_count += 1
                 renames[path] = new_path
-                update_sidecar_entry(sidecar, path, new_path, sidecar_shape, clean, is_dir=is_dir)
+                update_sidecar_entry(sidecar, path, new_path, sidecar_shape, clean, is_dir=is_dir,
+                                     watched_written_on=written_on)
                 if is_dir:
                     _update_sidecar_child_paths(sidecar, path, new_path)
                     _update_cache_child_paths(path, new_path)
@@ -40205,7 +40284,8 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
                            path_owners: Mapping[str, Sequence[tuple[str, ScopeRecord]]] | None = None,
                            path_libs: Mapping[str, str] | None = None,
                            renamed_libs: set[str] | None = None) -> tuple[int, int, int]:
-    """Strip tracked markers from a set of paths using sidecar data.
+    """Strip tracked markers from a set of paths using sidecar data; a WATCHED
+    marker only from the recording or folder my-plex wrote it on.
 
     Args:
         sidecar: Sidecar dict (mutated only when dry_run is False)
@@ -40229,7 +40309,10 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
             skipped += 1
             continue
         name = os.path.basename(path)
-        clean = strip_fn(name, sidecar_entry)
+        ours = _without_unproven_watched(sidecar_entry, path, PLEX_DB_REMOTE_HOST)
+        clean = strip_fn(name, ours)
+        if ours is not sidecar_entry and strip_fn(clean, sidecar_entry) != clean:
+            print(f"  {name}: {WATCHED_MARKER_KEPT}")
         if clean == name:
             if not dry_run:
                 update_sidecar_entry(sidecar, path, path, {}, clean, is_dir=is_dir)
@@ -40975,6 +41058,8 @@ def cmd_disk2plex(target: ScopeTarget, dry_run: bool = False, force: bool = Fals
                     if change['disk_val'] and src:
                         sc = sidecar.setdefault(src, {})
                         sc.setdefault('markers', {})[plex_var] = str(change['disk_val'])
+                        if plex_var == 'WATCHED':
+                            sc.pop('watched_written_on', None)    # read from the name, not written by us
                 else:
                     errors += 1
 
@@ -42509,6 +42594,9 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
 
     Returns:
         tuple: (success, new_dst_path, sidecar) — success bool, updated dst path, sidecar dict
+
+    A transferred WATCHED marker is recorded without what it was written on: it
+    may have been handwritten on the source, which is gone, so --strip keeps it.
     """
     owns_sidecar = sidecar is None
     if sidecar is None:
@@ -42534,6 +42622,8 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
 
     # Strip any existing markers from destination
     dst_sidecar_entry = sidecar.get(dst_path)
+    if not any(aspect.upper() == 'WATCHED' for aspect in src_entry['markers']):
+        dst_sidecar_entry = _without_unproven_watched(dst_sidecar_entry, dst_path, remote_host)
     clean_dst = strip_our_markers(dst_basename, dst_sidecar_entry)
 
     # Apply source markers to destination
@@ -42601,6 +42691,8 @@ def transfer_disk_map_markers_dir(src_dir: str, dst_dir: str, remote_host: str |
 
     # Strip any existing markers from destination
     dst_sidecar_entry = sidecar.get(dst_dir)
+    if not any(aspect.upper() == 'WATCHED' for aspect in src_entry['markers']):
+        dst_sidecar_entry = _without_unproven_watched(dst_sidecar_entry, dst_dir, remote_host)
     clean_dst = strip_markers_from_dir(dst_dirname, dst_sidecar_entry)
 
     # Apply source markers to destination

@@ -145,7 +145,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Python expressions** for marker values — fully configurable, no hardcoded labels
 - **Merge strategies**: `newer` (compare timestamps), `plex` (Plex wins), `disk` (disk wins)
 - **Legacy migration** — automatically converts old `[vu@TIMESTAMP]` markers to new system
-- **Sidecar tracking** — JSON file tracks which markers were applied to each file/directory
+- **Sidecar tracking** — JSON file tracks which markers were applied to each file/directory. `--plex2disk --strip` removes them again and keeps the marks you wrote yourself. A watched marker goes only from the very file or folder my-plex wrote it on (known by a file's size and time of change, a folder's inode and time of birth): on a recording replaced or changed since, or taken over from a duplicate, it stays and is named, with `--force` too
 
 ### Cache Architecture
 - **Three-tier data access**: Cache → Plex DB → Plex API

@@ -14904,6 +14904,220 @@ class TestSyncCommands(unittest.TestCase):
                 self.assertIn('raw.some.movie.2020.mkv', revert_out.getvalue())
                 self.assertIn('raw.other.movie.2021.mkv', revert_out.getvalue())
 
+    KEPT = 'the watched marker stays, nothing shows that my-plex wrote it on this recording'
+
+    @contextlib.contextmanager
+    def _movie_marked_by_plex2disk(self, name: str) -> 'Generator[tuple[Any, str, dict[str, Any], dict[str, Any]]]':
+        """Movie:7, watched in Plex, was called NAME with a tracked [de] when
+        --plex2disk wrote its [vu]: the module, the movie's path now, its record
+        and its entry in the sidecar on disk."""
+        from unittest import mock
+        m = _main_module()
+        with tempfile.TemporaryDirectory() as d:
+            folder = os.path.join(d, 'library1', 'Some Movie (2020)')
+            path, cache_file = os.path.join(folder, name), os.path.join(d, 'cache.pkl')
+            os.makedirs(folder)
+            with open(path, 'wb') as f:
+                f.write(b'the watched recording')
+            record: dict[str, Any] = {
+                'type': 'Movie', 'type_str': 'Movie', 'title': 'Some Movie', 'year': 2020, 'item_id': 7,
+                'library': 'library1', 'file': path, 'files': {}, 'version': 'v1', 'viewCount': 1}
+            cache: dict[str, Any] = {
+                'obj_by_id': {'Movie:7': record}, 'obj_by_filepath': {path: ['Movie:7']},
+                'obj_by_movie': {'Movie:7': {'v1': path}}, 'obj_by_library': {'library1': {'movie': ['Movie:7']}}}
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            sidecar: dict[str, Any] = {path: {
+                'markers': {'AUDIO_LANG': '[de]'}, 'naming_original': 'raw.some.movie.2020.mkv', 'renamed_at': '2026-12-01'}}
+            with mock.patch.multiple(
+                    m, PLEX_DB_REMOTE_HOST=None, OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, VRB=False,
+                    DISK_PLEX_MAP={'WATCHED': {'scope': ['file', 'movie_dir'], 'values': self.WATCHED_VU, 'merge': 'newer'}},
+                    DPM_LIBRARY_SUPPRESS={}, DISK_MAP_FILE=os.path.join(d, 'disk_map.json'), CACHE_FILE=cache_file,
+                    LOCK_FILE=cache_file + '.lock', CACHE={'library_stats': {}},
+                    _trigger_plex_scan_and_refresh_cache=mock.Mock()), \
+                    mock.patch.multiple(m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}}), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=cache['obj_by_id'], OBJ_BY_FILEPATH=cache['obj_by_filepath'],
+                        OBJ_BY_MOVIE=cache['obj_by_movie'], OBJ_BY_LIBRARY=cache['obj_by_library'], OBJ_BY_SERIES={},
+                        OBJ_BY_SERIES_EPISODES={}, OBJ_BY_SERIES_SCRAPED={}, OBJ_BY_COLLECTION={}):
+                self._plex2disk_files(m, path, record, sidecar)
+                m.save_disk_map_sidecar(sidecar)
+                cache['obj_by_filepath'][record['file']] = cache['obj_by_filepath'].pop(path)
+                cache['obj_by_movie']['Movie:7']['v1'] = record['file']
+                self.assertEqual(os.path.basename(record['file']), 'Some Movie (2020) [de] [vu].mkv')
+                yield m, record['file'], record, sidecar[record['file']]
+
+    @staticmethod
+    def _plex2disk_files(m: Any, path: str, record: 'dict[str, Any]', sidecar: 'dict[str, Any]',
+                         dry_run: bool = False) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m._plex2disk_process_scope_dpm('file', [(path, 'Movie:7', record)], sidecar, dry_run,
+                                           apply_fn=m.apply_markers, strip_fn=m.strip_our_markers)
+        return out.getvalue()
+
+    @staticmethod
+    def _another_recording(path: str, content: bytes = b'another recording of the same movie') -> None:
+        """At PATH, under the same name, last changed ten seconds later."""
+        changed = os.stat(path).st_mtime + 10
+        with open(path + '.new', 'wb') as f:
+            f.write(content)
+        os.utime(path + '.new', (changed, changed))
+        os.replace(path + '.new', path)
+
+    def test_plex2disk_strip_keeps_the_watched_mark_of_a_replaced_recording(self):
+        """`--plex2disk --strip` took a handwritten [vu] off a recording that
+        had replaced, under the same name, the one my-plex wrote [vu] on."""
+        def replace(path: str, entry: 'dict[str, Any]') -> None:
+            self._another_recording(path)
+
+        def replace_by_one_of_that_size(path: str, entry: 'dict[str, Any]') -> None:
+            self._another_recording(path, b'x' * os.path.getsize(path))
+
+        def forget(path: str, entry: 'dict[str, Any]') -> None:
+            del entry['watched_written_on']
+
+        def nothing(path: str, entry: 'dict[str, Any]') -> None:
+            pass
+
+        marked, clean = 'Some Movie (2020) [vu].mkv', 'Some Movie (2020).mkv'
+        written = 'Some Movie (2020) [de].mkv'
+        for case, name, then, stripped in (
+                ('replaced', written, replace, marked),
+                ('replaced by one of that size', written, replace_by_one_of_that_size, marked),
+                ('the entry does not say what [vu] was written on', written, forget, marked),
+                ('[vu] was there before my-plex counted it as its own', 'Some Movie (2020) [vu] [de].mkv', nothing, marked),
+                ('control: the recording my-plex wrote it on', written, nothing, clean)):
+            with self.subTest(case), self._movie_marked_by_plex2disk(name) as (m, path, record, entry):
+                then(path, entry)
+                m.save_disk_map_sidecar({path: entry})
+                preview, applied = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(preview):
+                    m.cmd_plex2disk_clean('library1', dry_run=True)
+                self.assertTrue(os.path.exists(path))
+                self.assertEqual(m.load_disk_map_sidecar(), {path: entry})
+                with contextlib.redirect_stdout(applied):
+                    m.cmd_plex2disk_clean('library1')
+                folder = os.path.dirname(path)
+                self.assertEqual(os.listdir(folder), [stripped])
+                self.assertIn(f'    → {stripped}\n', preview.getvalue(), "the preview names what is done")
+                for out in (preview, applied):
+                    self.assertEqual(out.getvalue().count(self.KEPT), int(stripped == marked), out.getvalue())
+                new_path = os.path.join(folder, stripped)
+                kept = m.load_disk_map_sidecar()
+                self.assertEqual(list(kept), [new_path])
+                self.assertEqual((kept[new_path]['naming_original'], kept[new_path]['renamed_at']),
+                                 ('raw.some.movie.2020.mkv', '2026-12-01'))
+                self.assertEqual(record['file'], new_path)
+                with open(m.CACHE_FILE, 'rb') as f:
+                    self.assertEqual(list(pickle.load(f)['obj_by_filepath']), [new_path])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    m.cmd_plex2disk_clean('library1')
+                self.assertEqual(os.listdir(folder), [stripped], "a second run changes nothing")
+
+    def test_plex2disk_strip_with_force_keeps_a_watched_mark_it_cannot_prove(self):
+        """`my-plex --plex2disk --strip --force`, as typed, with the entry of a
+        my-plex that did not record what it wrote the marker on."""
+        r = self._run_tool('--plex2disk', '--strip', '--force', '--dry-run', renamed={'Movie:1': self.MARKED_MOVIE},
+                           sidecar={'Movie:1': {'WATCHED': 'vu'}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'{self.MARKED_MOVIE}: {self.KEPT}\n', r.stdout)
+        self.assertNotIn('→', r.stdout)
+
+    def test_plex2disk_drops_a_stale_watched_mark_only_from_the_recording_it_wrote_it_on(self):
+        """Unwatched in Plex since, `merge` newer: a plain --plex2disk.  It puts
+        its own markers after those that are not its own."""
+        for replaced, name in ((True, 'Some Movie (2020) [vu] [de].mkv'), (False, 'Some Movie (2020) [de].mkv')):
+            with self.subTest(replaced=replaced), \
+                    self._movie_marked_by_plex2disk('Some Movie (2020) [de].mkv') as (m, path, record, entry):
+                if replaced:
+                    self._another_recording(path)
+                record['viewCount'] = 0
+                preview = self._plex2disk_files(m, path, record, {path: entry}, dry_run=True)
+                self.assertEqual(self.KEPT in preview, replaced, preview)
+                self.assertIn(f'→ {name}\n', preview)
+                self._plex2disk_files(m, path, record, {path: entry})
+                self.assertEqual(os.listdir(os.path.dirname(path)), [name])
+
+    def test_plex2disk_strip_keeps_the_watched_mark_of_a_replaced_folder(self):
+        for replaced, name in ((True, 'Some Movie (2020) [vu]'), (False, 'Some Movie (2020)')):
+            with self.subTest(replaced=replaced), \
+                    self._movie_marked_by_plex2disk('Some Movie (2020) [de].mkv') as (m, path, record, _entry):
+                folder = os.path.dirname(path)
+                sidecar: dict[str, Any] = {}
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    m._plex2disk_process_scope_dpm('movie_dir', [(folder, 'Movie:7', record)], sidecar, False, is_dir=True,
+                                                   apply_fn=m.apply_markers_to_dir, strip_fn=m.strip_markers_from_dir)
+                    marked = folder + ' [vu]'
+                    self.assertEqual(list(sidecar), [marked])
+                    if replaced:
+                        os.rename(marked, folder + ' before')
+                        os.mkdir(marked)
+                    m._plex2disk_clean_scope(sidecar, {marked}, m.strip_markers_from_dir, False, is_dir=True)
+                self.assertTrue(os.path.isdir(os.path.join(os.path.dirname(folder), name)), out.getvalue())
+
+    def test_disk2plex_records_no_evidence_that_my_plex_wrote_the_marker(self):
+        """A marker read from the name again replaces the value my-plex wrote."""
+        from unittest import mock
+        with self._movie_marked_by_plex2disk('Some Movie (2020) [de].mkv') as (m, path, record, entry):
+            self.assertIn('watched_written_on', entry)
+            record['viewCount'] = 0
+            plex = mock.Mock(fetchItem=mock.Mock(return_value=mock.Mock(viewCount=0)))
+            with mock.patch.multiple(m, PLEX_DB_PATH='/srv/x.db', update_and_save_cache=mock.Mock(),
+                                     sync_view_state_into_cache=mock.Mock(return_value=(0, 1)),
+                                     _get_disk_map_scope=mock.Mock(return_value=[('Movie:7', record)]),
+                                     ensure_plex_api=mock.Mock(return_value=plex)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                m.cmd_disk2plex(None, yes=True)
+            after = m.load_disk_map_sidecar()[path]
+            self.assertEqual(after['markers']['WATCHED'], 'True', out.getvalue())
+            self.assertNotIn('watched_written_on', after)
+
+    def test_a_duplicates_markers_leave_the_kept_files_unproven_watched_mark(self):
+        """The trashed duplicate had a tracked [de]; the file kept has a
+        handwritten [vu] under a path my-plex once wrote [vu] at."""
+        m = _main_module()
+        for transfer, suffix in ((m.transfer_disk_map_markers, '.mkv'), (m.transfer_disk_map_markers_dir, '')):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as d, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                kept, trashed = os.path.join(d, f'Some Movie [vu]{suffix}'), os.path.join(d, f'some.movie [de]{suffix}')
+                if suffix:
+                    open(kept, 'wb').close()
+                else:
+                    os.mkdir(kept)
+                sidecar: dict[str, Any] = {kept: {'markers': {'WATCHED': 'vu'}}, trashed: {'markers': {'AUDIO_LANG': 'de'}}}
+                _ok, new_path, sidecar = transfer(trashed, kept, sidecar=sidecar)
+                self.assertEqual(os.listdir(d), [f'Some Movie [vu] [de]{suffix}'])
+                self.assertEqual(sidecar[new_path]['markers'], {'AUDIO_LANG': 'de'})
+                sidecar[trashed] = {'markers': {'WATCHED': 'vu'}}
+                _ok, new_path, sidecar = transfer(trashed, new_path, sidecar=sidecar)
+                self.assertNotIn('watched_written_on', sidecar[new_path], "whose [vu] it was is not known")
+
+    def test_identity_is_the_same_after_a_rename_and_over_ssh(self):
+        """The remote end's own command, run by this machine's shell."""
+        from unittest import mock
+        m = _main_module()
+        real_run = subprocess.run
+
+        def far_end(cmd: 'list[str]', **kwargs: Any) -> 'subprocess.CompletedProcess[str]':
+            return real_run(['/bin/sh', '-c', cmd[-1]], capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as d:
+            movie, folder = os.path.join(d, "It's a [vu] movie.mkv"), os.path.join(d, "It's a folder")
+            with open(movie, 'wb') as f:
+                f.write(b'12345')
+            os.utime(movie, (1700000000.75, 1700000000.75))
+            os.mkdir(folder)
+            with mock.patch.object(m.subprocess, 'run', far_end):
+                for path in (movie, folder):
+                    here = m.my_plex_file_operation('IDENTITY', path)
+                    self.assertEqual(m.my_plex_file_operation('IDENTITY', path, 'host'), here)
+                    os.rename(path, path + ' 2')
+                    self.assertEqual(m.my_plex_file_operation('IDENTITY', path + ' 2'), here)
+                    for host in (None, 'host'):
+                        self.assertEqual(m.my_plex_file_operation('IDENTITY', path, host), (False, None), "nothing there")
+            self.assertEqual(m.my_plex_file_operation('IDENTITY', movie + ' 2'), (True, 'file 5 1700000000'))
+
     def test_map_from_filename_alias_series_dir_and_help_claims(self):
         """Standalone --map-from-filename routes through cmd_plex2disk_clean, handles Series/Episode
         dirs + naming provenance, and help/completion describe tracked markers rather than 'all markers'."""
