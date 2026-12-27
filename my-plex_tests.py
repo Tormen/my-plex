@@ -20120,6 +20120,49 @@ class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
                          int(self.WHEN.timestamp()))
 
 
+class TestListLabel(unittest.TestCase):
+    """--list-label LABEL: the main parser took LABEL as the item, so the command
+    reached its own parser without a value and every call was ERROR 00241."""
+
+    def _listed(self, *words: str) -> str:
+        """What my-plex prints for these words, on the fixture library with labels."""
+        d = tempfile.mkdtemp(prefix='my-plex-labels-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        path = os.path.join(d, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache = pickle.load(f)
+        for label, keys in {'crime': ['Movie:1', 'Episode:12'], 'movie': ['Movie:2'], 'genre:Drama': ['Movie:3']}.items():
+            cache['plex_labels_index'][label] = keys
+            for key in keys:
+                cache['obj_by_id'][key]['labels'].append(label)
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', conf, *words],
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_it_lists_the_items_that_have_the_label(self):
+        out = self._listed('--list-label', 'crime')
+        self.assertIn("Media items with label 'crime' (2 items):", out)
+        self.assertIn('Some Movie', out)
+        self.assertIn('une.serie.s01e01.mkv', out)
+        self.assertNotIn('Another Movie', out)
+
+    def test_a_label_no_item_has_is_said(self):
+        self.assertIn("No media items found with label 'foo'.", self._listed('--list-label', 'foo'))
+        self.assertIn("No media items found with label ''.", self._listed('--list-label', ''))
+
+    def test_a_label_spelled_like_a_filter_is_still_the_label(self):
+        """`movie` alone is short for --type movie, `genre:Drama` for a --list filter."""
+        for label, title in (('movie', 'Another Movie'), ('genre:Drama', 'Irgendein Film')):
+            with self.subTest(label):
+                out = self._listed('--list-label', label)
+                self.assertIn(f"Media items with label '{label}' (1 items):", out)
+                self.assertIn(title, out)
+
+
 class TestLabelTargetIsMedia(unittest.TestCase):
     """--add-label / --remove-label resolve their target in the cache, where
     collections sit beside the media.  A collection has no item_id and no
@@ -30686,7 +30729,7 @@ _UNITTEST_SCOPES = {
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
     'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope],
-    'misc':       [TestResolveLogIsNeverOverwritten, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
+    'misc':       [TestResolveLogIsNeverOverwritten, TestListLabel, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
                    TestBrokenCrossValidation, TestEndToEnd,

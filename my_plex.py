@@ -49090,7 +49090,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         list_all_labels()
 
     # Handle --list-label <LABEL> command
-    if safe_getattr(cmd_args, 'list_label', None):
+    if safe_getattr(cmd_args, 'list_label', None) is not None:
         list_items_with_label(cmd_args.list_label)
 
     # Handle --add-label command
@@ -50225,14 +50225,14 @@ def main():
         '--uncollected', '--episode-numbering-issues', '--renumber-title-mismatch',
         # several items, all consumed by the flag (only the first was protected)
         '--add-to', '--remove-from', '--create-playlist', '--search',
-        # a series' name, whatever is in it: never a filter
-        '--get-episode-infos',
+        # a series' name or a label, whatever is in it: never a filter
+        '--get-episode-infos', '--list-label',
     }
     # The commands that take a SCOPE and read no --list: a word that would
     # become a --list filter, wherever it stands, is their scope too.
     _READS_NO_LIST = _VARIADIC_SCOPE_FLAGS - {
         '--mv-to', '--move-to', '--add-label', '--remove-label', '--add-to', '--remove-from',
-        '--create-playlist', '--search', '--get-episode-infos'} | {'--sort', '--sort-new', *PIPELINES}
+        '--create-playlist', '--search', '--get-episode-infos', '--list-label'} | {'--sort', '--sort-new', *PIPELINES}
     _typed: dict[str, str] = {}   # a --list expression -> the word it was typed as, where that is a scope
     _in_variadic_window = False
     _i = 1
@@ -50457,7 +50457,7 @@ def main():
                             '--config-file', '-C', '--config', '--create-config',
                             '--source', '--rename',
                             '--playlist', '--add-label', '--remove-label',
-                            '--list-label', '--map-to-filename', '--map-from-filename',
+                            '--map-to-filename', '--map-from-filename',
                             '--run-tests', '--unittest', '--complete',
                             '--plex-url', '--plex-token', '--plex-xml-url',
                             # a single value that is never a title search
@@ -50720,6 +50720,7 @@ def main():
     main_parser.add_argument('--now', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--cpu-budget', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--excess-versions', metavar='LIMIT', type=int, help=argparse.SUPPRESS)  # Consumed here to protect LIMIT from CMD_OR_PLEXOBJECT
+    main_parser.add_argument('--list-label', metavar='LABEL', help=argparse.SUPPRESS)  # Consumed here to protect LABEL from CMD_OR_PLEXOBJECT
     main_parser.add_argument('--missing', metavar='SHOW', nargs='*', default=None, help=argparse.SUPPRESS)  # Hidden - documented in GLOBAL_CMD_PARSER
     main_parser.add_argument('--get-episode-infos', metavar='SERIES', default=None, help="Print the episodes of a series, listed and held, and which one each broadcast on standard input is, for another program to read. Writes nothing, asks no website. Use --help get-episode-infos for details.")
     main_parser.add_argument('--all', action='store_true', help=argparse.SUPPRESS, default=False)
@@ -51119,6 +51120,9 @@ def main():
     if safe_getattr(args, 'excess_versions', None) is not None:
         remaining_args.insert(0, '--excess-versions')
         remaining_args.insert(1, str(args.excess_versions))
+    # Re-inject --list-label (consumed by main_parser to protect LABEL from CMD_OR_PLEXOBJECT)
+    if safe_getattr(args, 'list_label', None) is not None:
+        remaining_args.insert(0, f'--list-label={args.list_label}')
     # Re-inject --scan (consumed by main_parser so it reaches library parser or GLOBAL_CMD_PARSER)
     if has_scan:
         remaining_args.insert(0, '--scan')
