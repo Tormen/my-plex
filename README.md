@@ -627,7 +627,11 @@ and the summary names them beside the Host entry, only what that run wrote:
 - Python 3.10+ (uses `match/case`): under an older `python3` every command,
   `--help` and `--version` included, ends in one ERROR line naming it
 - SSH access to the Plex server (for database and file operations)
-- SQLite3 on the Plex server
+- SQLite3 and `python3` on the Plex server
+- For moving and renaming, a disk that can refuse a name already taken in the
+  step that renames (APFS can): a move never replaces what another program puts
+  there meanwhile. On a disk that cannot, a file still moves where the disk has
+  hard links; the rest is refused with the disk's error, and nothing is changed
 
 ## Quick Start
 

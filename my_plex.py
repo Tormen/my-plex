@@ -740,6 +740,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import tempfile
 import time
@@ -11624,69 +11625,136 @@ def _is_empty_file(path: str) -> bool:
         return False
 
 
-def _path_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
-    """Whether moving src_path to dst_path would meet another file or folder
-    there: mv and shutil.move replace a file, and move INTO a folder.
+def _rename_if_free(old_path: str, new_path: str) -> None:
+    """Rename a file, link or folder on its disk; FileExistsError, with nothing
+    done, when anything has new_path at that moment, a dangling link too.
 
-    A dangling link is there too.  src_path itself is not another file: a
-    change of case only, on a disk that ignores case.  over_placeholder: an
-    empty file is not in the way."""
-    if not os.path.lexists(src_path) or not os.path.lexists(dst_path):
-        return False
-    if over_placeholder and not os.path.islink(dst_path) and _is_empty_file(dst_path):
-        return False
-    # samefile() would let a link replace the file it points to
-    return not (differ_only_in_case(src_path, dst_path)
-                and os.path.samestat(os.lstat(src_path), os.lstat(dst_path)))
-
-
-def _path_taken_sh(src_path: str, dst_path: str, over_placeholder: bool) -> str:
-    """_path_taken() as a condition for the server's shell."""
-    src, dst = shlex.quote(src_path), shlex.quote(dst_path)
-    taken = f"[ -e {src} ] && {{ [ -e {dst} ] || [ -L {dst} ]; }}"
-    # -ef alone would let a link replace the file it points to
-    if differ_only_in_case(src_path, dst_path):
-        taken += f" && ! [ {src} -ef {dst} ]"
-    if over_placeholder:
-        taken += f" && {{ [ -L {dst} ] || ! [ -f {dst} ] || [ -s {dst} ]; }}"
-    return taken
+    The system refuses in the step that renames, so nothing can come in between.
+    A disk that cannot do that gives a file its new name as a second link, which
+    a taken name refuses as well; a folder there is refused with the disk's error."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(old_path), os.fsencode(new_path)
+    try:
+        if sys.platform == 'darwin':
+            failed = libc.renamex_np(old, new, ctypes.c_uint(4))                # RENAME_EXCL
+        else:
+            failed = libc.renameat2(-100, old, -100, new, ctypes.c_uint(1))     # AT_FDCWD, RENAME_NOREPLACE
+        if not failed:
+            return
+        number = ctypes.get_errno()
+    except AttributeError:          # a C library without that call
+        number = errno.ENOSYS
+    if number not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS) \
+            or stat.S_ISDIR(os.lstat(old_path).st_mode):
+        raise OSError(number, os.strerror(number), old_path, None, new_path)
+    os.link(old_path, new_path, follow_symlinks=False)
+    try:
+        os.unlink(old_path)
+    except OSError:
+        os.unlink(new_path)
+        raise
 
 
 def _move_unless_taken(src_path: str, dst_path: str, over_placeholder: bool) -> bool:
-    """Move a file or folder; False, with nothing done, when another one is at
-    dst_path -- one that came there after the look too: a file gets its new name
-    as a second link, which a taken name refuses in the same step.  Where that
-    cannot be (a folder, a link, another disk, a disk without hard links) the
-    look has to do.  Raises OSError when the move fails."""
-    if _path_taken(src_path, dst_path, over_placeholder):
-        return False
-    if os.path.isfile(src_path) and not os.path.islink(src_path):
+    """Move a file, link or folder; False, with nothing done, when another one is
+    at dst_path -- one that comes there at the last moment too.  Raises OSError
+    when the move fails.
+
+    src_path itself is not another one: a change of case only, on a disk that
+    ignores case.  over_placeholder: an empty file is not in the way.  To another
+    disk it is copied beside dst_path under a hidden name first, so dst_path is
+    never there half copied.
+
+    It runs on the server too, as its source: see _MOVE_SCRIPT for what it may use."""
+    def hidden() -> str:
+        return os.path.join(os.path.dirname(dst_path), f'.my-plex-{os.urandom(8).hex()}')
+
+    def is_placeholder(path: str) -> bool:
+        return over_placeholder and not os.path.islink(path) and _is_empty_file(path)
+
+    def remove(path: str) -> None:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.unlink(path)
+
+    def publish(path: str) -> None:
+        """Give what is at PATH the name dst_path."""
+        if not is_placeholder(dst_path):
+            _rename_if_free(path, dst_path)
+            return
+        # Set aside, not removed: it may have been filled since the look.
+        aside = hidden()
+        _rename_if_free(dst_path, aside)
         try:
-            os.link(src_path, dst_path)
-        except OSError:
-            if _path_taken(src_path, dst_path, over_placeholder):
-                return False
-        else:
+            if not is_placeholder(aside):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_path)
+            _rename_if_free(path, dst_path)
+        except BaseException:
             try:
-                os.unlink(src_path)
-            except OSError:
-                os.unlink(dst_path)
-                raise
+                _rename_if_free(aside, dst_path)
+            except FileExistsError as e:
+                if not is_placeholder(aside):
+                    raise OSError(f"{dst_path} was taken twice meanwhile: the first one is now {aside}") from e
+                os.unlink(aside)
+            raise
+        os.unlink(aside)
+
+    source = os.lstat(src_path)
+    if os.path.lexists(dst_path):
+        # samefile() would let a link replace the file it points to
+        if differ_only_in_case(src_path, dst_path) and os.path.samestat(source, os.lstat(dst_path)):
+            os.rename(src_path, dst_path)
             return True
-    shutil.move(src_path, dst_path)
+        if not is_placeholder(dst_path):
+            return False            # known before a long copy
+    try:
+        try:
+            publish(src_path)
+            return True
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+        copy = hidden()
+        try:
+            # cp, not shutil: it keeps extended attributes and access lists, as mv does
+            done = subprocess.run(['/bin/cp', '-pRP', src_path, copy], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True)
+            if done.returncode:
+                raise OSError(f"cannot copy {src_path} beside {dst_path}: {done.stderr.strip()}")
+            publish(copy)
+        except BaseException:
+            remove(copy)
+            raise
+    except FileExistsError:
+        return False
+    try:
+        remove(src_path)
+    except OSError as e:
+        raise OSError(f"{dst_path} is there, but {src_path} is not wholly removed: {e}") from e
     return True
 
 
-def _move_unless_taken_sh(src_path: str, dst_path: str, over_placeholder: bool) -> str:
-    """_move_unless_taken() for the server's shell; it prints MOVED, TAKEN or FAILED."""
-    src, dst = shlex.quote(src_path), shlex.quote(dst_path)
-    taken = _path_taken_sh(src_path, dst_path, over_placeholder)
-    return (f"if {taken}; then echo TAKEN\n"
-            f"elif [ -f {src} ] && ! [ -L {src} ] && ln {src} {dst} 2>/dev/null; then\n"
-            f"  if rm -f {src}; then echo MOVED; else rm -f {dst}; echo FAILED; fi\n"
-            f"elif {taken}; then echo TAKEN\n"
-            f"elif [ -e {src} ] && mv {src} {dst}; then echo MOVED\n"
-            f"else echo FAILED; fi")
+# _move_unless_taken() for the server's python3: the functions it is made of, as
+# source, so each uses only these and the modules named here.  Arguments: the two
+# paths, and 'placeholder' or ''.  It prints MOVED or TAKEN; a move that failed
+# exits 1 and says why on stderr.  Read as my-plex starts: a new my-plex
+# installed while this one runs would put other lines where these functions were.
+_MOVE_SCRIPT: Final = '\n'.join([
+    'from __future__ import annotations',
+    'import errno, os, shutil, stat, subprocess, sys, unicodedata',
+    *map(inspect.getsource, (differ_only_in_case, _is_empty_file, _rename_if_free, _move_unless_taken)),
+    'try:',
+    "    print('MOVED' if _move_unless_taken(sys.argv[1], sys.argv[2], bool(sys.argv[3])) else 'TAKEN')",
+    'except OSError as e:',
+    '    sys.exit(str(e))'])
+
+
+def _move_on_server_cmd(src_path: str, dst_path: str, over_placeholder: bool) -> str:
+    """The server's command that runs _MOVE_SCRIPT for one move."""
+    return shlex.join(['python3', '-c', _MOVE_SCRIPT, src_path, dst_path,
+                       'placeholder' if over_placeholder else ''])
 
 
 def _leave_placeholder(path: str, remote_host: str) -> None:
@@ -11856,7 +11924,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             src_dir = os.path.dirname(filepath)
             dst_path = os.path.join(src_dir, new_filename)
 
-            cmd = [*_ssh_args(remote_host), _move_unless_taken_sh(filepath, dst_path, False)]
+            cmd = [*_ssh_args(remote_host), _move_on_server_cmd(filepath, dst_path, False)]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'MOVED':
@@ -11866,7 +11934,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 _report_path_taken("Not renamed", filepath, new_filename)
                 return (False, None)
             else:
-                print_ssh_error(remote_host, "rename file", cmd=cmd, stderr=result.stderr,
+                print_ssh_error(remote_host, "rename file", stderr=result.stderr,
                                extra_context={'source': filepath, 'new_name': new_filename})
                 print("Possible reasons:")
                 print(f"  - Source file doesn't exist: {filepath}")
@@ -11877,7 +11945,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
             # Move file/dir in ONE shot, unless another one is there
             dest_path = kwargs['dest_path']
             cmd = [*_ssh_args(remote_host),
-                   _move_unless_taken_sh(filepath, dest_path, kwargs.get('over_placeholder', False))]
+                   _move_on_server_cmd(filepath, dest_path, kwargs.get('over_placeholder', False))]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
 
             if result.returncode == 0 and result.stdout.strip() == 'MOVED':
@@ -11889,7 +11957,7 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 _report_path_taken("Not moved", filepath, dest_path)
                 return (False, None)
             else:
-                print_ssh_error(remote_host, "move file", cmd=cmd, stderr=result.stderr,
+                print_ssh_error(remote_host, "move file", stderr=result.stderr,
                                extra_context={'source': filepath, 'destination': dest_path})
                 return (False, None)
 

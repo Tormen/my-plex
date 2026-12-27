@@ -28,6 +28,7 @@ import signal
 import subprocess
 import tempfile
 import datetime as _dt
+import errno
 import time
 import importlib.machinery
 import importlib.util
@@ -23984,6 +23985,12 @@ exec {shlex.quote(sys.executable)} -I {shlex.quote(server)} "$@"
                 PATH=_FAKE_SSH_DIR + os.pathsep + os.environ.get('PATH', ''))
 
 
+def _server_move(mp: Any, src: str, dst: str) -> list[str]:
+    """The words the server's shell reads for one RENAME or MOVE of SRC to DST
+    with no placeholder in the way: the script too arrives as one word, unchanged."""
+    return ['python3', '-c', mp._MOVE_SCRIPT, src, dst, '']
+
+
 def _remote_words(call: str) -> list[str]:
     """The words of the first simple command in a fake ssh LOG line -- the
     remote command after the host, as the remote shell splits it."""
@@ -24050,11 +24057,12 @@ class TestRemoteQuoting(unittest.TestCase):
 
     def test_rename(self):
         new = "it's $new `n`.mkv"
-        self.assertIn(['mv', self.PATH, self.DIR + '/' + new], self._op('RENAME', new_filename=new))
+        self.assertIn(_server_move(_main_module(), self.PATH, self.DIR + '/' + new),
+                      self._op('RENAME', new_filename=new))
 
     def test_move(self):
         dest = self.DIR + "/moved \"x\" 'y'.mkv"
-        self.assertIn(['mv', self.PATH, dest], self._op('MOVE', dest_path=dest))
+        self.assertIn(_server_move(_main_module(), self.PATH, dest), self._op('MOVE', dest_path=dest))
 
     def test_rmdir(self):
         self.assertIn(['rmdir', self.PATH], self._op('RMDIR'))
@@ -24241,7 +24249,7 @@ class TestCheckFindsFilesAndFolders(_RealFiles):
 
         res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
             'RENAME', '/server/film.mkv', 'fixture-server', new_filename='Film 2.mkv'))
-        self.assertIn(['mv', '/server/film.mkv', '/server/Film 2.mkv'], cmds)
+        self.assertIn(_server_move(mp, '/server/film.mkv', '/server/Film 2.mkv'), cmds)
         self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
 
         res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
@@ -24254,7 +24262,7 @@ class TestCheckFindsFilesAndFolders(_RealFiles):
 
         res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
             'MOVE', '/server/film.mkv', 'fixture-server', dest_path='/server/other/film.mkv'))
-        self.assertIn(['mv', '/server/film.mkv', '/server/other/film.mkv'], cmds)
+        self.assertIn(_server_move(mp, '/server/film.mkv', '/server/other/film.mkv'), cmds)
         self.assertFalse(any(mount in word for cmd in cmds for word in cmd), cmds)
 
         # Caller passing the mount path with a remote host still resolves to /server/film.mkv
@@ -24262,7 +24270,7 @@ class TestCheckFindsFilesAndFolders(_RealFiles):
         self.assertEqual(res, (True, '/server/film.mkv'))
         res, cmds = run_remote([server_entry], lambda: mp.my_plex_file_operation(
             'RENAME', mount_file, 'fixture-server', new_filename='Film 2.mkv'))
-        self.assertIn(['mv', '/server/film.mkv', '/server/Film 2.mkv'], cmds)
+        self.assertIn(_server_move(mp, '/server/film.mkv', '/server/Film 2.mkv'), cmds)
 
         # 2. File ONLY on local mount, no path on server: CHECK and mutating ops return (False, None)
         res, cmds = run_remote([], lambda: mp.my_plex_file_operation('CHECK', '/server/film.mkv', 'fixture-server'))
@@ -24276,7 +24284,7 @@ class TestCheckFindsFilesAndFolders(_RealFiles):
             with self.subTest(missing_on_server=op_name):
                 res, cmds = run_remote([], missing_act)
                 self.assertEqual(res, (False, None))
-                self.assertFalse(any(c[0] == 'mv' and mount in ' '.join(c) for c in cmds), cmds)
+                self.assertFalse(any(c[0] in ('mv', 'python3') and mount in ' '.join(c) for c in cmds), cmds)
         self.assertTrue(os.path.exists(mount_file))
 
         # 3. Local-only (remote_host=None) still resolves through ALTERNATIVE_ROOTPATHS to the mount
@@ -24461,38 +24469,164 @@ class TestMoveKeepsWhatIsThere(_RealFiles):
                 self.assertEqual(result, (True, os.path.join(self.files, 'B/X.mkv')), said)
                 self.assertEqual(self._tree()['B/X.mkv'], 'one')
 
-    def test_a_file_that_came_after_the_look_stays(self):
-        """Another program writes X.mkv between the look at that path and the
-        move there: it was replaced, by MOVE and by RENAME, here and on the
-        server."""
+    # Another program at the worst moment: it puts COMES at a path right before
+    # the system call that would give a file that name, after every look my-plex
+    # takes.  DISK is what that call answers for the first COUNT tries: EXDEV
+    # (another disk) or ENOTSUP (a disk that cannot refuse a taken name).
+    # It is source, as the server's half is a python3 of its own.
+    _AT_THE_LAST_MOMENT: Final = """
+import ctypes, errno, os
+def at_the_last_moment(dst, comes, disk, real=ctypes.CDLL):
+    came = []
+    def come():
+        if came or not comes or os.path.lexists(dst) != (comes == 'fill'): return
+        came.append(comes)
+        if comes == 'fill':
+            with open(dst, 'w') as f: f.write('two')
+        elif comes == 'file':
+            with open(dst, 'w') as f: f.write('two')
+        elif comes == 'folder':
+            os.mkdir(dst)
+            with open(os.path.join(dst, 'in.txt'), 'w') as f: f.write('two')
+        elif comes == 'empty folder': os.mkdir(dst)
+        elif comes == 'link': os.symlink('Y.mkv', dst)
+        elif comes == 'dangling link': os.symlink('nowhere', dst)
+    class Disk:
+        def __init__(self, *args, **kwargs):
+            self.libc = real(*args, **kwargs)
+        def __getattr__(self, name):
+            def call(*args):
+                old, new = [os.fsdecode(a) for a in args if isinstance(a, bytes)]
+                hidden = os.path.basename(old).startswith('.my-plex-')
+                if disk == 'EXDEV' and new == dst and not hidden:
+                    ctypes.set_errno(errno.EXDEV)
+                    return -1
+                if dst in (old, new): come()
+                if disk == 'ENOTSUP':
+                    ctypes.set_errno(errno.ENOTSUP)
+                    return -1
+                return getattr(self.libc, name)(*args)
+            return call
+    return Disk
+"""
+
+    @contextlib.contextmanager
+    def _last_moment(self, dst: str, comes: str, disk: str) -> Generator[None, None, None]:
+        """my-plex's moves to DST, here and on the server, with _AT_THE_LAST_MOMENT."""
         from unittest import mock
-        main = _main_module()
-        look, look_sh = main._path_taken, main._path_taken_sh
+        made: dict[str, Any] = {}       # Any: exec's names
+        exec(self._AT_THE_LAST_MOMENT, made)
+        shim = os.path.join(self.bin, 'python3')
+        prelude = (f"{self._AT_THE_LAST_MOMENT}\nctypes.CDLL = at_the_last_moment({dst!r}, {comes!r}, {disk!r})\n"
+                   "import sys; code = sys.argv.pop(1); exec(code)")
+        with open(shim, 'w') as f:
+            f.write(f'#!/bin/dash\nshift\nexec {shlex.quote(sys.executable)} -c {shlex.quote(prelude)} "$@"\n')
+        os.chmod(shim, 0o755)
+        with mock.patch('ctypes.CDLL', made['at_the_last_moment'](dst, comes, disk)), \
+                mock.patch.dict(os.environ, PATH=self.bin + os.pathsep + os.environ['PATH']):
+            try:
+                yield
+            finally:
+                os.unlink(shim)
 
-        def then_one_comes(src: str, dst: str, over_placeholder: bool) -> bool:
-            taken = look(src, dst, over_placeholder)
-            if not os.path.exists(dst):
-                with open(dst, 'w') as f:
-                    f.write('two')
-            return taken
+    def _all(self) -> dict[str, str]:
+        """_tree() and the folders, an empty one and a link to one too."""
+        found = self._tree()
+        for folder, dirs, _names in os.walk(self.files):
+            for name in dirs:
+                path = os.path.join(folder, name)
+                found[os.path.relpath(path, self.files) + '/'] = os.readlink(path) if os.path.islink(path) else ''
+        return found
 
-        def then_one_comes_sh(src: str, dst: str, over_placeholder: bool) -> str:
-            there = shlex.quote(dst)
-            return (f"{{ {look_sh(src, dst, over_placeholder)}; free=$?; [ -e {there} ] || printf two > {there};"
-                    " [ $free = 0 ]; }")
-        for host in self.HOSTS:
-            for operation, there in (('MOVE', 'B/X.mkv'), ('RENAME', 'A/X.mkv')):
-                with self.subTest(operation), self._on(host), \
-                        mock.patch.object(main, '_path_taken', then_one_comes), \
-                        mock.patch.object(main, '_path_taken_sh', then_one_comes_sh):
-                    self._write('A/new.mkv', 'one')
-                    self._write('B/Y.mkv', 'three')
-                    result, said = self._said(lambda mp, there=there, operation=operation: mp.my_plex_file_operation(
-                        operation, os.path.join(self.files, 'A/new.mkv'), host, skip_alternatives=True,
-                        dest_path=os.path.join(self.files, there), new_filename=os.path.basename(there)))
-                    self.assertEqual(self._tree(), {'A/new.mkv': 'one', there: 'two', 'B/Y.mkv': 'three'}, said)
-                    self.assertEqual(result, (False, None))
+    def _sources(self) -> None:
+        self._write('A/new.mkv', 'one')
+        self._write('A/F/f.mkv', 'one')
+        os.symlink('new.mkv', os.path.join(self.files, 'A/link.mkv'))
+        self._write('B/Y.mkv', 'three')
+
+    def test_what_comes_at_the_last_moment_stays(self):
+        """Another program puts a file, a folder or a link at the path between
+        the last look and the move: the file was replaced, the source went into
+        the folder, the link was replaced -- by MOVE (to another disk too) and by
+        RENAME, of a file, a folder and a link, here and on the server."""
+        came = {'file': {'': 'two'}, 'folder': {'/': '', '/in.txt': 'two'}, 'empty folder': {'/': ''},
+                'link': {'': '-> Y.mkv'}, 'dangling link': {'': '-> nowhere'}}
+        for host, source, comes, (operation, there, disk) in itertools.product(
+                self.HOSTS, ('A/new.mkv', 'A/F', 'A/link.mkv'), came,
+                (('RENAME', 'A/X.mkv', ''), ('MOVE', 'B/X.mkv', ''), ('MOVE', 'B/X.mkv', 'EXDEV'),
+                 ('MOVE', 'B/X.mkv', 'ENOTSUP'))):
+            with self.subTest(disk=disk, source=source, comes=comes, operation=operation), self._on(host):
+                self._sources()
+                before = self._all()
+                dst = os.path.join(self.files, there)
+                with self._last_moment(dst, comes, disk):
+                    result, said = self._said(lambda mp, source=source, operation=operation, dst=dst:
+                                              mp.my_plex_file_operation(
+                                                  operation, os.path.join(self.files, source), host,
+                                                  skip_alternatives=True, dest_path=dst,
+                                                  new_filename=os.path.basename(dst)))
+                self.assertEqual(self._all(), {**before, **{there + k: v for k, v in came[comes].items()}}, said)
+                self.assertEqual(result, (False, None))
+                if disk == 'ENOTSUP' and source == 'A/F':
+                    self.assertIn(os.strerror(errno.ENOTSUP), said)
+                else:
                     self.assertIn('already, both stay as they are', said)
+
+    def test_a_free_path_is_taken_on_every_disk(self):
+        """The control of the test above: with nothing coming, the same moves succeed;
+        only a folder on a disk that cannot refuse a taken name stays, and says so."""
+        for host, disk, source in itertools.product(
+                self.HOSTS, ('', 'EXDEV', 'ENOTSUP'), ('A/new.mkv', 'A/F', 'A/link.mkv')):
+            with self.subTest(disk=disk, source=source), self._on(host):
+                self._sources()
+                before = self._all()
+                dst = os.path.join(self.files, 'B/X.mkv')
+                with self._last_moment(dst, '', disk):
+                    result, said = self._move(source, 'B/X.mkv', host)
+                if disk == 'ENOTSUP' and source == 'A/F':
+                    self.assertEqual(self._all(), before)
+                    self.assertEqual(result, (False, None))
+                    self.assertIn(os.strerror(errno.ENOTSUP), said)
+                    continue
+                self.assertEqual(result, (True, dst), said)
+                self.assertEqual(self._all(), {
+                    'B/X.mkv' + path[len(source):] if path == source or path.startswith(source + '/') else path: text
+                    for path, text in before.items()})
+
+    def test_a_placeholder_filled_at_the_last_moment_stays(self):
+        """over_placeholder replaces an empty file on every disk; one that another
+        program fills after the last look is a file like any other, and so is a
+        file that comes in the placeholder's stead."""
+        for host, disk, comes in itertools.product(self.HOSTS, ('', 'EXDEV', 'ENOTSUP'), ('', 'fill', 'file')):
+            with self.subTest(disk=disk, comes=comes), self._on(host):
+                self._sources()
+                self._write('B/X.mkv', '')
+                before = self._all()
+                dst = os.path.join(self.files, 'B/X.mkv')
+                with self._last_moment(dst, comes, disk):
+                    result, said = self._move('A/new.mkv', 'B/X.mkv', host, over_placeholder=True)
+                if comes:
+                    self.assertEqual(result, (False, None), said)
+                    self.assertEqual(self._all(), {**before, 'B/X.mkv': 'two'}, said)
+                else:
+                    self.assertEqual(result, (True, dst), said)
+                    del before['A/new.mkv']
+                    self.assertEqual(self._all(), {**before, 'B/X.mkv': 'one'}, said)
+
+    def test_a_copy_that_fails_leaves_both_sides_as_they_were(self):
+        """To another disk, with a file in the folder that cannot be read."""
+        for host in self.HOSTS:
+            with self._on(host):
+                self._sources()
+                self._write('A/F/g.mkv', 'four')
+                before, dst = self._all(), os.path.join(self.files, 'B/F')
+                os.chmod(os.path.join(self.files, 'A/F/g.mkv'), 0)
+                with self._last_moment(dst, '', 'EXDEV'):
+                    result, said = self._move('A/F', 'B/F', host)
+                os.chmod(os.path.join(self.files, 'A/F/g.mkv'), 0o644)
+                self.assertEqual(result, (False, None))
+                self.assertIn('cannot copy', said)
+                self.assertEqual(self._all(), before)
 
     def test_the_undo_of_a_trashing_keeps_the_file_that_came_since(self):
         for host in self.HOSTS:

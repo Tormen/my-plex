@@ -132,3 +132,27 @@ list_items_with_label	TestListLabel.test_it_lists_the_items_that_have_the_label	
 list_items_with_label	TestListLabel.test_a_label_no_item_has_is_said	--list-label, reached by running my-plex
 execute_global_commands	TestListLabel.test_a_label_no_item_has_is_said	an empty LABEL is answered too
 main	TestListLabel.test_a_label_spelled_like_a_filter_is_still_the_label	main() keeps LABEL from becoming a filter
+_rename_if_free	TestMoveKeepsWhatIsThere.test_what_comes_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_rename_if_free	TestMoveKeepsWhatIsThere.test_a_free_path_is_taken_on_every_disk	MOVE and RENAME reach it, here and on the server
+_rename_if_free	TestMoveKeepsWhatIsThere.test_a_placeholder_filled_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_rename_if_free	TestMoveKeepsWhatIsThere.test_a_copy_that_fails_leaves_both_sides_as_they_were	MOVE and RENAME reach it, here and on the server
+_rename_if_free	TestMoveKeepsWhatIsThere.test_a_change_of_case_only	MOVE and RENAME reach it, here and on the server
+_rename_if_free	TestMoveKeepsWhatIsThere.test_over_placeholder_replaces_an_empty_file_and_nothing_else	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_what_comes_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_a_free_path_is_taken_on_every_disk	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_a_placeholder_filled_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_a_copy_that_fails_leaves_both_sides_as_they_were	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_a_change_of_case_only	MOVE and RENAME reach it, here and on the server
+_move_unless_taken	TestMoveKeepsWhatIsThere.test_over_placeholder_replaces_an_empty_file_and_nothing_else	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_what_comes_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_a_free_path_is_taken_on_every_disk	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_a_placeholder_filled_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_a_copy_that_fails_leaves_both_sides_as_they_were	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_a_change_of_case_only	MOVE and RENAME reach it, here and on the server
+_move_on_server_cmd	TestMoveKeepsWhatIsThere.test_over_placeholder_replaces_an_empty_file_and_nothing_else	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_what_comes_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_a_free_path_is_taken_on_every_disk	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_a_placeholder_filled_at_the_last_moment_stays	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_a_copy_that_fails_leaves_both_sides_as_they_were	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_a_change_of_case_only	MOVE and RENAME reach it, here and on the server
+_MOVE_SCRIPT	TestMoveKeepsWhatIsThere.test_over_placeholder_replaces_an_empty_file_and_nothing_else	MOVE and RENAME reach it, here and on the server
