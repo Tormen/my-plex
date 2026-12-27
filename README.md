@@ -995,6 +995,16 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2026-12-27 10:05  #FROM:ffmpeg 9.1 (`ffmpeg -c copy` of 9 `.avi` and 2 `.mpg` files into `.mkv`, read only on the originals)
+
+- An `.avi` with B-frames has video packets without a display time (`pts`), an `.mpg` has some too: the copy ends with `Can't write packet with unknown timestamp`, exit code 234, whatever the sound is.
+- `-fflags +genpts` before `-i` works the times out. Over the first 2 minutes the copies showed the same pictures and sound as the originals, 40 ms apart but for up to three pictures in two of the files; files that copied without it came out the same.
+- mp2 sound and MPEG-1 video copy into Matroska. One `.mpg` whose own times jump lost 17 of its 184128 video packets.
+
+### 2026-12-27 10:05  #FROM:the codec names in the Plex library, as `--update-cache` read them
+
+- Plex writes `mpeg1video` for MPEG-1 video and `dca` for DTS sound, never `mpeg1` or `dts`. That it writes `mpeg2video` for MPEG-2 is inferred from these: no file here has it.
+
 ### 2026-12-26 10:18  #FROM:the Plex Media Server logs of 2026-12-25 and 26 (`Plex Media Server*.log`; v1.43.6.11212-fa660d0cd)
 
 - A detection started for a new file, at any hour, logs `[LongRunningJobManager/CreditsDetector] Scheduling job for item <ID>`; one of the nightly maintenance logs `Butler: Scheduling credits marker creation for`. Most items of a night are skipped as `Already up to date`.
