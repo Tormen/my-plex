@@ -5749,7 +5749,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("              -empty`.  --resolve rmdirs them (non-recursive — only")
             print("              truly empty dirs go).")
             print()
-            print("  --my-plex   ~/.my-plex/state-preservation/<rk>.json sidecars whose")
+            print("  --my-plex   ~/.my-plex/state-preservation/<rk>-*.json sidecars whose")
             print("              <rk> (cache key) no longer exists in OBJ_BY_ID.  These")
             print("              are not managed by --update-cache (since the parent is")
             print("              gone), so --orphaned cleans them.")
@@ -31307,7 +31307,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                      video sibling no longer exists.  Stem match: strip
                      extension + optional 2-char language code (.en/.de/…).
           dirs     — directories under library roots that are empty.
-          my_plex  — ~/.my-plex/state-preservation/<rk>.json files whose
+          my_plex  — ~/.my-plex/state-preservation/<rk>-*.json files whose
                      ratingKey no longer exists in OBJ_BY_ID.
 
         --resolve loops: trash files / remove sidecars / rmdir dirs /
@@ -31425,7 +31425,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             for fn in os.listdir(state_dir):
                 if not fn.endswith('.json'):
                     continue
-                rk = fn[:-5]
+                rk = fn[:-5].partition('-')[0]
                 if rk in live_rks:
                     continue
                 found.append((os.path.join(state_dir, fn), f'rk {rk} not in cache'))
@@ -31659,7 +31659,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # One file can be two episodes, or be in two libraries.
         owners = [key for key in dict.fromkeys([*PLEX_Media.OBJ_BY_FILEPATH.get(old_path, []), entry['key']])
                   if key in PLEX_Media.OBJ_BY_ID]
-        state_files = [] if same_item else _keep_what_plex_knows(owners, old_path, new_path, known_of)
+        state_files = [] if same_item else _keep_what_plex_knows(
+            [PLEX_Media.OBJ_BY_ID[key] for key in owners], old_path, new_path, known_of)
         # Never clobber: the plan checked the cache, the rename checks the
         # disk -- where a change of case only finds the file itself.
         beside: list[str] | None = []
@@ -42737,7 +42738,8 @@ VIDEO_EXTENSIONS = {'.avi', '.mkv', '.mp4', '.mpg', '.ts', '.wmv', '.m4v', '.flv
 # the OLD ratingKey is silently dropped.  To preserve it across the move:
 #
 #   1. Before each move we snapshot the item's state to a durable JSON file
-#      under ~/.my-plex/state-preservation/<old_rk>.json (atomic write).
+#      under ~/.my-plex/state-preservation/<old_rk>-<of the file>.json
+#      (atomic write).
 #   2. After the move + cache refresh, we look up the NEW ratingKey by
 #      filepath, re-apply the snapshot via the Plex API, and delete the
 #      state file on success.
@@ -42760,14 +42762,17 @@ def _move_state_dir() -> str:
     return _MOVE_STATE_DIR
 
 
-def _move_state_path(old_rk: int | str) -> str:
-    return os.path.join(_move_state_dir(), f'{int(old_rk)}.json')
+def _move_state_path(old_rk: int | str, old_filepath: str) -> str:
+    """The state file of the item OLD_RK for its file OLD_FILEPATH: each file of
+    an item can become an item of its own, and has its own."""
+    import hashlib
+    return os.path.join(_move_state_dir(), f'{int(old_rk)}-{hashlib.sha256(old_filepath.encode()).hexdigest()[:8]}.json')
 
 
 def _move_state_write(state: dict[str, Any]) -> str:
     """Atomic write — tmp then rename so a kill mid-flight never corrupts."""
     import json as _json
-    p = _move_state_path(state['old_rk'])
+    p = _move_state_path(state['old_rk'], state.get('old_filepath') or '')
     tmp = p + '.tmp'
     with open(tmp, 'w') as f:
         _json.dump(state, f, indent=2, default=str)
@@ -42923,19 +42928,18 @@ def _state_before_move(obj: ScopeRecord, old_library: str, old_filepath: str, de
     }
 
 
-def _keep_what_plex_knows(owners: Iterable[str], old_path: str, new_path: str,
+def _keep_what_plex_knows(items: Iterable[ScopeRecord], old_path: str, new_path: str,
                           known_of: Callable[[ScopeRecord], dict[str, Any]]) -> list[str]:
-    """Write a state file for each of OWNERS, the cache keys of the items of the
+    """Write a state file for each of ITEMS, those in the cache of the
     file OLD_PATH that is about to become NEW_PATH in its library: KNOWN_OF(item)
     is what Plex knows of it.  Returns them, for _give_back_moved_states(), or
     to be removed when the file does not move after all."""
-    known = {key: known_of(PLEX_Media.OBJ_BY_ID[key]) for key in owners}
+    known = [(obj, known_of(obj)) for obj in items]
     nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
-    watched_most = max(known.values(), default=nothing, key=lambda snapshot: tuple(
+    watched_most = max((snapshot for _obj, snapshot in known), default=nothing, key=lambda snapshot: tuple(
         int(snapshot.get(name) or 0) for name in ('viewCount', 'viewOffset', 'lastViewedAt')))
     state_files: list[str] = []
-    for key, snapshot in known.items():     # each episode of a double file gets the file's
-        obj = PLEX_Media.OBJ_BY_ID[key]
+    for obj, snapshot in known:             # each episode of a double file gets the file's
         library = obj.get('library', '')
         snapshot.update({name: watched_most.get(name) for name in ('viewCount', 'viewOffset', 'lastViewedAt')})
         state = _state_before_move(obj, library, old_path, library, snapshot)
@@ -42949,47 +42953,55 @@ def _keep_what_plex_knows(owners: Iterable[str], old_path: str, new_path: str,
 class MovesThatKeepStates:
     """The moves of one --sort-new run: a file that Plex lists becomes a new item
     where it goes, and what was watched of it is kept until the scan has found
-    it there -- _give_back_moved_states() gives it back."""
+    it there -- _give_back_moved_states() gives it back.
+
+    Plex can list files of different episodes as one item: each that moves gets
+    what was watched of that item."""
 
     def __init__(self) -> None:
         self._playlists: dict[int, list[str]] | None = None     # read with the first file that needs it
         self._states_at: dict[str, list[str]] = {}  # a file moved in this run -> its state files
-        self._left: set[str] = set()                # the other files of the items that lost one in this run
+        # a file still in its place -> the items, by cache key, that another file's move took out of the cache
+        self._dropped_items_of: dict[str, dict[str, ScopeRecord]] = {}
+        self._known: dict[str, dict[str, Any]] = {}     # the id of an item -> what Plex knew of it before its first move
 
     def move(self, old_path: str, new_path: str, carry_out: Callable[[], bool]) -> bool:
         """CARRY_OUT the move of OLD_PATH to NEW_PATH; whether it moved.
 
-        A moved file takes its items out of the cache, and with them what was
-        watched of another file of theirs: that one is left to the next run.
         Without Plex a file that it lists is not moved: the run ends there."""
-        if old_path in self._left:
-            print(f"  ⚠ {os.path.basename(old_path)} stays for the next run: another file of its episode moved in this one")
-            return False
         state_files = self._states_at.get(old_path)
-        owners: list[str] = []
-        if state_files is None:
-            owners = [key for key in PLEX_Media.OBJ_BY_FILEPATH.get(old_path) or [] if key in PLEX_Media.OBJ_BY_ID]
-            state_files = self._keep(owners, old_path, new_path) if owners else []
+        in_cache: dict[str, ScopeRecord] = {}
+        if first_move := state_files is None:
+            in_cache = {key: PLEX_Media.OBJ_BY_ID[key] for key in PLEX_Media.OBJ_BY_FILEPATH.get(old_path) or []
+                        if key in PLEX_Media.OBJ_BY_ID}
+            items = {**self._dropped_items_of.get(old_path, {}), **in_cache}
+            state_files = self._keep(items.values(), old_path, new_path) if items else []
         if not carry_out():
-            for state_file in state_files if owners else ():
+            for state_file in state_files if first_move else ():
                 os.remove(state_file)
             return False
         self._states_at.pop(old_path, None)
         self._states_at[new_path] = state_files
-        for state_file in state_files if not owners else ():       # moved before in this run: it is elsewhere now
+        for state_file in state_files if not first_move else ():       # it is elsewhere now
             if state := _move_state_read(state_file):
                 state['new_filepath'] = new_path
                 _move_state_write(state)
-        for key in owners:
-            self._left.update(set(_get_all_filepaths(PLEX_Media.OBJ_BY_ID[key])) - {old_path})
+        for key, item in in_cache.items():
+            for path in set(_get_all_filepaths(item)) - {old_path}:
+                self._dropped_items_of.setdefault(path, {})[key] = item
             PLEX_Media._drop_from_cache(key)
         return True
 
-    def _keep(self, owners: list[str], old_path: str, new_path: str) -> list[str]:
+    def _keep(self, items: Iterable[ScopeRecord], old_path: str, new_path: str) -> list[str]:
         plex = ensure_plex_api(required=True)
         playlists = self._playlists = _build_playlist_membership_map(plex) if self._playlists is None else self._playlists
-        return _keep_what_plex_knows(owners, old_path, new_path,
-                                     lambda obj: _snapshot_plex_item_state(plex, obj, playlists))
+
+        def known_of(item: ScopeRecord) -> dict[str, Any]:
+            item_id = str(item.get('id'))
+            if item_id not in self._known:
+                self._known[item_id] = _snapshot_plex_item_state(plex, item, playlists)
+            return dict(self._known[item_id])
+        return _keep_what_plex_knows(items, old_path, new_path, known_of)
 
 
 def _state_in_words(snapshot: Mapping[str, Any]) -> str:
@@ -51044,13 +51056,13 @@ def main():
     GLOBAL_CMD_PARSER.add_argument('--mismatched', metavar='SCOPE', nargs='*', default=None, dest='mismatched', help="List Plex mismatches: title vs directory + multi-version Plex grouping. Use --help mismatched for details.")
     GLOBAL_CMD_PARSER.add_argument('--junk', metavar='SCOPE', nargs='*', default=None, dest='junk', help="Pure disk-walk clutter detection in scope (recursive by default; --no-recursive for depth-1). Add --resolve to trash matches. Use --help junk for details.")
     GLOBAL_CMD_PARSER.add_argument('--recursive', action=argparse.BooleanOptionalAction, default=None, dest='recursive', help="(--junk) Toggle recursion: default recursive; use --no-recursive for depth-1.")
-    GLOBAL_CMD_PARSER.add_argument('--orphaned', metavar='SCOPE', nargs='*', default=None, dest='orphaned', help="Detect orphans across library roots: --files (sidecars whose video sibling is gone), --dirs (empty directories), --my-plex (~/.my-plex/state-preservation/<rk>.json with a vanished rk). Default (no sub-flag) = all three. Add --resolve to trash/rmdir; loops until idle.")
+    GLOBAL_CMD_PARSER.add_argument('--orphaned', metavar='SCOPE', nargs='*', default=None, dest='orphaned', help="Detect orphans across library roots: --files (sidecars whose video sibling is gone), --dirs (empty directories), --my-plex (~/.my-plex/state-preservation/<rk>-*.json with a vanished rk). Default (no sub-flag) = all three. Add --resolve to trash/rmdir; loops until idle.")
     GLOBAL_CMD_PARSER.add_argument('--naming', metavar='SCOPE', nargs='*', default=None, dest='naming', help="Template-driven canonical renames from the NAMING_RULES CONF dict (per-type templates of cache-field variables + sed-style transforms; markers and user labels preserved). Preview by default; add --resolve to apply; --naming --revert rolls back via the sidecar's naming_original. Use --help naming for details.")
     GLOBAL_CMD_PARSER.add_argument('--rename-list', metavar='FILE', default=None, dest='rename_list', help="(--naming) take the old and new names from FILE, tab-separated with the columns old, new, why, instead of NAMING_RULES.")
     GLOBAL_CMD_PARSER.add_argument('--revert', action='store_true', default=False, dest='naming_revert_flag', help="(--naming) roll back applied renames using the naming_original entries recorded in disk_map.json.")
     GLOBAL_CMD_PARSER.add_argument('--files', action='store_true', default=False, dest='orphaned_files_flag', help="(--orphaned) restrict to orphan files (non-video files with no matching video sibling).")
     GLOBAL_CMD_PARSER.add_argument('--dirs', action='store_true', default=False, dest='orphaned_dirs_flag', help="(--orphaned) restrict to empty directories.")
-    GLOBAL_CMD_PARSER.add_argument('--my-plex', action='store_true', default=False, dest='orphaned_my_plex_flag', help="(--orphaned) restrict to stale my-plex sidecars (~/.my-plex/state-preservation/<rk>.json with vanished rk).")
+    GLOBAL_CMD_PARSER.add_argument('--my-plex', action='store_true', default=False, dest='orphaned_my_plex_flag', help="(--orphaned) restrict to stale my-plex sidecars (~/.my-plex/state-preservation/<rk>-*.json with vanished rk).")
     GLOBAL_CMD_PARSER.add_argument('--multi-movie-folder', metavar='SCOPE', nargs='*', default=None, help="List wrappers shared by >=2 distinct Movies (Plex expects one Movie per folder). Use --help multi-movie-folder for details.")
     GLOBAL_CMD_PARSER.add_argument('--misplaced', '--wrong-library', metavar='SCOPE', nargs='*', default=None, dest='misplaced', help="List items whose content type does not fit their library (Series-of-Movies, Movie-with-SxxEyy). Use --help misplaced for details.")
     GLOBAL_CMD_PARSER.add_argument('--uncollected', metavar='SCOPE', nargs='*', default=None, dest='uncollected', help="List Movies belonging to a TMDB collection that aren't grouped under a matching Plex Collection. Add --resolve [--auto] [--try] to create/extend the Plex Collection. Use --help uncollected for details.")

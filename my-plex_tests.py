@@ -15876,7 +15876,7 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
             for kind, rk in (('Episode', 14), ('Episode', 15), ('Movie', 14))}
         # its type, what the cache knows, who gets the state, what stays pending
         for kind, index, restored_on, left in (
-                ('Episode', {other: ['Episode:14']}, [], ['99.json']),
+                ('Episode', {other: ['Episode:14']}, [], [os.path.basename(self.m._move_state_path(99, ''))]),
                 ('Episode', {other: ['Episode:14'], moved: ['Episode:15']}, [15], []),
                 ('Movie', {other: ['Movie:14']}, [14], [])):
             with self.subTest(kind=kind, index=index), tempfile.TemporaryDirectory() as state_dir:
@@ -16629,6 +16629,25 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         finally:
             if saved is not None:
                 m.CACHE = saved
+
+    def test_orphaned_names_only_the_state_files_whose_item_is_gone(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as root:
+            state_dir = os.path.join(root, 'state')
+            library = os.path.join(root, 'library1')
+            os.mkdir(state_dir)
+            os.mkdir(library)
+            for state_file in ('12-0a1b2c3d.json', '99-0a1b2c3d.json'):
+                with open(os.path.join(state_dir, state_file), 'w', encoding='utf-8') as stream:
+                    stream.write('{}')
+            said = io.StringIO()
+            with mock.patch.multiple(self.m, _MOVE_STATE_DIR=state_dir,
+                                     CACHE={'library_stats': {'locations': {'library1': [library]}}}), \
+                    mock.patch.object(self.m.PLEX_Media, 'OBJ_BY_ID', {'Episode:12': {'id': 12}}), \
+                    contextlib.redirect_stdout(said):
+                self.m.PLEX_Media._list_orphaned(do_files=False, do_dirs=False)
+        self.assertIn('99-0a1b2c3d.json   (rk 99 not in cache)', said.getvalue())
+        self.assertNotIn('12-0a1b2c3d.json', said.getvalue())
 
     def test_orphaned_argparse_wiring(self):
         """Step 4b: --orphaned + --files/--dirs/--my-plex sub-flags must
@@ -18553,6 +18572,24 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                 (new, states), = self._found().values()
                 self.assertEqual((new[:6], states), ('S26E12', [state]), said)
 
+    def test_new_recordings_that_plex_lists_as_one_item_are_all_sorted_in_one_run(self):
+        """Six recordings of six specials were one item in Plex: one moved, and the other five each printed 'stays for
+        the next run' and ERROR 00215, 'failed to move', so the nightly run ended with 1 every night."""
+        numbers = {'26.10.29': 746, '26.11.05': 747, '26.11.12': 748, '26.11.19': 749, '26.11.26': 750, '26.12.10': 751}
+        names = {f'Show__Topic_{number}_{day}_20-15_ard_45_TVOON.mkv': (day, number) for day, number in numbers.items()}
+        for state in (self.TWICE, self.HALF, self.NEVER):
+            with self.subTest(state=state):
+                self.setUp()
+                self.plex_number = {name: (0, 45) for name in names}
+                self._have({(26, 1): '2025-01-01', **{(0, number): f"20{day.replace('.', '-')}" for day, number in names.values()}},
+                           {name: state for name in names}, folder=',new')
+                self.assertEqual(len(self.item_at), 1)
+                said = self._run(lambda: self._sort_new(redo=False))
+                self.assertEqual({name: (new.split(' ')[0], states) for name, (new, states) in self._found().items()},
+                                 {name: (f'S00E{number}', [state]) for name, (_day, number) in names.items()}, said)
+                self.assertNotIn('ERROR', said)
+                self.assertNotIn('next run', said)
+
     def test_a_file_that_can_not_be_moved_leaves_no_state_behind(self):
         name = 'S26E10 - 2025-01-10 a.mkv'
         self._have(self.SHIFTED, {name: self.TWICE})
@@ -20464,7 +20501,7 @@ class TestFilepathIndexReaders(unittest.TestCase):
         dest = os.path.join(root, 'Show', 's01', 'Show.e01.mkv')
         self.assertTrue(os.path.exists(dest), os.listdir(root))
         self.assertEqual((media.OBJ_BY_ID.get('Episode:12'), media.OBJ_BY_FILEPATH), (None, {}))
-        with open(os.path.join(states, '12.json'), encoding='utf-8') as f:
+        with open(os.path.join(states, *os.listdir(states)), encoding='utf-8') as f:
             state = json.load(f)
         self.assertEqual((state['status'], state['new_filepath'], state['snapshot']['viewCount']), ('moved', dest, 2))
 
