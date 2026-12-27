@@ -6457,7 +6457,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("    '{{S0XE0X}} {{TITLE}}'            → 'S04E01 Rise.mkv'")
             print("    '{{SERIES}} {{S0XE0X}} {{TITLE}}' → 'Castle S04E01 Rise.mkv'")
             print()
-            print("  Sibling files (.srt, .nfo, etc.) are renamed automatically.")
+            print("  Sibling files (.srt, .nfo, etc.) are renamed automatically.  A file whose")
+            print("  folder cannot be listed keeps its name and counts as an error.")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -11965,9 +11966,14 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
 
         elif operation == 'LIST_DIR':
             # List all files in directory recursively
+            def _folder_itself(error: OSError) -> None:
+                # os.walk skips what it cannot read: right for a folder below,
+                # but FILEPATH itself unread is not FILEPATH empty.
+                if error.filename == filepath:
+                    raise error
             try:
                 files: list[str] = []
-                for root, _dirs, filenames in os.walk(filepath):
+                for root, _dirs, filenames in os.walk(filepath, onerror=_folder_itself):
                     for filename in filenames:
                         files.append(os.path.join(root, filename))
                 if kwargs.get('skip_empty', False):
@@ -13081,9 +13087,32 @@ def siblings_that_follow(old_path: str, new_path: str, listing: list[str]) -> li
     return named_exactly + named_without_markers
 
 
-def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None = None,
+def files_beside(old_path: str, new_path: str, remote_host: str | None = None) -> list[str] | None:
+    """The files in OLD_PATH's folder, for siblings_that_follow(): asked BEFORE
+    the media file OLD_PATH is renamed or moved to NEW_PATH.  [] unasked when
+    only its extension changes: no sibling follows that.  Named by OLD_PATH's
+    folder, though the disk may have it under another of its ALTERNATIVE_ROOTPATHS.
+
+    None when the folder cannot be listed, said on stderr: the caller then leaves
+    OLD_PATH as it is and counts it as failed.  Renamed without its siblings, it
+    has its right name, and no later run would take them along.
+    """
+    if os.path.splitext(old_path)[0] == os.path.splitext(new_path)[0]:
+        return []
+    folder = os.path.dirname(old_path)
+    ok, listing = my_plex_file_operation('LIST_DIR', folder, remote_host, maxdepth=1)
+    if not ok:
+        print(f"ERROR: not renamed, as its folder cannot be listed for its .srt, .nfo, ... (-V: why): {old_path}",
+              file=sys.stderr)
+        return None
+    names_of_folder: list[str] = get_alternative_paths(folder, including_path=True)
+    return [os.path.join(folder, os.path.basename(f)) for f in cast(list[str], listing or [])
+            if os.path.dirname(f) in names_of_folder]
+
+
+def rename_file_siblings(old_path: str, new_path: str, beside: list[str], remote_host: str | None = None,
                          dry_run: bool = False, log_prefix: str = '') -> tuple[int, int]:
-    """Rename the sibling files of a renamed media file, those that
+    """Rename the sibling files of a renamed media file, those of BESIDE that
     siblings_that_follow() names.
 
     A sibling whose new name another file has keeps its own, an error: 'X.srt'
@@ -13092,6 +13121,7 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     Args:
         old_path:    Full path to the original file (already renamed on disk)
         new_path:    Full path to the renamed file
+        beside:      What files_beside() found before the rename
         remote_host: SSH host for remote operations, or None for local
         dry_run:     If True, only print what would be done
         log_prefix:  Prefix to prepend to log lines (e.g. 'lib3|Movie:11411| ')
@@ -13099,16 +13129,11 @@ def rename_file_siblings(old_path: str, new_path: str, remote_host: str | None =
     Returns:
         tuple: (renamed_count, error_count)
     """
-    if os.path.splitext(old_path)[0] == os.path.splitext(new_path)[0]:
-        return (0, 0)
     current_dir = os.path.dirname(old_path)
-    ok, listing = my_plex_file_operation('LIST_DIR', current_dir, remote_host, maxdepth=1)
-    if not ok or not listing:
-        return (0, 0)
-    names_taken = {os.path.basename(f) for f in listing}
+    names_taken = {os.path.basename(f) for f in beside}
     renamed = 0
     errors = 0
-    for sib, sib_new_basename in siblings_that_follow(old_path, new_path, listing):
+    for sib, sib_new_basename in siblings_that_follow(old_path, new_path, beside):
         if sib_new_basename in names_taken:
             errors += 1
             print(f"{log_prefix}ERROR renaming sibling: {sib} -- there is a {sib_new_basename} already", file=sys.stderr)
@@ -31500,12 +31525,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def _move_planned(old_path: str, new_path: str) -> bool:
         """Move the file OLD_PATH to NEW_PATH in another folder, with its
         siblings.  False, and nothing moved, when the disk refuses."""
-        old_dir, new_dir = os.path.dirname(old_path), os.path.dirname(new_path)
-        if not (_make_folder(new_dir, PLEX_DB_REMOTE_HOST)
+        new_dir = os.path.dirname(new_path)
+        beside = files_beside(old_path, new_path, PLEX_DB_REMOTE_HOST)
+        if beside is None or not (
+                _make_folder(new_dir, PLEX_DB_REMOTE_HOST)
                 and my_plex_file_operation('MOVE', old_path, PLEX_DB_REMOTE_HOST, dest_path=new_path)[0]):
             return False
-        listed, files = my_plex_file_operation('LIST_DIR', old_dir, PLEX_DB_REMOTE_HOST, maxdepth=1)
-        beside = [f for f in files if os.path.dirname(f) == old_dir] if listed and files else []
         for sibling, new_name in siblings_that_follow(old_path, new_path, beside):
             _move_along(sibling, os.path.join(new_dir, new_name), PLEX_DB_REMOTE_HOST)
         return True
@@ -31531,8 +31556,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         state_files = [] if same_item else _keep_what_plex_knows(owners, old_path, new_path, known_of)
         # Never clobber: the plan checked the cache, the rename checks the
         # disk -- where a change of case only finds the file itself.
+        beside: list[str] | None = []
         if os.path.dirname(old_path) == os.path.dirname(new_path):
-            ok, _ = rename_file(old_path, os.path.basename(new_path), remote_host=PLEX_DB_REMOTE_HOST)
+            if not is_dir:
+                beside = files_beside(old_path, new_path, PLEX_DB_REMOTE_HOST)
+            ok = beside is not None and rename_file(old_path, os.path.basename(new_path),
+                                                    remote_host=PLEX_DB_REMOTE_HOST)[0]
         else:
             ok = PLEX_Media._move_planned(old_path, new_path)
         if not ok:
@@ -31552,8 +31581,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 else:
                     PLEX_Media._drop_from_cache(owner_key)
             PLEX_Media.OBJ_BY_FILEPATH.pop(old_path, None)
-            if os.path.dirname(old_path) == os.path.dirname(new_path):
-                rename_file_siblings(old_path, new_path,
+            if beside:
+                rename_file_siblings(old_path, new_path, beside,
                                      remote_host=PLEX_DB_REMOTE_HOST,
                                      log_prefix='    ')
 
@@ -31601,7 +31630,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def _rename_episode_files(plan: Sequence[Mapping[str, str]], command: str, log_name: str,
                               dry_run: bool) -> tuple[int, int]:
         """_carry_out() PLAN, _new_episode_name() entries, for COMMAND; a dry run
-        shows them.  Returns how many were, or would be, done, and how many failed.
+        shows them.  Returns how many were, or would be, done, and how many failed
+        or would fail.
 
         A renamed file takes its episodes out of the cache, and with them what was
         watched of another file of theirs: that one is left to the next run."""
@@ -31617,11 +31647,17 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if later := len(plan) - len(now):
                 print(f"  {later} file(s) share their episode with one renamed now: run my-plex {command} again for them")
             return PLEX_Media._carry_out(now, load_disk_map_sidecar(), command, log_name) if now else (0, 0)
+        failed = 0
         for entry in plan:
             old_path, new_path = entry['old_path'], entry['new_path']
+            beside = files_beside(old_path, new_path, PLEX_DB_REMOTE_HOST)
+            if beside is None:
+                failed += 1
+                continue
             print(f"  [DRY-RUN] {os.path.basename(new_path)}  \u2190  {os.path.basename(old_path)}")
-            rename_file_siblings(old_path, new_path, PLEX_DB_REMOTE_HOST, dry_run=True, log_prefix="  [DRY-RUN] ")
-        return len(plan), 0
+            rename_file_siblings(old_path, new_path, beside, PLEX_DB_REMOTE_HOST, dry_run=True,
+                                 log_prefix="  [DRY-RUN] ")
+        return len(plan) - failed, failed
 
     @staticmethod
     def _carry_out(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], command: str, log_name: str,
@@ -38790,12 +38826,17 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
     """Give each path of NEW_NAMES its new name on the Plex server -- one of
     FILE_PATHS, a media file, with its sibling files (.srt, .nfo) -- and save
     the cache with the new paths and labels.  DRY_RUN only prints it.
-    Returns the paths renamed; a rename that failed is warned about."""
+    Returns the paths renamed, or with DRY_RUN those that would be; a rename
+    that failed is said on stderr."""
     pfx = "[DRY-RUN] " if dry_run else ""
     remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
     renamed: set[str] = set()
     for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):    # deepest first: the paths above stay valid
         old_name, new_name = os.path.basename(path), new_names[path]
+        new_path = os.path.join(os.path.dirname(path), new_name)
+        beside = files_beside(path, new_path, remote_host) if path in file_paths else []
+        if beside is None:
+            continue
         if dry_run:
             print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
         elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
@@ -38804,9 +38845,7 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
             print(f"  WARNING: rename failed: {path}", file=sys.stderr)
             continue
         renamed.add(path)
-        new_path = os.path.join(os.path.dirname(path), new_name)
-        if path in file_paths:
-            rename_file_siblings(path, new_path, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
+        rename_file_siblings(path, new_path, beside, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
         if not dry_run:
             _update_cache_child_paths(path, new_path)
     if renamed and not dry_run:
@@ -39823,15 +39862,18 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
             skipped_count += 1
             continue
         new_path = os.path.join(parent, new_name)
+        # Only a file has siblings.
+        beside = [] if is_dir else files_beside(path, new_path, PLEX_DB_REMOTE_HOST)
+        if beside is None:
+            error_count += 1
+            continue
 
         if dry_run:
             print(f"{prefix}Rename: {path} → {new_name}")
             renamed_count += 1
             renames[path] = new_path
-            # Preview sibling renames too (file-scope only — dirs have no siblings).
-            if not is_dir:
-                rename_file_siblings(path, new_path, PLEX_DB_REMOTE_HOST,
-                                     dry_run=True, log_prefix=prefix)
+            rename_file_siblings(path, new_path, beside, PLEX_DB_REMOTE_HOST,
+                                 dry_run=True, log_prefix=prefix)
         else:
             success, _ = rename_file(path, new_name, PLEX_DB_REMOTE_HOST)
             if success:
@@ -39843,7 +39885,7 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
                     _update_cache_child_paths(path, new_path)
                 else:
                     _update_cache_filepath(obj, path, new_path)
-                    rename_file_siblings(path, new_path, PLEX_DB_REMOTE_HOST,
+                    rename_file_siblings(path, new_path, beside, PLEX_DB_REMOTE_HOST,
                                          dry_run=False, log_prefix=prefix)
                 if VRB:
                     print(f"{prefix}Rename: {path} → {new_name}")
@@ -40145,13 +40187,16 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
             skipped += 1
             continue
         new_path = os.path.join(os.path.dirname(path), clean)
+        beside = [] if is_dir else files_beside(path, new_path, PLEX_DB_REMOTE_HOST)
+        if beside is None:
+            errors += 1
+            continue
         if dry_run:
             print(f"  {name}")
             print(f"    → {clean}")
             renamed += 1
-            if not is_dir:
-                rename_file_siblings(path, new_path, PLEX_DB_REMOTE_HOST,
-                                     dry_run=True, log_prefix='    ')
+            rename_file_siblings(path, new_path, beside, PLEX_DB_REMOTE_HOST,
+                                 dry_run=True, log_prefix='    ')
         else:
             success, _ = rename_file(path, clean, PLEX_DB_REMOTE_HOST)
             if success:
@@ -40159,7 +40204,7 @@ def _plex2disk_clean_scope(sidecar: dict[str, dict[str, Any]], paths: set[str],
                 if is_dir:
                     _update_sidecar_child_paths(sidecar, path, new_path)
                 else:
-                    rename_file_siblings(path, new_path, PLEX_DB_REMOTE_HOST,
+                    rename_file_siblings(path, new_path, beside, PLEX_DB_REMOTE_HOST,
                                          dry_run=False, log_prefix='  ')
                 owners = path_owners.get(path, ()) if path_owners else ()
                 _update_cache_after_strip_rename(path, new_path, is_dir, owners)
@@ -42036,13 +42081,13 @@ class _ReencodeRun:
                     if marker in base:
                         continue
                     new_name = f"{base} {marker}{ext}"
-                    ok, _new = rename_file(p, new_name, remote_host=self.host)
-                    if not ok:
+                    new_path = os.path.join(os.path.dirname(p), new_name)
+                    beside = files_beside(p, new_path, self.host)
+                    if beside is None or not rename_file(p, new_name, remote_host=self.host)[0]:
                         notes.append(_reencode_failed("00193", f"could not move the label onto {p} -- "
                                                                f"{folder} keeps it"))
                         return final, notes
-                    new_path = os.path.join(os.path.dirname(p), new_name)
-                    rename_file_siblings(p, new_path, remote_host=self.host)
+                    rename_file_siblings(p, new_path, beside, remote_host=self.host)
                     for k in PLEX_Media.OBJ_BY_FILEPATH.pop(p, []):
                         obj = media_record(k)
                         if obj is not None:
@@ -42139,13 +42184,13 @@ class _ReencodeRun:
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
-        renamed, _new = rename_file(done, os.path.basename(final), remote_host=host)
-        if not renamed:
+        beside = files_beside(src, final, host)
+        if beside is None or not rename_file(done, os.path.basename(final), remote_host=host)[0]:
             rec['result'] = _reencode_failed("00196", f"could not give {done}, a checked encode, its name"
                                                       f" {os.path.basename(final)}: the next run takes the swap up")
             self.failed.append(rec['result'])
             return
-        rename_file_siblings(src, final, remote_host=host)
+        rename_file_siblings(src, final, beside, remote_host=host)
         for k in PLEX_Media.OBJ_BY_FILEPATH.pop(item.path, []) + (PLEX_Media.OBJ_BY_FILEPATH.pop(src, []) if src != item.path else []):
             obj = media_record(k)
             if obj is not None:

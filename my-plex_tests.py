@@ -50,7 +50,7 @@ from my_plex import (
     update_sidecar_entry, _PLEX_WRITABLE_FIELDS,
     _extract_legacy_vu_marker, _migrate_legacy_vu_sidecar,
     _check_all_children_watched, _update_cache_child_paths, cmd_plex2disk,
-    cmd_disk2plex, rename_file_siblings,
+    cmd_disk2plex, files_beside, rename_file_siblings,
     finalize_disk_plex_map_uniform_fields, _disk_plex_map_promoted_vars,
     _classify_migration_action, _resolve_audio_lang_from_filename,
     parse_ondisk_labels, collect_ondisk_labels_for_obj,
@@ -12794,17 +12794,11 @@ class TestDiskMap(unittest.TestCase):
                    '/fake/dir/Movie.en.srt',
                    '/fake/dir/SomeoneElse.nfo']  # not a sibling
         renamed_calls: list[tuple[str, str]] = []
-        def _fake_op(op: str, path: str, host: str | None = None, **kw: object) -> tuple[bool, list[str] | None]:
-            if op == 'LIST_DIR':
-                return (True, listing)
-            return (True, None)
         def _fake_rename(src: str, new_filename: str, remote_host: str | None = None) -> tuple[bool, str]:
             renamed_calls.append((src, new_filename))
             return (True, os.path.join(os.path.dirname(src), new_filename))
-        main_mod = _main_module()
-        with patch.object(main_mod, 'my_plex_file_operation', _fake_op), \
-             patch.object(main_mod, 'rename_file', _fake_rename):
-            r, e = rename_file_siblings(old_path, new_path, remote_host=None,
+        with patch.object(_main_module(), 'rename_file', _fake_rename):
+            r, e = rename_file_siblings(old_path, new_path, listing, remote_host=None,
                                         dry_run=False)
         self.assertEqual(e, 0)
         self.assertEqual(r, 3)  # .nfo, .srt, .en.srt
@@ -12823,25 +12817,20 @@ class TestDiskMap(unittest.TestCase):
         new_path = '/fake/dir/Movie [en].mkv'
         listing = ['/fake/dir/Movie.mkv', '/fake/dir/Movie.nfo']
         rename_calls: list[tuple[str, str]] = []
-        def _fake_op(op: str, path: str, host: str | None = None, **kw: object) -> tuple[bool, list[str] | None]:
-            return (True, listing) if op == 'LIST_DIR' else (True, None)
         def _fake_rename(src: str, new: str, remote_host: str | None = None) -> tuple[bool, str]:
             rename_calls.append((src, new))
             return (True, src)
-        main_mod = _main_module()
         buf = StringIO()
         import contextlib
-        with patch.object(main_mod, 'my_plex_file_operation', _fake_op), \
-             patch.object(main_mod, 'rename_file', _fake_rename), \
+        with patch.object(_main_module(), 'rename_file', _fake_rename), \
              contextlib.redirect_stdout(buf):
-            r, _e = rename_file_siblings(old_path, new_path, remote_host=None,
+            r, _e = rename_file_siblings(old_path, new_path, listing, remote_host=None,
                                         dry_run=True, log_prefix='PFX| ')
         self.assertEqual(rename_calls, [], "rename_file must not be called in dry_run")
         self.assertEqual(r, 1)
         self.assertIn('PFX| Sibling: Movie.nfo → Movie [en].nfo', buf.getvalue())
 
-    def test_rename_file_siblings_no_change(self):
-        """If old_path == new_path stem, nothing is done (skip listing too)."""
+    def test_files_beside_lists_nothing_when_only_the_extension_changes(self):
         from unittest.mock import patch
         listing_calls: list[str] = []
         def _fake_op(op: str, path: str, host: str | None = None, **kw: object) -> tuple[bool, list[str]]:
@@ -12849,8 +12838,8 @@ class TestDiskMap(unittest.TestCase):
             return (True, [])
         main_mod = _main_module()
         with patch.object(main_mod, 'my_plex_file_operation', _fake_op):
-            r, e = rename_file_siblings('/x/A.mkv', '/x/A.mkv')
-        self.assertEqual((r, e), (0, 0))
+            beside = files_beside('/x/A.avi', '/x/A.mkv')
+        self.assertEqual(beside, [])
         self.assertEqual(listing_calls, [], "no LIST_DIR when stems match")
 
     def test_rename_file_siblings_skips_unrelated(self):
@@ -12863,15 +12852,11 @@ class TestDiskMap(unittest.TestCase):
                    '/fake/Foo bar.mkv',         # different file, not a sibling
                    '/fake/FooFighters.nfo']     # name prefix but no '.' separator
         renamed: list[tuple[str, str]] = []
-        def _fake_op(op: str, path: str, host: str | None = None, **kw: object) -> tuple[bool, list[str] | None]:
-            return (True, listing) if op == 'LIST_DIR' else (True, None)
         def _fake_rename(src: str, new: str, remote_host: str | None = None) -> tuple[bool, str]:
             renamed.append((src, new))
             return (True, src)
-        main_mod = _main_module()
-        with patch.object(main_mod, 'my_plex_file_operation', _fake_op), \
-             patch.object(main_mod, 'rename_file', _fake_rename):
-            r, _e = rename_file_siblings(old_path, new_path)
+        with patch.object(_main_module(), 'rename_file', _fake_rename):
+            r, _e = rename_file_siblings(old_path, new_path, listing)
         self.assertEqual(r, 1)  # only Foo.nfo
         self.assertEqual([os.path.basename(s) for s, _ in renamed], ['Foo.nfo'])
 
@@ -12888,19 +12873,15 @@ class TestDiskMap(unittest.TestCase):
         main_mod = _main_module()
         for old, new, others, followed in cases:
             with self.subTest(old=old):
-                listing = [f'/fake/{n}' for n in (new, *others)]    # OLD is renamed already
+                listing = [f'/fake/{n}' for n in (old, *others)]
                 renamed: list[str] = []
-                def _fake_op(op: str, path: str, host: str | None = None, *, _found: list[str] = listing,
-                             **kw: object) -> tuple[bool, list[str]]:
-                    return (True, _found)
                 def _fake_rename(src: str, new_filename: str, remote_host: str | None = None, *,
                                  _seen: list[str] = renamed) -> tuple[bool, str]:
                     _seen.append(os.path.basename(src))
                     return (True, src)
-                with patch.object(main_mod, 'my_plex_file_operation', _fake_op), \
-                     patch.object(main_mod, 'rename_file', _fake_rename), \
+                with patch.object(main_mod, 'rename_file', _fake_rename), \
                      contextlib.redirect_stdout(io.StringIO()):
-                    result = rename_file_siblings(f'/fake/{old}', f'/fake/{new}')
+                    result = rename_file_siblings(f'/fake/{old}', f'/fake/{new}', listing)
                 self.assertEqual(renamed, followed)
                 self.assertEqual(result, (len(followed), 0))
 
@@ -14490,15 +14471,19 @@ class TestSyncCommands(unittest.TestCase):
         """Run my-plex with ARGV. WATCHED: the keys Plex counts as watched;
         RENAMED: a movie's or an episode's key -> its file's name on disk;
         SIDECAR: a key -> the markers my-plex wrote into its file's or folder's
-        name; CONFIG: more config lines, read last."""
+        name; CONFIG: more config lines, read last.  The library's folders are
+        there, empty, under another root path."""
         with tempfile.TemporaryDirectory() as d:
             conf = _fixture_library(d)
             cache_file, sidecar_file = os.path.join(d, 'cache.pkl'), os.path.join(d, 'disk_map.json')
             with open(conf, 'a') as f:
                 f.write(f"DISK_PLEX_MAP = {{'WATCHED': {{'scope': {list(scope)!r}, 'values': {self.WATCHED_VU!r}}}}}\n")
-                f.write(f"DISK_MAP_FILE = {sidecar_file!r}\n{config}\n")
+                f.write(f"DISK_MAP_FILE = {sidecar_file!r}\nALTERNATIVE_ROOTPATHS = [('/lib/', {d + '/lib/'!r})]\n")
+                f.write(f"{config}\n")
             with open(cache_file, 'rb') as f:
                 cache = pickle.load(f)
+            for path in cache['obj_by_filepath']:
+                os.makedirs(d + os.path.dirname(path), exist_ok=True)
             for key in watched:
                 cache['obj_by_id'][key]['viewCount'] = 1
             for key, name in (renamed or {}).items():
@@ -16208,11 +16193,14 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         ]
         for old, new, before, after in cases:
             with self.subTest(old=old, new=new, before=before), tempfile.TemporaryDirectory() as folder:
-                for name in (new, *before):    # OLD is renamed already
+                for name in (old, *before):
                     with open(os.path.join(folder, name), 'w', encoding='utf-8'):
                         pass
+                old_path, new_path = os.path.join(folder, old), os.path.join(folder, new)
+                beside = self.m.files_beside(old_path, new_path)
+                os.rename(old_path, new_path)
                 with contextlib.redirect_stdout(io.StringIO()):
-                    _renamed, errors = self.m.rename_file_siblings(os.path.join(folder, old), os.path.join(folder, new))
+                    _renamed, errors = self.m.rename_file_siblings(old_path, new_path, beside)
                 self.assertEqual(errors, 0)
                 self.assertEqual(sorted(os.listdir(folder)), sorted([new, *after]))
 
@@ -18815,7 +18803,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         episode = _make_episode(1, 'Pilot', old, 'Series:5', 'Show', 1, 1)
         self._add('Episode:1', episode, old)
         self._add('Episode:9', _make_episode(9, 'Pilot', old, 'Series:6', 'Show', 1, 1, library='lib9'), old)
-        with mock.patch.multiple(mp, rename_file=mock.Mock(return_value=(True, new)), rename_file_siblings=mock.Mock()):
+        with mock.patch.multiple(mp, rename_file=mock.Mock(return_value=(True, new)),
+                                 files_beside=mock.Mock(return_value=[])):
             self.assertEqual(self._renamed(episode, os.path.basename(new), dry_run=False)[0], (1, 0))
         self.assertNotIn(old, self._index())
         self.assertEqual(self._index().get(new), ['Episode:1', 'Episode:9'])
@@ -18832,6 +18821,119 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             entry = mp.PLEX_Media._new_episode_name('Episode:1', episode, new_name, 'RENAME')
             counts = mp.PLEX_Media._rename_episode_files([entry], '--rename', 'renamed_files', dry_run)
         return counts, out.getvalue(), err.getvalue()
+
+    def _no_folder_listed(self) -> 'tuple[Any, list[str]]':
+        """A my_plex_file_operation that lists no folder, as when ssh does not reach
+        the server, but does all else; and the operations it did."""
+        done: list[str] = []
+
+        def _operation(operation: str, path: str, *_args: object, **options: Any) -> tuple[bool, 'str | None']:
+            if operation == 'LIST_DIR':
+                return False, None
+            done.append(operation)
+            return True, os.path.join(os.path.dirname(path), options.get('new_filename', ''))
+        return _operation, done
+
+    def test_an_episode_whose_folder_cannot_be_listed_is_not_renamed_and_counts_as_failed(self):
+        """`--renumber --fix --try` without the server said not one word and '1813
+        renamed': each .srt and .nfo would have stayed behind."""
+        from unittest import mock
+        mp = self.mp
+        old = '/s/Show/Season 1/S01E01.mkv'
+        for new_path in ('/s/Show/Season 1/S01E02.mkv', '/s/Show/Season 2/S02E01.mkv'):
+            for dry_run in (True, False):
+                with self.subTest(new_path=new_path, dry_run=dry_run):
+                    episode = _make_episode(1, 'Pilot', old, 'Series:5', 'Show', 1, 1)
+                    self._index().clear()
+                    self._add('Episode:1', episode, old)
+                    operation, done = self._no_folder_listed()
+                    entry = {'key': 'Episode:1', 'rule': 'RENAME', 'old_path': old, 'new_path': new_path}
+                    with mock.patch.multiple(mp, my_plex_file_operation=operation, VRB=False,
+                                             _same_plex_item=mock.Mock(return_value=True)), \
+                         mock.patch.object(mp.PLEX_Media, '_new_episode_name', return_value=entry):
+                        counts, out, err = self._renamed(episode, os.path.basename(new_path), dry_run)
+                    self.assertEqual(counts, (0, 1), out)
+                    self.assertIn(f'its folder cannot be listed for its .srt, .nfo, ... (-V: why): {old}', err)
+                    self.assertNotIn('[DRY-RUN]', out)
+                    self.assertEqual(done, [], "nothing may move, not even the new folder be made")
+                    self.assertEqual(self._index().get(old), ['Episode:1'])
+
+    def test_a_label_a_marker_and_their_removal_leave_a_file_whose_folder_cannot_be_listed(self):
+        from unittest import mock
+        mp = self.mp
+        old = '/m/library1/A/A [vu].mkv'
+        movie = _make_movie(1, 'A', old)
+        self._add('Movie:1', movie, old)
+        sidecar = {old: {'markers': {'WATCHED': 'vu'}}}
+
+        def _label(dry_run: bool) -> int:
+            return len(mp._rename_for_label({old: 'A [vu] [x].mkv'}, {old}, dry_run))
+
+        def _stripped(_name: str, _entry: object) -> str:
+            return 'A.mkv'
+
+        def _marked(_name: str, _markers: object) -> str:
+            return 'A [de].mkv'
+
+        def _as_it_is(name: str, _entry: object) -> str:
+            return name
+
+        def _strip(dry_run: bool) -> int:
+            renamed, _skipped, errors = mp._plex2disk_clean_scope(sidecar, {old}, _stripped, dry_run)
+            self.assertEqual(errors, 1)
+            return renamed
+
+        def _mark(dry_run: bool) -> int:
+            audio_lang: dict[str, Any] = {'AUDIO_LANG': {'scope': ['file'], 'values': {}}}
+            with mock.patch.object(mp, 'DISK_PLEX_MAP', audio_lang):
+                renamed, _skipped, _warnings, errors, renames = mp._plex2disk_process_scope_dpm(
+                    'file', [(old, 'Movie:1', movie)], {}, dry_run,
+                    apply_fn=_marked, strip_fn=_as_it_is)
+            self.assertEqual((errors, renames), (1, {}))
+            return renamed
+
+        for change in (_label, _strip, _mark):
+            for dry_run in (True, False):
+                with self.subTest(change=change.__name__, dry_run=dry_run):
+                    operation, done = self._no_folder_listed()
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.multiple(mp, my_plex_file_operation=operation, VRB=False), \
+                         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(change(dry_run), 0)
+                    self.assertEqual(err.getvalue().count('its folder cannot be listed'), 1)
+                    self.assertEqual((out.getvalue(), done), ('', []))
+
+    def test_a_sibling_follows_where_the_folder_is_there_under_another_root_path(self):
+        """Listed as `<mount>/A/a.srt`, it was no sibling of `/m/library1/A/a.mkv`,
+        and stayed behind without a word; one in a folder below still does."""
+        from unittest import mock
+        mp = self.mp
+        old, new = '/m/library1/A/a.mkv', '/m/library1/A/a [x].mkv'
+        with tempfile.TemporaryDirectory() as mount:
+            os.makedirs(os.path.join(mount, 'A', 'Subs'))
+            for name in ('a.mkv', 'a.srt', 'Subs/a.srt'):
+                open(os.path.join(mount, 'A', name), 'w').close()
+            with mock.patch.multiple(mp, ALTERNATIVE_ROOTPATHS=[('/m/library1/', mount + '/')],
+                                     PLEX_DB_REMOTE_HOST=None, READ_ONLY_MODE=False,
+                                     update_and_save_cache=mock.Mock(), _update_cache_child_paths=mock.Mock(),
+                                     refresh_ondisk_labels_from_cache=mock.Mock()), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sorted(mp.files_beside(old, new)), ['/m/library1/A/a.mkv', '/m/library1/A/a.srt'])
+                self.assertEqual(mp._rename_for_label({old: 'a [x].mkv'}, {old}, False), {old})
+            self.assertEqual(sorted(os.listdir(os.path.join(mount, 'A'))), ['Subs', 'a [x].mkv', 'a [x].srt'])
+            self.assertEqual(os.listdir(os.path.join(mount, 'A', 'Subs')), ['a.srt'])
+
+    def test_a_local_folder_that_cannot_be_read_is_not_an_empty_one(self):
+        """A folder below it that cannot be read is passed over, as before."""
+        mp = self.mp
+        with tempfile.TemporaryDirectory() as root:
+            closed = os.path.join(root, 'closed')
+            os.mkdir(closed, 0o000)
+            open(os.path.join(root, 'a.mkv'), 'w').close()
+            self.assertEqual(mp.my_plex_file_operation('LIST_DIR', root, None),
+                             (True, [os.path.join(root, 'a.mkv')]))
+            for unread in (closed, os.path.join(root, 'none')):
+                self.assertEqual(mp.my_plex_file_operation('LIST_DIR', unread, None), (False, None))
 
     def test_remuxing_one_item_s_file_leaves_the_other_key_on_the_original(self):
         from unittest import mock
@@ -18903,7 +19005,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              mock.patch.object(mp, '_write_resolve_log', return_value=None), \
              mock.patch.object(mp, 'my_plex_file_operation', return_value=(False, None)), \
              mock.patch.object(mp, 'rename_file', return_value=(True, None)), \
-             mock.patch.object(mp, 'rename_file_siblings'), \
+             mock.patch.object(mp, 'files_beside', return_value=[]), \
              contextlib.redirect_stdout(io.StringIO()):
             applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
         self.assertEqual(applied, 1)
@@ -19925,7 +20027,7 @@ class TestFilepathIndexReaders(unittest.TestCase):
         sidecar = {'/lib/new.mkv': {'naming_original': 'old.mkv'}}
         with self._quiet_saves(), \
              mock.patch.object(self.mp, 'rename_file', return_value=(True, None)), \
-             mock.patch.object(self.mp, 'rename_file_siblings'):
+             mock.patch.object(self.mp, 'files_beside', return_value=[]):
             reverted = media._naming_revert(sidecar, yes=True)
         self.assertEqual(reverted, 1)
         self.assertEqual(media.OBJ_BY_ID['Movie:1']['file'], '/lib/old.mkv')
@@ -22173,7 +22275,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
             return True, None
 
         with mock.patch.object(self.mp, 'rename_file', side_effect=_rename), \
-             mock.patch.object(self.mp, 'rename_file_siblings'), \
+             mock.patch.object(self.mp, 'files_beside', return_value=[]), \
              mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
              mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
@@ -22212,7 +22314,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
              mock.patch.object(self.mp, 'CACHE', {'library_stats': {'locations': {'library1': ['/lib']}}}), \
              mock.patch.object(self.mp, 'load_disk_map_sidecar', return_value=sidecar), \
              mock.patch.object(self.mp, 'rename_file', side_effect=_rename), \
-             mock.patch.object(self.mp, 'rename_file_siblings'), \
+             mock.patch.object(self.mp, 'files_beside', return_value=[]), \
              mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
              mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
