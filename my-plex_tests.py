@@ -1215,6 +1215,30 @@ class TestGlobalListScope(unittest.TestCase):
         self.assertIn('Movie:1', out)
         self.assertIn('Movie:2', out)
 
+    def test_a_second_listing_beside_list_is_refused_by_name(self):
+        """`my-plex --list --list-labels` printed the one line of --list-labels
+        above 5437 lines of items (ada, 2026-12-26): nobody saw it."""
+        conf = _fixture_conf()
+        for args, named in ((('--list', '--list-labels'), ('--list-labels', '--list')),
+                            (('--list-labels', '--list'), ('--list-labels', '--list')),
+                            (('--filter=year>2004', '--list-labels'), ('--list-labels', '--filter=year>2004')),
+                            (('--list-labels', 'year>2004'), ('--list-labels', "'year>2004'")),
+                            (('--list', '--list-label', 'crime'), ('--list-label', '--list')),
+                            (('--list', '--list-libraries'), ('--list-libraries', '--list')),
+                            (('--libraries', '--list'), ('--libraries', '--list'))):
+            with self.subTest(args=args):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *args],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f'{named[0]} cannot be used together with {named[1]}:', r.stderr)
+                self.assertEqual(r.stdout, '')
+
+    def test_a_listing_of_its_own_runs_alone_and_shows_its_help_beside_list(self):
+        """control: only the pair is refused"""
+        self.assertIn('No labels found', self._list('--list-labels'))
+        self.assertIn('library1', self._list('--list-libraries'))
+        self.assertIn('Usage:', self._list('--list', '--list-labels', '--help'))
+
 
 class TestDuplicatesScope(unittest.TestCase):
     """`my-plex Episode:31626 --duplicates` printed all 1449 lines of the
@@ -7041,7 +7065,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00260', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00261', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:

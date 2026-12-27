@@ -8250,6 +8250,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("Personal Media libraries (agent=none) are marked as unsupported")
             print("and excluded from all operations.")
             print()
+            print("It is a listing of its own: beside --list or a filter it is refused.")
+            print()
             print("COLUMNS:")
             print("  LIBRARY-NAME  Library title in Plex.")
             print("  LANG          Plex's primary language for the library (library.language).")
@@ -8283,6 +8285,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("Labels are Plex metadata tags. On-disk labels ([reencode], [vu@...]) are")
             print("also indexed and searchable via label:NAME filter token.")
+            print()
+            print("--list-labels and --list-label are listings of their own: beside --list or")
+            print("a filter they are refused. To filter a list by a label: --list label:NAME")
             print()
             print("EXAMPLES:")
             print()
@@ -51261,6 +51266,16 @@ def main():
                          f"other command: {' '.join(beside)}")
         cmd_intro_credits_detection(args.intro_credits_detection, args.dry_run)    # exits, always
 
+    # A listing with a table of its own beside --list -- or beside a word, which is
+    # a --list filter -- printed both: its table stood above thousands of items, unseen.
+    if args.help is None:
+        own = [a for a in given_args if a.split('=')[0] in ('--list-labels', '--list-label', '--list-libraries', '--libraries')]
+        items = [a for a in given_args if a.split('=')[0] in ('--list', '--filter')] + [f"'{w}'" for w, _ in _ARGV_REWRITTEN]
+        if own and items:
+            err("00260", f"{own[0]} cannot be used together with {' '.join(items)}: each is a listing of its own, "
+                         "and one run prints one: run them one after the other.\n"
+                         "The items of one label or library: my-plex --list label:NAME, my-plex LIBRARY --list")
+
     init(args)
 
     # --scan: determine which libraries to scan BEFORE init_plex triggers update_cache()
@@ -51491,7 +51506,7 @@ def main():
         try:
             _request_text = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8')
         except UnicodeDecodeError as e:
-            err("00260", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
+            err("00261", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
         cmd_get_episode_infos(args.get_episode_infos, _request_text)
         sys.exit(0)
 
@@ -51592,7 +51607,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00261",
+    err("00262",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -51607,7 +51622,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00262",
+    err("00263",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"
@@ -51621,7 +51636,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
 def _fail_remote_file_check(remote_host: str, filepath: str, reason: str) -> NoReturn:
     """Stop --rm when checking FILEPATH on REMOTE_HOST fails without a clear server answer."""
     host_label = remote_host or '<PLEX_DB_REMOTE_HOST unset>'
-    err("00263",
+    err("00264",
         f"cannot reach Plex server '{host_label}' to check {filepath}: {reason}\n"
         "Nothing was trashed and the cache was left unchanged.\n"
         "Possible reasons:\n"
