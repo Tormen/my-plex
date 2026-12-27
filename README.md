@@ -233,9 +233,11 @@ alike, is neither listed nor labelled.
   `.srt` / `.nfo` follow. An original that cannot be removed stays, labelled,
   and its encode is trashed. In that order, a power cut at any point leaves
   the original or the checked encode, never neither: the next run trashes a
-  DONE file whose original is still there (and encodes it again), and finishes
-  the swap of one whose original is gone. A name already taken by another file
-  stops that file before it is encoded. A labelled folder loses its label at
+  DONE file whose original is still there (labelled, it is encoded again), and
+  finishes the swap of one whose original is gone. It looks for DONE files on
+  the disk, in all libraries: the cache may no longer name a film whose
+  original is gone, or name it without the label. A name already taken by
+  another file stops that file before it is encoded. A labelled folder loses its label at
   the first file done under it, and the files under it not encoded yet carry
   the label instead -- so a series cut off by the window is taken up where it
   stopped.
@@ -253,11 +255,11 @@ is 18:30 Monday to Friday) for `REENCODE_DURATION` (`6h`). A file started
 inside the window runs on to its end, whatever the clock; a sleep suspends
 it and it goes on at the wake. A power cut ends it with no warning -- on a
 machine whose plug cuts the power at night, that is how a late encode
-normally ends -- and the next run's first step takes up what it left, in the
-folders of the files it encodes, where no process has the file open
-(`lsof`): a half-written `.<name>.reencode.UNFINISHED.mkv` is trashed, a
-checked `.DONE.mkv` is handled as above; the original was never touched, keeps
-its label, and is encoded again from the start. SIGTERM -- a restart, a
+normally ends -- and the next run's first step takes up what it left, where
+no process has the file open (`lsof`): in the folders of the files it encodes
+a half-written `.<name>.reencode.UNFINISHED.mkv` is trashed -- its original
+was never touched, keeps its label, and is encoded again from the start --
+and a checked `.DONE.mkv` is handled as above. SIGTERM -- a restart, a
 `launchctl` stop -- stops the encode: the temp file is trashed, the original
 kept with its label, a record logged (`stopped: SIGTERM`), exit 143. No new file starts while Plex transcodes a
 stream or download -- Plex's own background loudness and intro/credits

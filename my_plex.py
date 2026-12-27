@@ -6276,8 +6276,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  flushed to disk, the original removed for good, DONE given its name; the")
             print("  cache is saved after each.")
             print("  A run first takes up what a cut left (where lsof finds no process): a")
-            print("  half-written TMP is trashed; a DONE file is trashed while its original")
-            print("  is there (encoded again), its swap finished when the original is gone.")
+            print("  half-written TMP in the folders of its files is trashed; a DONE file,")
+            print("  looked for in all libraries, labelled or not, is trashed while its")
+            print("  original is there, its swap finished when the original is gone.")
             print(f"  No new file starts while Plex transcodes a stream or download (Plex's own")
             print(f"  background loudness and intro/credits detection jobs are ignored): it looks")
             print(f"  again every {REENCODE_PLEX_WAIT_S // 60} minutes, naming the PID and what it transcodes.")
@@ -41394,10 +41395,13 @@ def _remux_one_file(cache_key: str, obj: MediaRecord, version: str, classificati
 # preset's suffix: any other ending would gain one.
 REENCODE_TEMP_SUFFIX = '.reencode.UNFINISHED.mkv'
 # The encode once it passed the check, before the swap: the swap renames it to
-# this first, then trashes the original, then gives it its name -- so a power
+# this first, then removes the original, then gives it its name -- so a power
 # cut at any point leaves the original or the checked encode, and the next run
-# tells which (repair_reencode_leftovers).
+# tells which (_ReencodeRun.repair).
 REENCODE_DONE_SUFFIX = '.reencode.DONE.mkv'
+# How long the search of all libraries for DONE files may take, in seconds
+# (8 libraries on external disks, nothing in memory yet: 18 s).
+REENCODE_SEARCH_TIMEOUT_S = 600.0
 # How close the encode's duration must be to the original's, in seconds.
 REENCODE_DURATION_TOLERANCE_S = 2.0
 # How long to wait before looking again while Plex transcodes, in seconds.
@@ -42248,9 +42252,42 @@ class _ReencodeRun:
             folder = os.path.dirname(folder)
         return final, notes
 
+    def cut_swap_folders(self) -> set[str]:
+        """The folders of the libraries, as the server has them, that hold a
+        DONE file.  Searched on the disk: once its original is removed, the
+        cache may know nothing of that film, or know it without a label."""
+        roots = sorted(_library_roots())
+        if not roots:
+            return set()
+        print(f"    > looking for swaps a cut stopped in {len(roots)} library folder(s)", flush=True)
+        r = run_tool_on_PLEX_server('find', ['-H', *roots, '-type', 'f', '-name', f'.*{REENCODE_DONE_SUFFIX}'],
+                                    remote_host=self.host, timeout=REENCODE_SEARCH_TIMEOUT_S)
+        if r is None or r.returncode != 0:
+            why = str(r.stderr).strip().split('\n')[0] if r else 'no answer'
+            print(f"WARNING: not every library was searched for swaps a cut stopped"
+                  f"{f' [find: rc {r.returncode}]' if r else ''}: {why}", file=sys.stderr)
+        return {os.path.dirname(os.path.normpath(f)) for f in str(r.stdout).split('\n') if f} if r else set()
+
+    def item_of_cut_swap(self, folder: str, stem: str) -> ReencodeItem:
+        """What the DONE file of STEM in FOLDER was encoded from: its item in
+        the plan (taken out of it), else the video file the cache still has
+        under that name, else one the cache no longer knows."""
+        def is_it(path: str) -> bool:
+            name, ext = os.path.splitext(os.path.basename(path))
+            return os.path.dirname(path) == folder and name == stem and ext.lower() in VIDEO_EXTENSIONS
+        planned = next((i for i in self.todo if is_it(i.path)), None)
+        if planned is not None:
+            self.todo.remove(planned)
+            return planned
+        cached = next((p for p in PLEX_Media.OBJ_BY_FILEPATH if is_it(p)), None)
+        if cached is None:
+            return ReencodeItem('', os.path.join(folder, stem + '.mkv'), '', 0.0, 0)
+        return _reencode_item(next((k for k in PLEX_Media.OBJ_BY_FILEPATH[cached] if media_record(k)), ''), cached)
+
     def repair(self, dry_run: bool) -> list[str]:
         """Take up what a run cut off (the plug, a crash) left in the plan's
-        folders, where no process has the file open -- a running encode has:
+        folders, and in every library folder with a DONE file, where no
+        process has the file open -- a running encode has:
           .<name>.reencode.UNFINISHED.mkv  a half-written encode: trashed;
           .<name>.reencode.DONE.mkv        a checked encode whose swap was cut:
               its original still there -- the swap never began: trashed, and
@@ -42259,7 +42296,7 @@ class _ReencodeRun:
         Returns the files trashed or finished (with DRY_RUN: that would be)."""
         host = self.host
         acted: list[str] = []
-        for folder in sorted({os.path.dirname(i.path) for i in self.todo}):
+        for folder in sorted({os.path.dirname(i.path) for i in self.todo} | self.cut_swap_folders()):
             ok, listing = my_plex_file_operation('LIST_DIR', folder, host, maxdepth=1, skip_alternatives=True)
             names = sorted(os.path.basename(f) for f in (cast(list[str], listing or []) if ok else [])
                            if os.path.dirname(f) == folder)
@@ -42283,14 +42320,9 @@ class _ReencodeRun:
                     if dry_run or my_plex_file_operation('TRASH', f, host, skip_alternatives=True)[0]:
                         acted.append(f)
                         print(f">>> {verb or 'trashed'}{' trash' if verb else ''} an encode whose swap never began: {f}"
-                              f"  ({originals[0]} is still there, and is encoded again)")
+                              f"  ({originals[0]} is still there)")
                     continue
-                item = next((i for i in self.todo if os.path.dirname(i.path) == folder
-                             and os.path.splitext(os.path.basename(i.path))[0] == stem), None)
-                if item is None:
-                    item = ReencodeItem('', os.path.join(folder, stem + '.mkv'), '', 0.0, 0)
-                else:
-                    self.todo.remove(item)
+                item = self.item_of_cut_swap(folder, stem)
                 final = os.path.join(folder, reencode_final_name(os.path.basename(item.path)))
                 acted.append(f)
                 if dry_run:
@@ -42350,8 +42382,9 @@ class _ReencodeRun:
         if library:
             _note_moved(self.folders, library, src, final)
         before = item.size or 0
-        self.before += before
-        self.after += size
+        if before:                      # unknown for a cut swap the cache forgot
+            self.before += before
+            self.after += size
         if took:
             _record_reencode_speed(media_s, took)
         rec.update({'result': 'encoded', 'final': final, 'size_before': before, 'size_after': size})
@@ -42535,7 +42568,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
     print(f">>> {len(items)} {what} -- {window_txt}, {run.estimate(sum(i.media_s for i in items))}")
     run.repair(dry_run)
     items = list(run.todo)
-    if not items:
+    if not items and not run.records:
         sys.exit(0)
     if dry_run:
         speed = reencode_speed()
@@ -42545,16 +42578,17 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
                   f"{_hm(i.media_s) if i.media_s else '?'}{est})")
         print(f">>> --try: nothing encoded")
         sys.exit(0)
-    if not yes and not prompt_yes_no(f"Encode {len(items)} file(s) now, each replacing its original for good?"):
+    _REENCODE_STOP = 0
+    if items and (yes or prompt_yes_no(f"Encode {len(items)} file(s) now, each replacing its original for good?")):
+        previous = {s: signal.signal(s, _reencode_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            run.encode_plan()
+        finally:
+            for s, h in previous.items():
+                signal.signal(s, h)
+    elif not run.records:
         print(">>> nothing encoded")
         sys.exit(0)
-    _REENCODE_STOP = 0
-    previous = {s: signal.signal(s, _reencode_signal) for s in (signal.SIGTERM, signal.SIGINT)}
-    try:
-        run.encode_plan()
-    finally:
-        for s, h in previous.items():
-            signal.signal(s, h)
     if run.done:
         _rescan_folders(run.folders)
     if run.failed and scheduled:
@@ -42564,7 +42598,8 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
         'window_end': window_end.isoformat(timespec='seconds') if window_end else None,
         'stopped': signal.Signals(_REENCODE_STOP).name if _REENCODE_STOP else None,
         'records': run.records, 'left': [i.path for i in run.todo]})
-    parts = [f"{len(run.done)} encoded ({format_filesize(run.before)} -> {format_filesize(run.after)})"] if run.done else []
+    sizes = f" ({format_filesize(run.before)} -> {format_filesize(run.after)})" if run.before else ""
+    parts = [f"{len(run.done)} encoded{sizes}"] if run.done else []
     if run.failed:
         parts.append(f"{len(run.failed)} FAILED")
     if run.todo:

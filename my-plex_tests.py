@@ -29401,6 +29401,77 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertTrue(self.saved_cache, "the cache was not saved")
         self.assertEqual(self.trashed(), [])
 
+    def forgotten_cut(self, original: str, in_cache: bool) -> str:
+        """The swap cut after ORIGINAL was removed, with nothing labelled in
+        the cache any more: ORIGINAL is known without a label (IN_CACHE: a
+        file named by its path), or not at all.  Returns its folder."""
+        src = self.put(original)
+        stem = os.path.splitext(os.path.basename(src))[0]
+        self.put(os.path.join(os.path.dirname(original), f'.{stem}.reencode.DONE.mkv'),
+                 text='duration=3000 end=3000 encoded\n')
+        self.put(os.path.join(os.path.dirname(original), f'{stem}.srt'), text='subs')
+        if in_cache:
+            self.cache('Movie:21', src)
+        os.remove(src)
+        self.m.CACHE['library_stats']['locations'] = {'lib1': [self.media]}
+        return os.path.dirname(src)
+
+    def test_a_cut_swap_is_finished_with_nothing_labelled_in_the_cache(self):
+        """The cut after the original was removed, and the cache no longer
+        names that file: "0 file(s) labelled" ended the run there, the film
+        hidden under its DONE name for good.  The finished swap is told as
+        every other: to Plex, in the log and in the SUMMARY."""
+        folder = self.forgotten_cut('Lost (2009)/lost [reencode].avi', in_cache=False)
+        scans = self.fake_plex(watches_the_disk=False)
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertIn('0 file(s) labelled', out)
+        self.assertEqual(sorted(os.listdir(folder)), ['lost.mkv', 'lost.srt'], out + errs)
+        self.assertIn('encoded', open(os.path.join(folder, 'lost.mkv')).read())
+        self.assertEqual(self.lines('hb_calls'), [])
+        self.assertEqual(self.trashed(), [])
+        self.assertEqual(len(scans), 1, out + errs)
+        self.assertIn('>>> SUMMARY: 1 encoded', out)
+        self.assertIn('reencode_resolve_', out)
+        code, out, errs = self.resolve()
+        self.assertEqual((code, errs), (0, ''), out)
+        self.assertNotIn('SUMMARY', out, "a second run found something to do")
+
+    def test_a_cut_swap_of_a_file_encoded_by_its_path_leaves_the_cache_right(self):
+        """A file without the label, encoded by its path: the cache still
+        names the .avi that is gone, and must name the .mkv after."""
+        folder = self.forgotten_cut('Path (2010)/path.avi', in_cache=True)
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertEqual(sorted(os.listdir(folder)), ['path.mkv', 'path.srt'], out + errs)
+        self.assertEqual(self.cached_path('Movie:21'), os.path.join(folder, 'path.mkv'))
+
+    def test_try_only_names_the_cut_swap_it_would_finish(self):
+        folder = self.forgotten_cut('Try (2011)/try [reencode].avi', in_cache=False)
+        before = sorted(os.listdir(folder))
+        code, out, errs = self.resolve(dry_run=True)
+        self.assertEqual(code, 0, out + errs)
+        self.assertIn('would finish a swap a cut stopped', out)
+        self.assertEqual(sorted(os.listdir(folder)), before)
+
+    def test_a_cut_swap_that_cannot_be_finished_ends_the_run_with_1(self):
+        """Its name taken by another file: nothing overwritten, and the run
+        says so in its exit status, with nothing else to encode too."""
+        folder = self.forgotten_cut('Taken (2012)/taken [reencode].avi', in_cache=False)
+        self.put('Taken (2012)/taken.mkv', text='another film')
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 1, out + errs)
+        self.assertIn('ERROR 00196', errs)
+        self.assertEqual(open(os.path.join(folder, 'taken.mkv')).read(), 'another film')
+        self.assertIn('.taken [reencode].reencode.DONE.mkv', os.listdir(folder))
+
+    def test_a_library_that_cannot_be_searched_for_cut_swaps_is_said(self):
+        self.m.CACHE['library_stats']['locations'] = {'lib1': [os.path.join(self.d, 'not-mounted')]}
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 0, out + errs)
+        self.assertIn('WARNING', errs)
+        self.assertIn('not-mounted', errs)
+
     def failed_removal(self, original_gone: bool) -> tuple[int, str, str, str]:
         """A swap whose removal of the original reports a failure: nothing
         removed, or (ORIGINAL_GONE) removed all the same -- ssh lost after
