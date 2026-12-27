@@ -720,7 +720,7 @@ if not _AS_ROOT:
 from abc import ABC, abstractmethod
 import argparse
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import contextlib
 import csv
 import errno
@@ -740,6 +740,7 @@ import shlex
 import shutil
 import signal
 import socket
+import statistics
 import tempfile
 import time
 
@@ -6384,7 +6385,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  (a)  No S0xE0x (nor 1x02) in the filename, and the scraped data has the")
             print("       number Plex gave the file")
             print("  (b)  The scraped data has the day in the filename under another number;")
-            print("       it must be complete, and have one episode on that day")
+            print("       it must be complete, and have one episode on that day.  Of two films of")
+            print("       that day it is the one nearest to the hour of the series' other days;")
+            print(f"       one more than {SAME_BROADCAST_MINUTES} minutes from it, a repeat or a special, is left")
+            print("       alone (counted; -V names it)")
             print()
             print("  Any other number stays: the place of a file in its season proves nothing,")
             print("  as an episode before it may be missing.")
@@ -6406,7 +6410,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --renumber --fix     Rename files to correct S0xE0x numbering.")
             print("                       (b) changes the number and nothing else in the name;")
             print(f"                       (a) uses RENUMBER_NAME_PATTERN: '{RENUMBER_NAME_PATTERN}'")
-            print("                       and keeps the name's day and [labels]; the title is")
+            print("                       and keeps the name's day, hour and [labels]; the title is")
             print("                       that of the number the name gets.")
             print("                       The file stays in its folder.  Where the season changes,")
             print("                       --sort-new --redo instead gives the number and moves it.")
@@ -6739,9 +6743,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                   error says why.")
             print()
             print("  --redo           Un-sort first: a file whose S##E## is not the one a complete")
-            print("                   episode list has for the day in its name loses it and goes back")
-            print("                   to the series root, then everything is sorted afresh.  Any other")
-            print("                   number stays, as nothing else says which broadcast it is.")
+            print("                   episode list has for the day in its name (--help renumber) loses")
+            print("                   it and goes back to the series root, then everything is sorted")
+            print("                   afresh.  Any other number stays, as nothing else says which")
+            print("                   broadcast it is.")
             print("                   Needs a SCOPE.  A file whose name another one has in the root")
             print("                   stays where it is, and is named; an empty placeholder left by")
             print("                   'touch' is replaced.")
@@ -6796,8 +6801,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex --rename <SCOPE...> [--dry-run]")
             print()
             print("  Rename episode files according to EPISODE_NAME_PATTERN (config).")
-            print("  What a name says of its broadcast stays in it: its S0xE0x, its day and its")
-            print("  [labels] -- a day or label the pattern does not show goes to the end.  Only")
+            print("  What a name says of its broadcast stays in it: its S0xE0x, its day, its hour and")
+            print("  its [labels] -- what of them the pattern does not show goes to the end.  Only")
             print("  a complete episode list that has that very day under another single episode")
             print("  changes the S0xE0x (--help renumber).")
             print("  Only works for Show, Season, and Episode objects — Movie libraries print an error.")
@@ -14734,13 +14739,13 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
                 if series_key not in lists:
                     lists[series_key] = episode_list_of(series_key)
                 listed = lists[series_key]
-                title, original = listed.titles(episode, _episode_to_state(basename, listed.by_day))
+                title, original = listed.titles(episode, _episode_to_state(basename, listed))
                 variables = {**variables, 'TITLE': title, 'ORIGINALTITLE': original, 'ORIGTITLE': original}
             base = render_naming_template(template, variables) if template else clean_stem
             base = apply_naming_transforms(base, rule.get('transforms'))
             base = _naming_sanitize(base)
             if base and listed:
-                base = _with_episode_and_day(os.path.splitext(basename)[0], base, listed.by_day)
+                base = _with_episode_and_day(os.path.splitext(basename)[0], base, listed)
             if not base:
                 entry.update(status='skipped', reason='rendered name is empty')
             else:
@@ -29485,7 +29490,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         var: dict[str, object] = {}   # only handed to fill_placeholders()
         var['S0XE0X'] = ep.get('S0XE0X', '')
         var['TITLE'], var['ORIGINALTITLE'] = listed.titles(
-            ep, _episode_to_state(os.path.basename(ep.get('file') or ''), listed.by_day))
+            ep, _episode_to_state(os.path.basename(ep.get('file') or ''), listed))
         var['SERIES'] = ep.get('series', '') or ''
         var['YEAR'] = str(ep.get('year', '')) if ep.get('year') else ''
 
@@ -29535,7 +29540,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # Sanitize filename: replace unsafe characters
         for ch in ['/', '\\', ':', '*', '?', '"', '<', '>', '|']:
             new_basename = new_basename.replace(ch, '_')
-        new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, listed.by_day))
+        new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, listed))
 
         # Add extension
         new_filename = f"{new_basename}.{ext}" if ext else new_basename
@@ -32114,8 +32119,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         """The episodes whose file name has another number than the series' episode
         list, or none.  The list decides by the day in the name, or, for a name
         without a number, by having the one Plex gave the file.  The place of a
-        file among those of its season says nothing: one may be missing before it."""
+        file among those of its season says nothing: one may be missing before it.
+        A file that is not its day's own broadcast is left alone, and said."""
         lists: dict[str, EpisodeList] = {}
+        not_of_the_list: list[str] = []
         out_of_reach = 0
         for key in dict.fromkeys(obj_keys):
             obj = media_record(key)
@@ -32132,14 +32139,22 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             listed = lists[series_key]
             name = os.path.basename(path)
             stated = _episode_in_name(name)
-            if episode := _another_episode_of_its_day(name, listed.by_day):
+            if episode := _another_episode_of_its_day(name, listed):
                 yield RenumberCandidate(key, obj, stated[1] if stated else None, episode, listed.titles(obj, episode),
                                         f"the episode list has it on {extract_episode_date(name):%Y-%m-%d}")
+                continue
+            if listed.is_another_broadcast(name):
+                own = listed.hours[f"{extract_episode_date(name):%Y-%m-%d}"]
+                not_of_the_list.append(f"{name}: its day's own began at {own // 60:02d}:{own % 60:02d}")
                 continue
             in_plex = (obj.get('S_idx') or 0, obj.get('E_idx') or 0)
             if not stated and in_plex in listed.rows:
                 episode = EpisodeSpan(in_plex[0], in_plex[1], in_plex[1])
                 yield RenumberCandidate(key, obj, None, episode, listed.titles(obj, episode), "no S0xE0x in filename")
+        if not_of_the_list:
+            print(f"  {len(not_of_the_list)} file(s) left alone, a repeat or a special: recorded more than"
+                  f" {SAME_BROADCAST_MINUTES} minutes from their day's own broadcast"
+                  + (''.join(f"\n  > {name}" for name in not_of_the_list) if VRB else " (-V names them)"))
         if out_of_reach:
             print(f"  WARNING: {out_of_reach} series not checked: their disk is not mounted here, and --offline asks"
                   " no server for their episode list.", file=sys.stderr)
@@ -32237,7 +32252,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if candidate.current:
                 new_basename = _with_episode(old_basename, candidate.expected)
             else:
-                new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename, {}))
+                new_basename = _with_labels(old_basename, _with_episode_and_day(old_basename, new_basename,
+                                                                                EpisodeList({}, {})))
             new_filename = f"{new_basename}.{ext}" if ext else new_basename
 
             if entry := PLEX_Media._new_episode_name(key, obj, new_filename, 'RENUMBER'):
@@ -44861,12 +44877,56 @@ def episodes_by_day(guide: Sequence[EpisodeTsvRow]) -> dict[str, EpisodeSpan]:
     return {day: found[0] for day, found in spans.items() if len(found) == 1 and found[0].first == found[0].last}
 
 
+# Films of one series and day that began this near to each other are one
+# broadcast: a channel and its sister an hour later, a start that was moved.
+SAME_BROADCAST_MINUTES: Final = 90
+_HOUR_IN_NAME = re.compile(r'(?:\d\d\.\d\d\.\d\d|\d{4}-\d\d-\d\d)_([01]\d|2[0-3])-([0-5]\d)(?!\d)'
+                           r'|\[([01]\d|2[0-3])h([0-5]\d)\]')
+
+
+def _day_and_minute(name: str) -> tuple[str, int] | None:
+    """The day a file's NAME shows, and the minute of that day at which the
+    recording began: _21.01.12_18-00_, 2021-01-12_18-00 or [18h00].  None when
+    it does not show both."""
+    day, hour = extract_episode_date(name), _HOUR_IN_NAME.search(name)
+    if not day or not hour:
+        return None
+    hours, minutes = (int(number) for number in hour.groups() if number)
+    return f"{day:%Y-%m-%d}", hours * 60 + minutes
+
+
+def hours_by_day(names: Iterable[str]) -> dict[str, int]:
+    """The minute at which a series' own broadcast of a day began, by the NAMES
+    of its files, for the days with more than one hour in them: the one nearest
+    to the median of the other days.  None where no other day shows an hour."""
+    by_day: dict[str, set[int]] = {}
+    recorded = [found for name in names if (found := _day_and_minute(name))]
+    for day, minute in recorded:
+        by_day.setdefault(day, set()).add(minute)
+    own: dict[str, int] = {}
+    for day, minutes in by_day.items():
+        others = [minute for other, minute in recorded if other != day] if len(minutes) > 1 else []
+        if others:
+            usual = statistics.median(others)
+            own[day] = min(sorted(minutes), key=lambda minute: abs(minute - usual))
+    return own
+
+
 @dataclass(frozen=True)
 class EpisodeList:
     """A series' episode list, as a command that names files needs it: its ROWS
-    by number, the specials left out, and episodes_by_day() of them."""
+    by number, the specials left out, episodes_by_day() of them, and
+    hours_by_day() of the series' files."""
     rows: Mapping[tuple[int, int], EpisodeTsvRow]
     by_day: Mapping[str, EpisodeSpan]
+    hours: Mapping[str, int] = field(default_factory=dict[str, int])
+
+    def is_another_broadcast(self, name: str) -> bool:
+        """Whether the file called NAME was recorded at another hour than the
+        broadcast its day has in the list: a repeat, or a special"""
+        recorded = _day_and_minute(name)
+        own = self.hours.get(recorded[0]) if recorded else None
+        return recorded is not None and own is not None and abs(recorded[1] - own) > SAME_BROADCAST_MINUTES
 
     def titles(self, obj: Mapping[str, Any], episode: EpisodeSpan | None) -> tuple[str, str]:
         """The title and the original title for a name that states EPISODE.  Plex's
@@ -44891,26 +44951,33 @@ def episode_list_of(series_key: str) -> EpisodeList:
                 metadata, series_titles(series.get('title') or '', series.get('originalTitle')), series.get('year'))):
         return EpisodeList({}, {})
     listed = [row for row in listed if row['season'] > 0 and row['episode'] > 0]
-    return EpisodeList({(row['season'], row['episode']): row for row in listed}, episodes_by_day(listed))
+    keys = itertools.chain.from_iterable(
+        keys for episodes in PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {}).values()
+        for versions in episodes.values() for keys in versions.values())
+    names = {os.path.basename(path) for key in keys if (episode := media_record(key)) for path in _get_all_filepaths(episode)}
+    return EpisodeList({(row['season'], row['episode']): row for row in listed}, episodes_by_day(listed),
+                       hours_by_day(names))
 
 
 # A file's name is the one place that says which broadcast it is: --rename,
 # --renumber --fix, --sort-new --redo and --naming change its form, never that.
 
-def _another_episode_of_its_day(name: str, by_day: Mapping[str, EpisodeSpan]) -> EpisodeSpan | None:
-    """The episode BY_DAY has for the day a file's NAME shows, when the name
-    states another one or none.  Nothing else changes the number in a name."""
+def _another_episode_of_its_day(name: str, listed: EpisodeList) -> EpisodeSpan | None:
+    """The episode LISTED has for the day a file's NAME shows, when the name
+    states another one or none, and the file is that day's own broadcast, no
+    repeat of the morning.  Nothing else changes the number in a name."""
     day = extract_episode_date(name)
-    episode = by_day.get(f"{day:%Y-%m-%d}") if day else None
+    episode = listed.by_day.get(f"{day:%Y-%m-%d}") if day else None
     stated = _episode_in_name(name)
-    return None if episode is None or (stated and episode.numbers()[0] in stated[1].numbers()) else episode
+    same = episode and stated and episode.numbers()[0] in stated[1].numbers()
+    return None if same or listed.is_another_broadcast(name) else episode
 
 
-def _episode_to_state(name: str, by_day: Mapping[str, EpisodeSpan]) -> EpisodeSpan | None:
-    """The episode a new name of the file called NAME is to state: the one BY_DAY
+def _episode_to_state(name: str, listed: EpisodeList) -> EpisodeSpan | None:
+    """The episode a new name of the file called NAME is to state: the one LISTED
     has for its day, else the one it states; None for neither."""
     stated = _episode_in_name(name)
-    return _another_episode_of_its_day(name, by_day) or (stated[1] if stated else None)
+    return _another_episode_of_its_day(name, listed) or (stated[1] if stated else None)
 
 
 def _with_episode(name: str, episode: EpisodeSpan) -> str:
@@ -44924,15 +44991,19 @@ def _with_episode(name: str, episode: EpisodeSpan) -> str:
     return name[:found.start()] + number + name[found.end():]
 
 
-def _with_episode_and_day(old: str, new: str, by_day: Mapping[str, EpisodeSpan]) -> str:
+def _with_episode_and_day(old: str, new: str, listed: EpisodeList) -> str:
     """NEW, made from a pattern for the file called OLD (both without their
-    extension), with the episode OLD states -- the list's, where BY_DAY has
-    another for its day -- and with OLD's day, where NEW does not show it."""
-    if episode := _episode_to_state(old, by_day):
+    extension), with the episode OLD states -- the list's, where LISTED has
+    another for its day -- and with OLD's day and hour, where NEW does not show
+    them: without its hour, a repeat would pass for its day's own broadcast."""
+    if episode := _episode_to_state(old, listed):
         new = _with_episode(new, episode)
-    day = extract_episode_date(old)
+    day, recorded = extract_episode_date(old), _day_and_minute(old)
     if day and extract_episode_date(new) != day and f"[{day:%Y-%m-%d}]" not in old:
         new = f"{new} {day:%Y-%m-%d}"
+    if recorded and _day_and_minute(new) != recorded:
+        hour = f"[{recorded[1] // 60:02d}h{recorded[1] % 60:02d}]"
+        new = new if hour in old else f"{new} {hour}"      # OLD's [labels] are added by the caller
     return new
 
 
@@ -45296,19 +45367,20 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
             _sxxeyy_re = re.compile(SORT_NEW_SXXEYY_REGEX, re.IGNORECASE)
             print(f"\n{series_key}: [{library_name}] [{series_title}] --redo: scanning subtree …")
             metadata, all_episodes = _load_episodes([])
-            by_day = episodes_by_day(all_episodes or []) if metadata and '_cut_line' not in metadata else {}
             # A 'touch' placeholder is no sorted file: it stays under the name it holds.
             ok, file_list = my_plex_file_operation('LIST_DIR', series_dir_server, remote_host, maxdepth=10,
                                                    skip_empty=any(mode for _path, mode in _parse_sort_new_locations()))
             unsort_planned: list[tuple[str, str, str]] = []
             unsort_done: list[tuple[str, str]] = []
             if ok and file_list:
+                listed = EpisodeList({}, episodes_by_day(all_episodes or []) if metadata and '_cut_line' not in metadata else {},
+                                     hours_by_day(os.path.basename(path) for path in file_list))
                 for fp in file_list:
                     base = fp.rsplit('/', 1)[-1]
                     parent = fp.rsplit('/', 1)[0]
                     if base.startswith('.'):      # macOS's '._<film>' would become '<film>'
                         continue
-                    if not (_sxxeyy_re.search(base) and _another_episode_of_its_day(base, by_day)):
+                    if not (_sxxeyy_re.search(base) and _another_episode_of_its_day(base, listed)):
                         continue
                     new_base = ''.join(part if part.startswith('[') else _sxxeyy_re.sub('', part)
                                        for part in re.split(r'(\[[^\][]*\])', base))

@@ -11567,13 +11567,13 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         self._show('Series:5', names[1:], self.GUIDE, title='Finale')
         self._show('Series:6', names[:1], self.GUIDE, title='Finale')      # --naming makes no one episode of two files
         self.assertEqual(self._naming(), dict(zip(names, (
-            'S26E18 - Finale 2025-02-17.mkv', 'S26E18 - Finale 2025-02-17 [D-600.2].mkv',
+            'S26E18 - Finale 2025-02-17 [20h15].mkv', 'S26E18 - Finale 2025-02-17 [D-600.2].mkv',
             'S18E47 - Pilot [D-243.5].mkv'))))
         said = self._twice(self._renumber)
-        self.assertEqual(self._names(), dict(zip(names, ('S26E18 Finale 2025-02-17.mkv',
+        self.assertEqual(self._names(), dict(zip(names, ('S26E18 Finale 2025-02-17 [20h15].mkv',
             'S26E18 - 2025-02-17 [D-600.2] Quiz Night.mkv', names[2]))), said)
         said = self._twice(self._rename)
-        self.assertEqual(self._names(), dict(zip(names, ('Quiz Night S26E18 Finale 2025-02-17.mkv',
+        self.assertEqual(self._names(), dict(zip(names, ('Quiz Night S26E18 Finale 2025-02-17 [20h15].mkv',
             'Quiz Night S26E18 Finale 2025-02-17 [D-600.2].mkv', 'Quiz Night S18E47 Pilot [D-243.5].mkv'))), said)
 
     def test_a_missing_episode_moves_no_number(self):
@@ -11590,8 +11590,61 @@ class TestNameSaysItsBroadcast(unittest.TestCase):
         self._show('Series:5', ['Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv', 'Quiz Night [D-3.1].mkv'], self.GUIDE)
         said = self._twice(self._renumber)
         self.assertEqual(self._names(), {
-            'Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv': 'S26E18 Pilot 2025-02-17.mkv',
+            'Quiz_Night_25.02.17_20-15_ard_45_TVOON.mkv': 'S26E18 Pilot 2025-02-17 [20h15].mkv',
             'Quiz Night [D-3.1].mkv': 'S18E41 Pilot [D-3.1].mkv'}, said)
+
+    # A list with one episode a day, and films of a daily series: name today -> the number it is to state
+    DAILY = [(1, episode, f'2021-01-{episode + 10:02d}') for episode in range(1, 9)]
+    TWO_A_DAY = {'Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv': 'S01E01',
+                 'S09E02 - Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv': 'S09E02',     # the repeat of the morning
+                 'S09E03 - Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv': 'S01E02',
+                 'S09E04 - Quiz_Night_21.01.13_01-50_ard_45_TVOON.mkv': 'S09E04',     # the day before's, in the night
+                 'S09E05 - Quiz Night [2021-01-13] [17h05].mkv': 'S01E03',            # began early: that day's all the same
+                 'S00E07 - Quiz_Night_XXL_21.01.14_20-15_ard_90_TVOON.mkv': 'S00E07',         # a special
+                 'S01E04 - Quiz_Night_21.01.14_18-00_ard_50_TVOON.mkv': 'S01E04',
+                 'S09E08 - Quiz_Night_21.01.15_18-00_one_50_TVOON.mkv': 'S01E05',     # the same film, on two channels
+                 'S09E09 - Quiz_Night_21.01.15_19-30_ard_50_TVOON.mkv': 'S01E05',
+                 'S09E10 - Quiz_Night_21.01.16_11-15_ard_50_TVOON.mkv': 'S01E06',     # the one film of its day
+                 'S09E11 - Quiz_Night_21.01.17_18-00_ard_50_TVOON.mkv': 'S01E07'}
+
+    def test_a_repeat_gets_no_number_of_its_day_s_own_broadcast(self):
+        """The real case: two films of 2021-01-12, a repeat at 11:15 and the broadcast at 18:00, were both to be
+        S06E630; so were three of the night, and specials of an evening."""
+        self._show('Series:5', self.TWO_A_DAY, self.DAILY)
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names(), {name: name.replace(name[:6], number) if name[0] == 'S' else
+                                         f'{number} Pilot 2021-01-11 [18h00].mkv'
+                                         for name, number in self.TWO_A_DAY.items()}, said)
+        self.assertIn('3 file(s) left alone, a repeat or a special', said)
+
+    def test_rename_and_naming_give_a_repeat_no_number_of_its_day_either(self):
+        numbers = {name: number for name, number in self.TWO_A_DAY.items() if 'S09E08' not in name}
+        self._show('Series:5', numbers, self.DAILY)        # --naming makes no one episode of two files
+        self.assertEqual({name: new[:6] for name, new in self._naming().items()}, numbers)
+        said = self._twice(self._rename)
+        self.assertEqual({name: re.findall(r'S\d\dE\d\d', new) for name, new in self._names().items()},
+                         {name: [number] for name, number in numbers.items()}, said)
+        said = self._twice(self._renumber)       # the hour is still in the names
+        self.assertEqual({name: new[11:17] for name, new in self._names().items()}, numbers, said)
+
+    def test_a_repeat_without_a_number_stays_without_one(self):
+        """Neither the day nor Plex, which has a number for every file, gives it one.  The broadcast is the
+        second file of an episode in Plex, as it was there."""
+        repeat = 'Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv'
+        self._show('Series:5', [repeat, 'S01E01 - Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv'], [*self.DAILY, (18, 41, '2022-01-01')])
+        first = self.mp.PLEX_Media.OBJ_BY_ID['Episode:102']
+        first['files'] = {'a': {'filepath': first['file']},
+                          'b': {'filepath': first['file'].replace('21.01.11', '21.01.12')}}
+        said = self._twice(self._renumber)
+        self.assertEqual(self._names()[repeat], repeat, said)
+        self.assertIn('1 file(s) left alone', said)
+
+    def test_two_films_of_one_day_and_no_other_hour_to_go_by(self):
+        """Which of the two is the day's own nobody can say: both have its day"""
+        self._show('Series:5', ['S09E02 - Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv',
+                                'S09E03 - Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv'], self.DAILY)
+        said = self._twice(self._renumber)
+        self.assertEqual({new[:6] for new in self._names().values()}, {'S01E02'}, said)
 
     def test_a_label_the_pattern_shows_is_not_there_twice(self):
         self.mp.EPISODE_NAME_PATTERN = '{{S0XE0X}} {{TITLE}} [{{WATCHED}}@2026-02-14]'
@@ -18340,9 +18393,9 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
 
     def test_a_name_without_a_number_keeps_its_state_under_the_number_it_gets(self):
         """Plex had it under a number of its own, the list has its day under another: a new item, for --rename too."""
-        for command, new in ((self._renumber, 'S26E18 Pilot 2025-02-17.mkv'),
+        for command, new in ((self._renumber, 'S26E18 Pilot 2025-02-17 [20h15].mkv'),
                              (lambda: self.mp.PLEX_Media.rename_episodes(self.mp.PLEX_Media.OBJ_BY_ID['Series:5']),
-                              'Show S26E18 Pilot 2025-02-17.mkv')):
+                              'Show S26E18 Pilot 2025-02-17 [20h15].mkv')):
             with self.subTest(new=new):
                 self.setUp()
                 name = 'Show_25.02.17_20-15_ard_45_TVOON.mkv'
@@ -28392,6 +28445,16 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
             said = self._sort_new('Series:1', redo=True)
             self.assertIn(f'{un_sorted} file(s) to un-sort.', said)
             self.assertEqual(self._recordings(), wanted, said)
+
+    def test_redo_takes_no_number_from_a_repeat_of_the_morning(self):
+        self._series('s09/S09E02 - Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv',
+                     's01/S01E02 - Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv',
+                     's01/S01E01 - Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv')
+        self._episodes((1, 1, '2021-01-11'), (1, 2, '2021-01-12'))
+        before = self._recordings()
+        said = self._sort_new('Series:1', redo=True)
+        self.assertIn('0 file(s) to un-sort.', said)
+        self.assertEqual(self._recordings(), before, said)
 
     def test_redo_un_sorts_nothing_by_a_list_that_is_cut_off(self):
         self._series('s18/S18E19 - 2017-01-23 Quiz Night.mkv')
