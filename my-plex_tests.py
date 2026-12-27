@@ -18431,7 +18431,9 @@ class TestFilepathIndexIsAList(unittest.TestCase):
 
 class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
     """--renumber --fix and --rename on real files, before a stand-in for Plex that keeps what was watched as Plex
-    does: under the item's guid, and an item is an episode NUMBER of the series.  The user, 2026-12-25: 'The vu
+    does: under the item's guid, and an item is an episode NUMBER of the series.  When a file goes to another
+    number, its scan moves what the item it leaves has to the item it goes to, one file after the other: along
+    a row the first one's travels on to the last.  The user, 2026-12-25: 'The vu
     status needs to be untouched by this !!'; 1,814 files were to be renumbered, and v57 lost it for each."""
 
     State = tuple[int, int, int]        # times watched, resume position, when last
@@ -18447,6 +18449,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
         self.watched: dict[str, TestARenumberedFileKeepsWhatWasWatched.State] = {}      # guid -> state
         self.item_at: dict[tuple[int, int], int] = {}                                   # number -> rating key
         self.plex_number: dict[str, tuple[int, int]] = {}           # a name without a number -> the one Plex gave it
+        self.items_of: dict[str, list[int]] = {}        # a file, by the name it came with -> its items at the last scan
         for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES',
                      'OBJ_BY_SERIES_SCRAPED'):
             empty: dict[str, object] = {}
@@ -18496,6 +18499,15 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                 files.setdefault(number, []).append(path)
         self.item_at = {number: self.item_at.get(number) or 100 + len(self.watched) + 50 * len(media.OBJ_BY_ID) + i
                         for i, number in enumerate(files)}
+        left, self.items_of = self.items_of, {}
+        for number, paths in files.items():
+            for path in paths:
+                with open(path, encoding='utf-8') as f:
+                    self.items_of.setdefault(f.read(), []).append(self.item_at[number])
+        for name, items in self.items_of.items():
+            for old in left.get(name, []):
+                if old not in items and (state := self.watched.pop(f'local://{old}', None)):
+                    self.watched[f'local://{items[0]}'] = state
         for index in (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_SERIES_EPISODES):
             index.clear()
         media.OBJ_BY_ID['Series:5'] = {'type': 'Series', 'id': 5, 'title': 'Show', 'library': 'library1', 'file': self.show}
@@ -18504,7 +18516,8 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
             rk = self.item_at[season, number]
             count, _offset, last = self.watched.get(f'local://{rk}', (0, 0, 0))
             episode: Any = _make_episode(rk, 'Pilot', paths[0], 'Series:5', 'Show', season, number, library='library1')
-            episode.update(guid=f'local://{rk}', viewCount=count, lastViewedAt=last or None,
+            episode.pop('guid', None)       # the cache holds none of an episode
+            episode.update(viewCount=count, lastViewedAt=last or None,
                            files={f'v{i}': {'filepath': path, 'filesize': 5} for i, path in enumerate(paths)})
             media.OBJ_BY_ID[f'Episode:{rk}'] = episode
             for path in paths:
@@ -18584,6 +18597,28 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                 self.assertEqual(self._found(), {name: (f'S26E{int(name[4:6]) + 1}{name[6:]}', [state])
                                                  for name, state in names.items()}, said)
 
+    def test_a_row_of_files_marks_no_other_one_watched(self):
+        """Five episodes, the first one watched, each one number up: Plex carried the mark from item to item to the
+        last, so that two of the files were watched after it."""
+        names = {f'S07E{number} - 2025-01-{number - 160} x.mkv': self.ONCE if number == 178 else self.NEVER
+                 for number in range(178, 183)}
+        self._have({(7, 1): '2025-01-01', **{(7, number + 1): f'2025-01-{number - 160}' for number in range(178, 183)}},
+                   names)
+        said = self._run(self._renumber)
+        self.assertEqual(self._found(), {name: (f'S07E{int(name[4:7]) + 1}{name[7:]}', [state])
+                                         for name, state in names.items()}, said)
+        self.assertEqual(sum(count > 0 for count, _offset, _last in self.watched.values()), 1)
+
+    def test_two_files_that_become_one_episode_stay_watched_when_one_was(self):
+        for first, second, both in ((self.TWICE, self.NEVER, self.TWICE), (self.NEVER, self.TWICE, self.TWICE),
+                                    (self.HALF, self.ONCE, self.ONCE), (self.NEVER, self.NEVER, self.NEVER)):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                names = {'S26E19 - 2025-02-17 a.mkv': first, 'S26E20 - 2025-02-17 b.mkv': second}
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, names)
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {name: (f'S26E18{name[6:]}', [both]) for name in names}, said)
+
     def test_a_file_that_joins_one_that_stays_takes_no_vu_away(self):
         for joins, stays, both in ((self.TWICE, self.NEVER, self.TWICE), (self.NEVER, self.TWICE, self.TWICE),
                                    (self.HALF, self.ONCE, self.ONCE)):
@@ -18660,15 +18695,73 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
         """Plex was slow: the file waited for its state, and the user watched the episode meanwhile."""
         name = 'S26E19 - 2025-02-17 x.mkv'
         self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.NEVER})
+        path = os.path.join(self.season, name)
         record = self.mp.PLEX_Media.OBJ_BY_ID[f'Episode:{self.item_at[26, 19]}']
-        state = {'type': 'Episode', 'created_at': '2026-12-25T18:00:00', 'guid': 'local://1'}
-        paths = {os.path.join(self.season, name)}
-        for last, others in ((None, True), (1_700_000_000, True), (1_900_000_000, False)):
+        state = {'type': 'Episode', 'created_at': '2026-12-25T18:00:00', 'dest_library': 'library1', 'new_filepath': path,
+                 'snapshot': {'viewCount': 2, 'lastViewedAt': 1_600_000_000}}
+        before = {'viewCount': 2, 'viewOffset': None, 'lastViewedAt': 1_600_000_000}
+        for last, expected in ((None, before), (1_700_000_000, before), (1_900_000_000, None)):
             record['lastViewedAt'] = last
-            self.assertIs(self.mp._has_the_state_of_another_file(record, state, paths), others)
+            self.assertEqual(self.mp._view_state_before_the_moves(record, [state]), expected)
         record['lastViewedAt'] = None
-        self.assertFalse(self.mp._has_the_state_of_another_file(record, {**state, 'guid': record['guid']}, paths))
-        self.assertFalse(self.mp._has_the_state_of_another_file(record, state, set()))
+        self.assertIsNone(self.mp._view_state_before_the_moves(record, []))
+        self.assertIsNone(self.mp._view_state_before_the_moves(record, [{**state, 'dest_library': 'library2'}]))
+        record['files']['v1'] = {'filepath': path + '.other', 'filesize': 5}
+        self.assertIsNone(self.mp._view_state_before_the_moves(record, [state]), 'nothing is known of its other file')
+
+    def test_a_row_that_ends_at_a_file_that_stays_does_not_mark_it_watched(self):
+        """The last file of the row joins an episode whose own file keeps its name, neither of them watched."""
+        guide = {(7, 1): '2025-01-01', **{(7, number + 1): f'2025-01-{number - 160}' for number in range(178, 183)}}
+        for stays, last in ((self.NEVER, self.NEVER), (self.TWICE, self.TWICE), (self.HALF, self.HALF)):
+            with self.subTest(stays=stays):
+                self.setUp()
+                names = {f'S07E{number} - 2025-01-{number - 160} x.mkv': self.ONCE if number == 178 else self.NEVER
+                         for number in range(178, 183)}
+                kept = 'S07E183 - 2025-01-22 y.mkv'
+                self._have(guide, {**names, kept: stays})
+                said = self._run(self._renumber)
+                expected = {name: (f'S07E{int(name[4:7]) + 1}{name[7:]}', [state]) for name, state in names.items()}
+                expected['S07E182 - 2025-01-22 x.mkv'] = ('S07E183 - 2025-01-22 x.mkv', [last])
+                self.assertEqual(self._found(), {**expected, kept: (kept, [stays])}, said)
+
+    def test_a_file_that_stays_keeps_what_was_watched_when_the_other_one_of_its_episode_goes(self):
+        """The scan takes the state of the episode along with the file that leaves it."""
+        for state in (self.TWICE, self.HALF, self.NEVER):
+            with self.subTest(state=state):
+                self.setUp()
+                goes, stays = 'S26E19 - 2025-02-17 a.mkv', 'S26E19 - 2025-02-18 b.mkv'
+                self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17', (26, 19): '2025-02-18'},
+                           {goes: state, stays: state})
+                said = self._run(self._renumber)
+                self.assertEqual(self._found(), {goes: ('S26E18 - 2025-02-17 a.mkv', [state]), stays: (stays, [state])}, said)
+
+    def test_an_episode_that_got_a_file_and_then_lost_its_own_leaves_no_vu_to_the_file_that_takes_its_name(self):
+        """a goes to 12, where b is; b goes on to 13; c gets the very name that b had: only b was watched."""
+        names = {'S26E10 a.mkv': self.NEVER, 'S26E12 x.mkv': self.TWICE, 'S26E11 c.mkv': self.NEVER}
+        new = {'S26E10 a.mkv': 'S26E12 a.mkv', 'S26E12 x.mkv': 'S26E13 x.mkv', 'S26E11 c.mkv': 'S26E12 x.mkv'}
+        self._have(self.SHIFTED, names)
+
+        def in_this_order() -> None:
+            moves = self.mp.MovesThatKeepStates()
+            old_path = new_path = ''
+
+            def renamed() -> bool:
+                os.rename(old_path, new_path)
+                return True
+            for old, name in new.items():
+                old_path, new_path = os.path.join(self.season, old), os.path.join(self.season, name)
+                self.assertTrue(moves.move(old_path, new_path, renamed))
+            self._scan()
+            self.mp._replay_pending_move_state(self)
+        said = self._run(in_this_order)
+        self.assertEqual(self._found(), {name: (new[name], [state]) for name, state in names.items()}, said)
+
+    def test_an_episode_marked_unwatched_since_the_cache_was_read_stays_so(self):
+        name = 'S26E19 - 2025-02-17 x.mkv'
+        self._have({(26, 1): '2025-01-01', (26, 18): '2025-02-17'}, {name: self.ONCE})
+        self.watched.clear()
+        said = self._run(self._renumber)
+        self.assertEqual(self._found(), {name: ('S26E18 - 2025-02-17 x.mkv', [self.NEVER])}, said)
 
     def test_a_double_file_keeps_what_was_watched_of_either_episode(self):
         """'S26E19-E20' is two items in Plex, one of them watched; the file's one number is another."""
@@ -19900,7 +19993,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 return [section('library1'), section('library2')]
 
             def item(key: int) -> object:
-                return types.SimpleNamespace(labels=[], collections=[], markPlayed=lambda: watched.append(key))
+                return types.SimpleNamespace(viewCount=3 if key == 1 else 0, labels=[], collections=[], markPlayed=lambda: watched.append(key))
 
             def playlists() -> list[object]:
                 return []

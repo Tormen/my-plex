@@ -31729,8 +31729,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # One file can be two episodes, or be in two libraries.
         owners = [key for key in dict.fromkeys([*PLEX_Media.OBJ_BY_FILEPATH.get(old_path, []), entry['key']])
                   if key in PLEX_Media.OBJ_BY_ID]
-        state_files = [] if same_item else _keep_what_plex_knows(
-            [PLEX_Media.OBJ_BY_ID[key] for key in owners], old_path, new_path, known_of)
+        items = [PLEX_Media.OBJ_BY_ID[key] for key in owners]
+        state_files = [] if same_item else [
+            *_keep_what_was_watched_there([item.get('series_key', '') for item in items], new_path, owners, known_of),
+            *_keep_what_plex_knows(items, old_path, new_path, known_of)]
         # Never clobber: the plan checked the cache, the rename checks the
         # disk -- where a change of case only finds the file itself.
         beside: list[str] | None = []
@@ -42909,6 +42911,20 @@ def _move_state_read(path: str) -> dict[str, Any] | None:
         return None
 
 
+def _move_states_of(old_rk: int | str) -> list[dict[str, Any]]:
+    """The contents of all state files of the item OLD_RK, one for each of its files that moved."""
+    import glob
+    paths = glob.glob(os.path.join(glob.escape(_move_state_dir()), f'{int(old_rk)}-*.json'))
+    return [state for path in paths if (state := _move_state_read(path))]
+
+
+def _files_that_stay(state: Mapping[str, Any], waiting: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The files that the item of the state file STATE keeps: none that moved after
+    it was written, which a state file of its own in WAITING says."""
+    stays: list[str] = state.get('stays') or []
+    return set(stays) - {other.get('old_filepath') for other in waiting if other.get('old_rk') == state.get('old_rk')}
+
+
 def _build_playlist_membership_map(plex: PlexServer | None) -> dict[int, list[str]]:
     """Return {ratingKey: [playlist_title, ...]} for every audio/video Playlist.
 
@@ -42992,13 +43008,12 @@ def _snapshot_plex_item_state(plex: PlexServer | None, obj: ScopeRecord,
             # Any: fetchItem builds whichever plexapi class the element names
             # (Movie, Episode, ...), and leaves its parameters unannotated
             item = cast(Any, plex.fetchItem(rk))  # pyright: ignore[reportUnknownMemberType]
-            for attr, key in (('viewCount', 'viewCount'),
-                              ('userRating', 'userRating'),
-                              ('viewOffset', 'viewOffset')):
-                v = getattr(item, attr, None)
-                if v not in (None, 0, ''):
-                    snap[key] = v
-            for attr in ('addedAt', 'lastViewedAt', 'lastRatedAt'):
+            # "Not watched" too: the cache may be from before it was marked so.
+            snap.update(viewCount=getattr(item, 'viewCount', None) or 0, viewOffset=getattr(item, 'viewOffset', None) or 0,
+                        lastViewedAt=_plex_dt_to_epoch(getattr(item, 'lastViewedAt', None)))
+            if rating := getattr(item, 'userRating', None):
+                snap['userRating'] = rating
+            for attr in ('addedAt', 'lastRatedAt'):
                 v = _plex_dt_to_epoch(getattr(item, attr, None))
                 if v:
                     snap[attr] = v
@@ -43027,7 +43042,7 @@ def _state_before_move(obj: ScopeRecord, old_library: str, old_filepath: str, de
                        snapshot: dict[str, Any]) -> dict[str, Any]:
     """The state file's content for an item about to move: its SNAPSHOT (what
     Plex knows of it today), and where it comes from.  The caller sets 'status' to 'moved' and
-    'new_filepath' once it has moved."""
+    'new_filepath' once it has moved, and 'stays' to the files that the item keeps."""
     from datetime import datetime
     return {
         'version':       1,
@@ -43041,11 +43056,21 @@ def _state_before_move(obj: ScopeRecord, old_library: str, old_filepath: str, de
         'year':          obj.get('year', ''),
         'guid':          obj.get('guid', ''),
         'type':          obj.get('type', '').rstrip('*'),
+        'series_key':    obj.get('series_key', ''),
         'snapshot':      snapshot,
         'new_filepath':  None,
+        'stays':         [],
         'restored_at':   None,
         'restore_errors': [],
     }
+
+
+def _watched_most(snapshots: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The play count, resume position and watch date of the most watched of SNAPSHOTS."""
+    names = ('viewCount', 'viewOffset', 'lastViewedAt')
+    nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
+    most = max(snapshots, default=nothing, key=lambda snapshot: tuple(int(snapshot.get(name) or 0) for name in names))
+    return {name: most.get(name) for name in names}
 
 
 def _keep_what_plex_knows(items: Iterable[ScopeRecord], old_path: str, new_path: str,
@@ -43055,18 +43080,42 @@ def _keep_what_plex_knows(items: Iterable[ScopeRecord], old_path: str, new_path:
     is what Plex knows of it.  Returns them, for _give_back_moved_states(), or
     to be removed when the file does not move after all."""
     known = [(obj, known_of(obj)) for obj in items]
-    nothing: dict[str, Any] = {}    # Any: a snapshot is JSON
-    watched_most = max((snapshot for _obj, snapshot in known), default=nothing, key=lambda snapshot: tuple(
-        int(snapshot.get(name) or 0) for name in ('viewCount', 'viewOffset', 'lastViewedAt')))
+    watched_most = _watched_most(snapshot for _obj, snapshot in known)
     state_files: list[str] = []
     for obj, snapshot in known:             # each episode of a double file gets the file's
         library = obj.get('library', '')
-        snapshot.update({name: watched_most.get(name) for name in ('viewCount', 'viewOffset', 'lastViewedAt')})
+        snapshot.update(watched_most)
         state = _state_before_move(obj, library, old_path, library, snapshot)
-        state.update(status='moved', new_filepath=new_path)
+        state.update(status='moved', new_filepath=new_path,
+                     stays=[path for path in _get_all_filepaths(obj) if path != old_path])
         if state['type'] == 'Episode':      # the date of the number it had
             state['snapshot']['originallyAvailableAt'] = None
         state_files.append(_move_state_write(state))
+    return state_files
+
+
+def _keep_what_was_watched_there(series_keys: Iterable[str], new_path: str, moving: Sequence[str],
+                                 known_of: Callable[[ScopeRecord], dict[str, Any]]) -> list[str]:
+    """Write a state file for each episode of SERIES_KEYS that has a number of
+    NEW_PATH, where one more file is about to go, but for MOVING, the cache keys
+    of that file's own: the scan can give the episode what was watched of a file
+    that goes there.  Returns those that are new, to be removed when the file
+    does not move after all."""
+    stated = _episode_in_name(os.path.basename(new_path))
+    state_files: list[str] = []
+    for series_key in dict.fromkeys(series_keys):
+        episodes = PLEX_Media.OBJ_BY_SERIES_EPISODES.get(series_key, {})
+        for season, number in stated[1].numbers() if stated else ():
+            for key in itertools.chain.from_iterable(episodes.get(f'S{season:02d}', {}).get(f'E{number:02d}', {}).values()):
+                obj = PLEX_Media.OBJ_BY_ID.get(key)
+                if key in moving or obj is None:
+                    continue
+                if any(state.get('status') == 'moved' for state in _move_states_of(obj.get('id') or 0)):
+                    continue        # another file went there before
+                library, files = obj.get('library', ''), _get_all_filepaths(obj)
+                state = _state_before_move(obj, library, '', library, _watched_most([known_of(obj)]))
+                state.update(status='moved', stays=files)
+                state_files.append(_move_state_write(state))
     return state_files
 
 
@@ -43091,13 +43140,18 @@ class MovesThatKeepStates:
         Without Plex a file that it lists is not moved: the run ends there."""
         state_files = self._states_at.get(old_path)
         in_cache: dict[str, ScopeRecord] = {}
+        items: dict[str, ScopeRecord] = {}
         if first_move := state_files is None:
             in_cache = {key: PLEX_Media.OBJ_BY_ID[key] for key in PLEX_Media.OBJ_BY_FILEPATH.get(old_path) or []
                         if key in PLEX_Media.OBJ_BY_ID}
             items = {**self._dropped_items_of.get(old_path, {}), **in_cache}
-            state_files = self._keep(items.values(), old_path, new_path) if items else []
+            state_files = _keep_what_plex_knows(items.values(), old_path, new_path, self._known_of)
+            series_keys = [item.get('series_key', '') for item in items.values()]
+        else:
+            series_keys = [state['series_key'] for path in state_files if (state := _move_state_read(path))]
+        there = _keep_what_was_watched_there(series_keys, new_path, list(items), self._known_of)
         if not carry_out():
-            for state_file in state_files if first_move else ():
+            for state_file in [*there, *(state_files if first_move else ())]:
                 os.remove(state_file)
             return False
         self._states_at.pop(old_path, None)
@@ -43112,16 +43166,13 @@ class MovesThatKeepStates:
             PLEX_Media._drop_from_cache(key)
         return True
 
-    def _keep(self, items: Iterable[ScopeRecord], old_path: str, new_path: str) -> list[str]:
-        plex = ensure_plex_api(required=True)
-        playlists = self._playlists = _build_playlist_membership_map(plex) if self._playlists is None else self._playlists
-
-        def known_of(item: ScopeRecord) -> dict[str, Any]:
-            item_id = str(item.get('id'))
-            if item_id not in self._known:
-                self._known[item_id] = _snapshot_plex_item_state(plex, item, playlists)
-            return dict(self._known[item_id])
-        return _keep_what_plex_knows(items, old_path, new_path, known_of)
+    def _known_of(self, item: ScopeRecord) -> dict[str, Any]:
+        item_id = str(item.get('id'))
+        if item_id not in self._known:
+            plex = ensure_plex_api(required=True)
+            playlists = self._playlists = _build_playlist_membership_map(plex) if self._playlists is None else self._playlists
+            self._known[item_id] = _snapshot_plex_item_state(plex, item, playlists)
+        return dict(self._known[item_id])
 
 
 def _state_in_words(snapshot: Mapping[str, Any]) -> str:
@@ -43146,28 +43197,51 @@ def _write_view_state(rating_key: int, view_count: int, last_viewed_at: int | No
         f"WHERE account_id = 1 AND guid = (SELECT guid FROM metadata_items WHERE id = {rating_key})")
 
 
-def _has_the_state_of_another_file(record: MediaRecord, state: Mapping[str, Any], moved: set[str]) -> bool:
-    """Whether what was watched of the episode RECORD is another file's than the
-    one STATE is of, a state file's content: Plex keeps it under the number, and
-    the file that had the number moved away.  MOVED are the old and the new paths
-    of all files that wait for their state.  False when in doubt -- another file
-    of the episode stayed, Plex kept the file's item, or it was watched since."""
+def _view_state_before_the_moves(record: MediaRecord, waiting: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """What was watched of the episode RECORD's files before the moves of
+    WAITING, the contents of all state files that wait: of the most watched one.
+
+    Plex's scan moves the watched state of the episode that a file leaves to the
+    one it goes to, so along a row of renumbered files it goes on to the last:
+    what Plex has of the episode now can be another file's.  None when that is
+    not known to be so: another of its files waits for no state, or it was
+    watched since."""
     from datetime import datetime
-    snapshot: dict[str, Any] = state.get('snapshot') or {}
-    had, has = str(snapshot.get('guid') or state.get('guid') or ''), record.get('guid') or ''
+    files = set(_get_all_filepaths(record))
+    here = [state for state in waiting if state.get('dest_library') == record.get('library')]
+    at = [(state, {state.get('new_filepath'), *_files_that_stay(state, here)}) for state in here]   # where its files are
+    known = {path for state, paths in at for path in (state.get('old_filepath'), *paths)}
+    its = [state for state, paths in at if files & paths]
     try:
-        moved_at = datetime.fromisoformat(state.get('created_at') or '').timestamp()
-    except ValueError:
-        return False
-    return bool(state.get('type') == 'Episode' and had and has and had != has
-                and moved.issuperset(_get_all_filepaths(record))
-                and (_plex_dt_to_epoch(record.get('lastViewedAt')) or 0) < moved_at)
+        moved_at = min(datetime.fromisoformat(state.get('created_at') or '').timestamp() for state in its)
+    except ValueError:      # none is its, or one does not say when
+        return None
+    if not files <= known or (_plex_dt_to_epoch(record.get('lastViewedAt')) or 0) >= moved_at:
+        return None
+    return _watched_most(state.get('snapshot') or {} for state in its)
+
+
+def _give_back_to_those_that_stay(plex: Any, state: Mapping[str, Any],   # Any: plexapi's PlexServer, untyped
+                                  waiting: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Give the episodes whose files stayed, of the state file STATE, what was
+    watched of them, in Plex and in the cache in memory.  Returns the errors."""
+    keys = dict.fromkeys(key for path in sorted(_files_that_stay(state, waiting)) for key in PLEX_Media.OBJ_BY_FILEPATH.get(path) or ())
+    errors: list[str] = []
+    for key in keys if state.get('type') == 'Episode' else ():
+        record = media_record(key)
+        if (record is None or record.get('library') != state.get('dest_library')
+                or (before := _view_state_before_the_moves(record, waiting)) is None):
+            continue
+        errors += (failed := _restore_plex_item_state(plex, int(record['id']), before, state['dest_library'], replace=True))
+        if not failed:
+            record['viewCount'], record['lastViewedAt'] = before['viewCount'] or 0, before['lastViewedAt']
+    return errors
 
 
 def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, snap: dict[str, Any],
                              dest_library: str, replace: bool = False) -> list[str]:
-    """Re-apply snapshot to the new ratingKey; with REPLACE its view state is
-    taken for that of the snapshot, "not watched" too.  Returns list of error strings."""
+    """Re-apply snapshot to the new ratingKey; with REPLACE it gets the view state
+    of the snapshot, "not watched" too, whatever it has.  Returns list of error strings."""
     errors: list[str] = []
     if plex is None or not new_rk:
         return ['plex API unavailable or new_rk missing']
@@ -43189,12 +43263,13 @@ def _restore_plex_item_state(plex: PlexServer | None, new_rk: int | str | None, 
         try: item.rate(float(snap['userRating']))
         except PLEX_ERRORS as e: errors.append(f'rate({snap["userRating"]}): {e}')
 
-    # An item with a view state of its own keeps it: it kept its guid in the
-    # move, or the file became one more version of an item watched before.
+    # Without REPLACE an item with a view state of its own keeps it: it kept its
+    # guid in the move, or the file became one more version of an item watched before.
     view_count, view_offset = int(snap.get('viewCount') or 0), int(snap.get('viewOffset') or 0)
     own_count, own_offset = (getattr(item, name, 0) or 0 for name in ('viewCount', 'viewOffset'))
-    has_own = bool(own_count or own_offset)
-    if (view_count or view_offset or has_own) and (replace or not has_own):
+    own = (own_count, own_offset, _plex_dt_to_epoch(getattr(item, 'lastViewedAt', None)) or 0)
+    if (own != (view_count, view_offset, _plex_dt_to_epoch(snap.get('lastViewedAt')) or 0) if replace
+            else (view_count or view_offset) and not (own_count or own_offset)):
         try:
             if view_count and not own_count:
                 item.markPlayed()
@@ -43326,8 +43401,8 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
         return 0, 0
     n_restored = n_failed = 0
     patched = False                     # the cache in memory got a state its file lacks
-    moved = {str(st[name]) for fn in pending if (st := _move_state_read(os.path.join(d, fn))) and st.get('status') == 'moved'
-             for name in ('old_filepath', 'new_filepath') if st.get(name)}
+    waiting = [st for fn in pending if (st := _move_state_read(os.path.join(d, fn)))
+               and st.get('status') == 'moved' and st.get('type') == 'Episode']
     for fn in pending:
         path = os.path.join(d, fn)
         st = _move_state_read(path)
@@ -43346,8 +43421,15 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
             continue
         if status != 'moved':
             continue
+        errs = _give_back_to_those_that_stay(plex, st, waiting)
+        patched = patched or bool(st.get('stays'))
+        n_failed += bool(errs)
         new_fp = st.get('new_filepath')
         if not new_fp:
+            if st.get('stays') and not errs:    # an episode that only got one more file
+                os.remove(path)
+            for error in errs if not quiet else ():
+                print(f"  ! {fn}: {error}")
             continue
         new_keys: list[str] = []        # the cache keys of the items the state goes to
         by_path_only = st.get('type') == 'Episode'
@@ -43400,16 +43482,16 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
             if not quiet:
                 print(f"  ⏸ pending {fn}: new ratingKey not yet in cache (try after --update-cache)")
             continue
-        errs: list[str] = []
-        replaced: set[str] = set()      # the keys whose view state was another file's
+        replaced: dict[str, dict[str, Any]] = {}    # the view state of the keys that can have another file's
         for _ck in new_keys:
             new_rk = int(PLEX_Media.OBJ_BY_ID[_ck]['id'])
             if not quiet:
                 print(f"  ↺ replaying {fn}: restoring state on new rk={new_rk}")
-            if (_o := media_record(_ck)) is not None and _has_the_state_of_another_file(_o, st, moved):
-                replaced.add(_ck)
-            item_errs = _restore_plex_item_state(plex, new_rk, st.get('snapshot') or {}, st.get('dest_library') or '',
-                                                 replace=_ck in replaced)
+            if (by_path_only and (_o := media_record(_ck)) is not None
+                    and (before := _view_state_before_the_moves(_o, waiting)) is not None):
+                replaced[_ck] = before
+            item_errs = _restore_plex_item_state(plex, new_rk, {**(st.get('snapshot') or {}), **replaced.get(_ck, {})},
+                                                 st.get('dest_library') or '', replace=_ck in replaced)
             errs += item_errs
             if item_errs:
                 n_failed += 1
@@ -43439,8 +43521,9 @@ def _replay_pending_move_state(plex: PlexServer | None, quiet: bool = False) -> 
                         if _snap.get('userRating'):
                             _o['userRating'] = _snap['userRating']
                         if _ck in replaced or (_snap.get('viewCount') or 0) > 0 and not _o.get('viewCount'):
-                            _o['viewCount'] = _snap.get('viewCount') or 0
-                            _o['lastViewedAt'] = _snap.get('lastViewedAt')
+                            watched = replaced.get(_ck, _snap)
+                            _o['viewCount'] = watched.get('viewCount') or 0
+                            _o['lastViewedAt'] = watched.get('lastViewedAt')
                 patched = True
             except TypeError as _e:
                 if DBG: print(f"{DBGPFX}post-restore cache patch: {_e}")

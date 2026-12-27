@@ -79,7 +79,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
   - Canonical name shape: `<templated base> [user label …] [DPM marker …]<.ext>` — user `[label]` tokens and sidecar-owned DPM markers are preserved (configurable via `preserve_labels` / `preserve_markers` / `preserve_ext`).
   - `--naming [SCOPE]` previews (read-only, KEY-first table); `--naming --resolve [--try] [--yes]` applies — conflicts abort before any rename, sibling files (`.nfo`, `.srt`, …) follow automatically (as at every rename: a file whose folder cannot be listed keeps its name and counts as failed), and the cache is updated in-process. JSON log at `~/.my-plex/logs/naming_<TS>.json`.
   - `--naming --rename-list FILE` takes the names from a tab-separated file (columns `old`, `new`, `why`) instead of `NAMING_RULES`: a file may also get another episode number or go to another folder of its library. The preview lists every row, also those left alone (empty `new`) with their `why`. As with every `--naming --resolve` and `--revert`, a rename that failed is named, the others are done, and the run ends with exit status 1.
-  - An episode whose folder or number changes becomes a new item in Plex: its watched state, resume position, rating, labels and playlists are kept in `~/.my-plex/state-preservation` and given to the new item after the scan, to each episode of a double file; a stopped run is finished by the next `--resolve` or `--revert`. Plex keeps what was watched under the episode's number: a file that gets the number of one that moved away too gets its own state there, not that one's. `--rename` and `--renumber --fix` rename the same way.
+  - An episode whose folder or number changes becomes a new item in Plex: its watched state, resume position, rating, labels and playlists are kept in `~/.my-plex/state-preservation` and given to the new item after the scan, to each episode of a double file; a stopped run is finished by the next `--resolve` or `--revert`. Plex's scan moves what was watched from the episode a file leaves to the one it goes to, so along a row of renumbered files to the last: each file gets its own state back, "not watched" too, and so does a file that stays where another one joins or leaves it; files that become one episode get the state of the most watched. An episode watched after the rename and before the scan keeps that. `--rename` and `--renumber --fix` rename the same way.
   - Every applied rename records the FIRST original name as `naming_original` in `disk_map.json`; `--naming --revert [SCOPE]` restores it even across multiple `--naming` runs.
   - Items whose template references an empty/missing field are skipped (listed with `-V`), never crashed. See `my-plex --help naming`.
 - **On-disk file labels** — `[label]` markers embedded in filenames/directories, read during `--update-cache`, indexed for instant offline lookup
@@ -1010,6 +1010,14 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 - A show's Specials are a guide of their own, at `/<SHOW>/episodenguide/0/<ID>` with another ID than the seasons', its pages `/2`, `/3`, ... beside it; `/0/<ID of the seasons>` is no page.
 - Only `/<SHOW>` links it, by the text `Specials`. `/<SHOW>/episodenguide` lists the Specials below the seasons and names no ID for them.
 - Its episodes are numbered from 1 and marked up as those of a season.
+
+### 2026-12-27 11:40  #FROM:Plex Media Server.log and the Plex database (`metadata_item_settings`; Plex Media Server v1.43.6.11212-fa660d0cd), read only, a `--renumber --fix` of five episodes in a row
+
+- The scan logs `Migrating metadata settings from <GUID> -> <GUID>` for each file that goes to another number: the row of the item it leaves becomes the row of the item it goes to. Five such lines in one second carried the first episode's play count and date over four unwatched ones to the last.
+- Not seen, so not known: whether it does so when the item it leaves keeps another file, and whether it writes over what the item it goes to has. The tests' stand-in for Plex does both.
+- my-plex's cache holds no `guid` for an episode (0 of 14,857), so none can be compared.
+
+So after a rename the state of every episode concerned is set from what it was before, and Plex's is not trusted.
 
 ### 2026-12-27 10:05  #FROM:ffmpeg 9.1 (`ffmpeg -c copy` of 9 `.avi` and 2 `.mpg` files into `.mkv`, read only on the originals)
 
