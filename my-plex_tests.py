@@ -9085,10 +9085,11 @@ class TestFernsehserienGuide(unittest.TestCase):
                           for day, what, sender in days) + '</div>')
 
     def _read(self, pages: Mapping[str, str], on_disk: list[EpisodeTsvRow]) -> dict[str, EpisodeTsvRow]:
-        """The list ON_DISK once the show's guide, PAGES by season, was read: by episode"""
+        """The list ON_DISK once the show's guide, PAGES by season ('': the show's page), was read: by episode"""
         from unittest import mock
         title = '<title>Quiz Night (D) Episodenguide – fernsehserien.de</title>'
-        web = _web_answering({f'{self.SITE}quiz-night/episodenguide/{at}': title + page for at, page in pages.items()})
+        web = _web_answering({f'{self.SITE}quiz-night' + (f'/episodenguide/{at}' if at else ''): title + page
+                              for at, page in pages.items()})
         with mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
              contextlib.redirect_stdout(io.StringIO()):
             read = _scrape_fernsehserien_de(('Quiz Night',), {'slug': 'quiz-night', 'series_id': '7'}, on_disk)
@@ -9148,6 +9149,44 @@ class TestFernsehserienGuide(unittest.TestCase):
             'staffel-15/7': seasons + self._episode(15, 1, ('2014-09-15', 'Original-TV-Premiere', 'ORF 2'))}, [])
         self.assertEqual({at: row['date'] for at, row in rows.items()}, {
             'S01E01': '2000-05-29', 'S14E01': '2013-09-16', 'S14E02': '2013-09-23', 'S15E01': '2014-09-15'})
+
+    def test_the_specials_are_read_at_the_id_the_guide_links_them_with(self):
+        """The real case: the seasons are at /staffel-N/18967 and the Specials at /0/19455, linked from the show's
+        page, not from /episodenguide; /0/18967, which was asked for, is no page, and the list had not one of 167
+        Specials.  A spin-off with an id of its own is linked the same way."""
+        premiere = 'Deutsche TV-Premiere'
+        def link(show: str, at: str, name: str = 'x') -> str:
+            return f'<a data-event-category="liste-ausstrahlungsformen" href="/{show}/episodenguide/{at}">{name}</a>'
+        pages = {
+            '': link('other-show', '0/8', 'Specials') + link('quiz-night-d', '0/9', 'Quiz Night XL')
+                + link('quiz-night-d', 'staffel-1/7', 'bisher <span>3</span> Folgen') + link('quiz-night-d', '0/19455', 'Specials'),
+            'staffel-1/7': self._episode(1, 1, ('2000-05-29', premiere, 'RTL')),
+            'staffel-3/7': link('quiz-night-d', 'staffel-4/7') + self._episode(3, 1, ('2002-05-29', premiere, 'RTL')),
+            'staffel-4/7': self._episode(4, 1, ('2024-09-02', premiere, 'RTL')),
+            '0/8': self._episode(0, 1, ('1999-01-01', premiere, 'ARD')),
+            '0/9': self._episode(0, 2, ('1999-01-02', premiere, 'RTL')),
+            '0/19455': link('quiz-night-d', '0/19455/2') + self._episode(0, 121, ('2024-09-04', premiere, 'RTL')),
+            '0/19455/2': link('quiz-night-d', 'staffel-0/19455/1') + link('quiz-night-d', 'staffel-0/19455/3')
+                         + self._episode(0, 125, ('2024-10-17', premiere, 'RTL')),
+            '0/19455/3': self._episode(0, 167)}
+        specials = {'S00E121': '2024-09-04', 'S00E125': '2024-10-17', 'S00E167': ''}
+        first_season: EpisodeTsvRow = {'season': 1, 'episode': 1, 'date': '2000-05-29', 'title': 'As it was'}
+        fourth_season: EpisodeTsvRow = {'season': 4, 'episode': 1, 'date': '2024-09-02', 'title': 'As it was'}
+        for on_disk, seasons in ([], {'S01E01', 'S03E01', 'S04E01'}), ([first_season, fourth_season], {'S01E01', 'S03E01', 'S04E01'}):
+            with self.subTest(on_disk=len(on_disk)):
+                rows = self._read(pages, on_disk)
+                self.assertEqual({at: row['date'] for at, row in rows.items() if row['season'] == 0}, specials)
+                self.assertEqual({at for at, row in rows.items() if row['season']}, seasons)
+                if on_disk:     # a season before the last but one is not read again
+                    self.assertEqual(rows['S01E01'], first_season)
+
+    def test_the_specials_of_a_show_without_seasons_do_not_take_its_episodes_numbers(self):
+        """Its own episodes are season 0 in the list already."""
+        links = '<a href="/quiz-night-d/episodenguide/0/7">7</a><a href="/quiz-night-d/episodenguide/0/8">Specials</a>'
+        rows = self._read({'': links, '0/7': links + self._episode(0, 1, ('2016-02-13', 'TV-Premiere', 'ZDF')),
+                           '0/8': self._episode(0, 1, ('2015-01-01', 'TV-Premiere', 'ZDF'))
+                                  + self._episode(0, 2, ('2015-01-02', 'TV-Premiere', 'ZDF'))}, [])
+        self.assertEqual({at: row['date'] for at, row in rows.items()}, {'S00E01': '2016-02-13'})
 
 
 class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
@@ -9274,6 +9313,24 @@ class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
             _out, errors = self._missing('fernsehserien.de')
         self.assertEqual(errors, '')
         self.assertEqual(self._titles(), ['Alt 1.1', 'Alt 1.2', 'Neu 2.1', 'Neu 2.2', 'Neu 3.1', 'Neu 3.2'])
+
+    def test_specials_that_fail_leave_the_list_as_it_was(self) -> None:
+        """Their link, then their page."""
+        guide = {**self._guide(), self.SITE + 'tagesschau': '<a href="/tagesschau/episodenguide/0/6">Specials</a>'}
+        for refused in ('tagesschau', 'tagesschau/episodenguide/0/6'):
+            with self.subTest(refused):
+                before = self._list_on_disk()
+                with self._web({**guide, self.SITE + refused: TimeoutError('timed out')}):
+                    _out, errors = self._missing('fernsehserien.de')
+                self._assert_kept(before, errors, self.SITE + refused)
+
+    def test_specials_in_the_list_name_no_file_anew(self) -> None:
+        """The real case: 71 files S00Exx numbered by hand, some twice, many watched.  What
+        --rename, --renumber and --naming go by holds none of the guide's Specials."""
+        self._list_on_disk(episodes=('0.1', '0.2', '1.1'))
+        with self._web({}):
+            listed = self.mp.episode_list_of('Series:3295')
+        self.assertEqual((set(listed.rows), set(listed.by_day)), ({(1, 1)}, {'2001-01-01'}))
 
     def test_an_outage_never_replaces_the_list_by_another_sources(self) -> None:
         """TMDB answers all the while; a list that names its page, and one that does not."""

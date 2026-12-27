@@ -8241,7 +8241,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  - A source has updated its data (new episodes, corrections)")
             print("  - TSV files are corrupt or outdated")
             print("  - An episode of an earlier season is missing from the list: a refresh of")
-            print("    fernsehserien.de reads the last two seasons again, --force-tsv all")
+            print("    fernsehserien.de reads the last two seasons and the Specials again,")
+            print("    --force-tsv all seasons")
             print("  - You changed MISSING_EPISODES_SOURCE in config")
             print()
             print("Combine with --update-cache or --sort-new.")
@@ -37752,7 +37753,8 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
     1. episodenguide/staffel-N (or /0/ for seasonless shows) pages (structured, needs series_id)
     2. sendetermine pages (broadcast dates with episode links, works without series_id)
 
-    With --force-tsv every season is read again, else those from the last but one on.
+    With --force-tsv every season is read again, else those from the last but one on;
+    the Specials of a show with seasons, its season 0, each time.
 
     Raises _PageOfAnotherSeries at the first title that is not the series', and
     EpisodeSourceFailed at the first page the site does not answer with:
@@ -37797,17 +37799,33 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         last_linked = 0
         read: set[tuple[int, int]] = set()
 
-        s = start_season
-        while consecutive_empty < 2 or s <= last_linked:
+        def guides() -> Iterator[tuple[int, str]]:
+            """The parts of the guide to read, each as (season, the id its address ends with)."""
+            season = start_season
+            while consecutive_empty < 2 or season <= last_linked:
+                yield season, series_id
+                season += 1
+            if any(season > 0 for season, _episode in read):
+                # The Specials have an id of their own, which the show's page links by that
+                # name; a spin-off's guide it links the same way, by the spin-off's name.  A
+                # show without seasons is not asked for them: its own episodes are season 0
+                # here, and the two would share their numbers.
+                html = _fernsehserien_html(slug)
+                own = re.search(rf'href="/([^/"]+)/episodenguide/[^/"]+/{series_id}\b', html)
+                for specials_id in dict.fromkeys(re.findall(
+                        rf'href="/{re.escape(own.group(1) if own else slug)}/episodenguide/0/(\d+)"[^>]*>\s*Specials\s*<', html)):
+                    yield 0, specials_id
+
+        for s, guide_id in guides():
             # Paginate within each season: page 1 = no suffix, page 2+ = /2, /3, ...
             season_had_episodes = False
             page = 1
             while True:
                 if page == 1:
                     season_seg = '0' if s == 0 else f'staffel-{s}'
-                    html = _fernsehserien_html(f"{slug}/episodenguide/{season_seg}/{series_id}")
+                    html = _fernsehserien_html(f"{slug}/episodenguide/{season_seg}/{guide_id}")
                 else:
-                    html = _fernsehserien_html(f"{slug}/episodenguide/{s}/{series_id}/{page}")
+                    html = _fernsehserien_html(f"{slug}/episodenguide/{s}/{guide_id}/{page}")
                 if not html:
                     break  # no more pages for this season
 
@@ -37881,7 +37899,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
 
                 # Check for next page link (site uses both formats, and may have sent
                 # SLUG on to a newer address, which its links then name)
-                if re.search(rf'/episodenguide/(?:staffel-)?{s}/{series_id}/{page + 1}\b', html):
+                if re.search(rf'/episodenguide/(?:staffel-)?{s}/{guide_id}/{page + 1}\b', html):
                     page += 1
                     time.sleep(0.3)
                 else:
@@ -37891,7 +37909,6 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                 consecutive_empty = 0
             else:
                 consecutive_empty += 1
-            s += 1
             time.sleep(0.3)
 
     if not series_id or not existing_by_key:

@@ -96,6 +96,9 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     is replaced, its file kept beside
   - An episode's day is its first on TV, the day a recording names; a streaming service's, often some
     days before it, stands only where fernsehserien.de names no other
+  - A show's Specials are season 0 of its list, read again each time. TVDB's are left out, as are
+    those of a show without seasons on fernsehserien.de, whose own episodes are season 0. `--rename`
+    and `--renumber` go by the seasons alone: no `S00` file gets another name because of them
   - When a list is read again, what the source says of an episode now stands, its title and its day; what it does
     not say stays
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
@@ -1001,6 +1004,12 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-27 12:59  #FROM:https://www.fernsehserien.de/<SHOW>, .../<SHOW>/episodenguide and .../<SHOW>/episodenguide/0/<ID> (one show with 28 seasons and Specials)
+
+- A show's Specials are a guide of their own, at `/<SHOW>/episodenguide/0/<ID>` with another ID than the seasons', its pages `/2`, `/3`, ... beside it; `/0/<ID of the seasons>` is no page.
+- Only `/<SHOW>` links it, by the text `Specials`. `/<SHOW>/episodenguide` lists the Specials below the seasons and names no ID for them.
+- Its episodes are numbered from 1 and marked up as those of a season.
 
 ### 2026-12-27 10:05  #FROM:ffmpeg 9.1 (`ffmpeg -c copy` of 9 `.avi` and 2 `.mpg` files into `.mkv`, read only on the originals)
 
