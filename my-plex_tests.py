@@ -13021,6 +13021,25 @@ class TestDiskMap(unittest.TestCase):
         self.assertEqual(cls['action'], 'remux')
         self.assertEqual(cls['lang'], 'de')
 
+    def test_classify_codecs_as_plex_names_them_need_no_encode(self):
+        """Old .avi and .mpg files with mp2 sound were listed by --reencode, though
+        a stream copy does; so was all MPEG-1/2 video, and DTS, which Plex calls dca."""
+        for ext, vc, ac in (('.avi', 'mpeg4', 'mp2'), ('.mpg', 'mpeg1video', 'mp2'),
+                            ('.mpg', 'mpeg2video', 'ac3'), ('.avi', 'h264', 'dca')):
+            for languages, action, reasons in ((['de'], 'remux', []), ([], 'none', ['no_language'])):
+                with self.subTest(ext=ext, vc=vc, ac=ac, languages=languages):
+                    obj = self._mock_video_obj(ext=ext, vc=vc, ac=ac, audio_languages=languages,
+                                               filepath_override=f'/x/anonymous{ext}')
+                    main_mod, saved = self._set_dpm({})
+                    try:
+                        cls = _classify_migration_action(obj)
+                    finally:
+                        main_mod.DISK_PLEX_MAP = saved
+                    self.assertEqual(cls['action'], action)
+                    for reason in reasons:
+                        self.assertIn(reason, cls['reasons'])
+                    self.assertNotIn('needs_reencode_container', cls['reasons'])
+
     def test_classify_outdated_unsafe_codecs_is_reencode(self):
         obj = self._mock_video_obj(ext='.avi', vc='msmpeg4v3', ac='wmav2',
                                    audio_languages=['de'])
@@ -19053,6 +19072,37 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         # the remuxed track leads, 'unknown' leaves, the record takes the union
         self.assertEqual(movie['files'][version]['audio_languages'], ['de', 'en'])
         self.assertEqual(movie['audio_languages'], ['de', 'en'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is not installed')
+    def test_an_avi_with_b_frames_and_mp2_sound_is_remuxed_by_the_real_ffmpeg(self):
+        """An .avi gives a B-frame no display time: ffmpeg ended with "Can't write
+        packet with unknown timestamp", and the file stayed as it was."""
+        from unittest import mock
+        mp = self.mp
+
+        def pictures_and_sound(path: str) -> list[str]:
+            return [subprocess.run(
+                ['ffmpeg', '-v', 'error', '-nostdin', '-i', path, '-map', f'0:{stream}:0', '-fps_mode', 'passthrough',
+                 '-f', 'md5', '-'], capture_output=True, text=True, check=True).stdout for stream in ('v', 'a')]
+
+        with tempfile.TemporaryDirectory() as folder:
+            src, new = os.path.join(folder, 'a.avi'), os.path.join(folder, 'a.mkv')
+            subprocess.run(
+                ['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=128x96:rate=25',
+                 '-f', 'lavfi', '-i', 'sine=duration=2', '-c:v', 'mpeg4', '-bf', '2', '-c:a', 'mp2', src],
+                capture_output=True, check=True)
+            movie = _make_movie(1, 'A', src)
+            version = next(iter(movie['files']))
+            self._add('Movie:1', movie, src)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.multiple(mp, PLEX_DB_REMOTE_HOST=None, ALTERNATIVE_ROOTPATHS=[], READ_ONLY_MODE=False,
+                                     REMUX_TARGET_CONTAINER='mkv', REMUX_TRASH_ORIGINAL=False), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                ok = mp._remux_one_file('Movie:1', movie, version, {'filepath': src, 'lang': 'de'},   # pyright: ignore[reportArgumentType]  -- the two keys the remux reads
+                                        movie['files'][version])
+            self.assertIs(ok, True, out.getvalue() + err.getvalue())
+            self.assertEqual(sorted(os.listdir(folder)), ['a.avi', 'a.mkv'])
+            self.assertEqual(pictures_and_sound(new), pictures_and_sound(src))
 
     def test_remuxing_onto_another_file_s_name_starts_no_ffmpeg(self):
         """a.mp4 beside another a.mkv: the remux took a.mkv's name, and that

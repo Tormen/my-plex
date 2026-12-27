@@ -1943,10 +1943,11 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # Codecs that are safe to stream-copy ('-c copy') into the target
     # container.  An outdated-container file whose codec is OUTSIDE these
     # lists is NOT a remux candidate — it falls into --reencode under
-    # reason 'needs_reencode_container'.
-    'REMUX_VIDEO_CODECS_OK': ('h264', 'hevc', 'mpeg4', 'mpeg2', 'mpeg1',
+    # reason 'needs_reencode_container'.  Each is written as Plex names it:
+    # MPEG-1 video is 'mpeg1video', DTS sound is 'dca'.
+    'REMUX_VIDEO_CODECS_OK': ('h264', 'hevc', 'mpeg4', 'mpeg2video', 'mpeg1video',
                               'av1', 'vp9'),
-    'REMUX_AUDIO_CODECS_OK': ('aac', 'ac3', 'mp3', 'dts', 'opus',
+    'REMUX_AUDIO_CODECS_OK': ('aac', 'ac3', 'mp3', 'mp2', 'dca', 'opus',
                               'flac', 'vorbis', 'eac3'),
     # When True, --remux requires that an audio language is known
     # (Plex audio_languages OR a DPM disk2plex regex match) before
@@ -3383,6 +3384,7 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 # Video / audio codecs that can be stream-copied into the target
 # container (no transcode).  A file whose codecs are outside these
 # lists is NOT a --remux candidate (it would need a full re-encode).
+# Write each as Plex names it: mpeg1video, mpeg2video, dca (DTS sound).
 #
 # Default:
 {_fmt_default('REMUX_VIDEO_CODECS_OK', CONFIG_DEFAULTS['REMUX_VIDEO_CODECS_OK'])}
@@ -7132,7 +7134,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("Stream-copies outdated-container files (e.g. .avi/.mpg/.wmv) to the")
             print(f"configured target container (default: .{REMUX_TARGET_CONTAINER}) and attaches")
             print("the resolved audio language as track metadata.  No video / audio")
-            print("re-encoding — just `ffmpeg -c copy -map 0 -metadata:s:a:0 language=...`")
+            print("re-encoding — just")
+            print("`ffmpeg -fflags +genpts -i ... -c copy -map 0 -metadata:s:a:0 language=...`")
             print("on the Plex server via SSH.")
             print()
             print("DEFAULT: ALWAYS PREVIEW.  --yes commits.")
@@ -7147,6 +7150,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print(f"     (default: {', '.join(REMUX_VIDEO_CODECS_OK)})")
             print("  3. Audio codec ∈ REMUX_AUDIO_CODECS_OK")
             print(f"     (default: {', '.join(REMUX_AUDIO_CODECS_OK)})")
+            print("     (as Plex names them: dca is DTS)")
             print("  4. Bitrate ≤ REENCODE_THRESHOLD")
             print("     (high-bitrate items go to --reencode, not --remux)")
             print("  5. Audio language is known: either Plex's audio_languages, or a")
@@ -41214,6 +41218,9 @@ def _remux_one_file(cache_key: str, obj: MediaRecord, version: str, classificati
     # ffmpeg invocation (always on the Plex server)
     ffmpeg_args = [
         '-hide_banner', '-nostdin', '-y',
+        # An .avi stores no display times and an .mpg not one for each packet;
+        # Matroska refuses a packet without one, so ffmpeg works them out.
+        '-fflags', '+genpts',
         '-i', server_src,
         '-c', 'copy', '-map', '0',
         '-metadata:s:a:0', f'language={lang_3}',
