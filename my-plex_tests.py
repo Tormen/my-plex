@@ -1240,6 +1240,70 @@ class TestGlobalListScope(unittest.TestCase):
         self.assertIn('Usage:', self._list('--list', '--list-labels', '--help'))
 
 
+class TestLabelsInFileNames(unittest.TestCase):
+    """`my-plex --list label:vu` said 'No items match the filter.' and
+    --list-labels 'No labels found in media library.' while 225 names in the
+    cache carried [vu] and the completion offered it (2026-12-27): both read
+    Plex's own labels only, and --help labels promised the ones in names too.
+
+    The fixture gets [crime] in the name of Movie:1's file and of both episodes,
+    Plex's 'Crime' on Movie:1 and Movie:2, and Plex's 'gift' on Movie:3."""
+
+    def _run(self, *args: str, labelled: bool = True) -> str:
+        d = tempfile.mkdtemp(prefix='my-plex-labels-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        path = os.path.join(d, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache: dict[str, Any] = pickle.load(f)
+        records = cache['obj_by_id']
+        if labelled:
+            for key in ('Movie:1', 'Episode:12', 'Episode:13'):
+                for fi in records[key]['files'].values():
+                    fi['filepath'] = records[key]['file'] = fi['filepath'].replace('.mkv', ' [crime].mkv')
+                records[key]['ondisk_labels'] = collect_ondisk_labels_for_obj(records[key])
+            records['Movie:1']['labels'] = records['Movie:2']['labels'] = ['Crime']
+            records['Movie:3']['labels'] = ['gift']
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+        r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *args],
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def _counts(self, out: str) -> dict[str, int]:
+        rows = [line.split('|') for line in out.splitlines() if '|' in line]
+        return {name.strip(): int(count) for name, count in rows[1:]}
+
+    def test_the_filter_finds_a_label_in_a_name_and_one_of_plex(self):
+        for token in ('label:crime', 'label:CRIME'):
+            with self.subTest(token=token):
+                out = self._run('--list', token, 'type:movie')
+                self.assertIn('Movie:1', out)       # in its name and in Plex
+                self.assertIn('Movie:2', out)       # in Plex alone
+                self.assertNotIn('Movie:3', out)
+        self.assertIn('Series:10', self._run('--list', 'label:crime'))    # in its episodes' names alone
+        self.assertNotIn('Series:10', self._run('--list', 'label:gift'))
+        self.assertIn('No items match the filter.', self._run('--list', 'label:crim'))      # the whole label, no part
+
+    def test_list_labels_counts_what_the_filter_finds(self):
+        """Movie:1 carries the label twice and counts once; 'Crime' and
+        'crime' are one row, as label:NAME reads no case."""
+        self.assertEqual(self._counts(self._run('--list-labels')), {'Crime': 4, 'gift': 1})
+
+    def test_the_completion_offers_the_labels_list_labels_shows(self):
+        offered = self._run('--complete', 'labels').split()
+        self.assertEqual(sorted(offered), sorted(self._counts(self._run('--list-labels'))))
+
+    def test_the_label_column_shows_both_kinds_once(self):
+        out = self._run('--list', '+label:crime', 'type:movie')
+        self.assertEqual(out.count('Crime'), 2, out)     # one cell each for Movie:1 and Movie:2
+        self.assertNotIn('Crime, crime', out)
+
+    def test_a_library_without_labels_says_so(self):
+        self.assertIn('No labels found in media library.', self._run('--list-labels', labelled=False))
+
+
 class TestDuplicatesScope(unittest.TestCase):
     """`my-plex Episode:31626 --duplicates` printed all 1449 lines of the
     unscoped search, and its --resolve walked Episode:123922 first (2026-12-14):
@@ -30854,7 +30918,8 @@ _UNITTEST_SCOPES = {
     'refactor':   [TestRefactoredMethodNames, TestDeadCodeRemoval,
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
-    'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope],
+    'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope,
+                   TestLabelsInFileNames],
     'misc':       [TestResolveLogIsNeverOverwritten, TestListLabel, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,

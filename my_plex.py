@@ -5184,7 +5184,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Resolution: 'resolution:1080p'  'resolution:4k'  'resolution:720'")
             print("  Codec:      'codec:h265'  'codec:hevc'  'codec:h264'")
             print("  Year:       'year:2020'  'year>2015'  'year<2000'")
-            print("  Label:      'label:reencode'  (Plex label, exact match)")
+            print("  Label:      'label:reencode'  (Plex / on-disk label, exact match)")
             print("  Genre:      'genre:action'  (substring match)")
             print("  Director:   'director:scorsese'  'director:\"woody allen\"'  (substring)")
             print("  Size:       'size>1gb'  'size>500mb'  (file size on disk)")
@@ -8283,8 +8283,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex --add-label LABEL SCOPE     # Add label (--help add-label)")
             print("       my-plex --remove-label LABEL SCOPE  # Remove label (--help remove-label)")
             print()
-            print("Labels are Plex metadata tags. On-disk labels ([reencode], [vu@...]) are")
-            print("also indexed and searchable via label:NAME filter token.")
+            print("A label is a Plex metadata tag or an on-disk label: a [...] in the name of")
+            print("the file or its folder ([reencode], [vu@...]). --list-labels and label:NAME")
+            print("read both, whatever the case; --add-label and --remove-label change Plex's.")
+            print("--list-labels counts every item, those DEFAULT_SCOPE hides too.")
             print()
             print("--list-labels and --list-label are listings of their own: beside --list or")
             print("a filter they are refused. To filter a list by a label: --list label:NAME")
@@ -11161,6 +11163,28 @@ def build_ondisk_labels_index() -> dict[str, list[str]]:
             if lbl not in index:
                 index[lbl] = []
             index[lbl].append(key)
+    return index
+
+
+def item_labels(obj: Mapping[str, Any]) -> list[str]:
+    """The labels an item is found by: Plex's own, then those in its file and
+    folder names; one that differs only in case is the same label."""
+    labels: dict[str, str] = {}
+    for label in (*(obj.get('labels') or ()), *(obj.get('ondisk_labels') or ())):
+        text = str(label).strip()
+        if text:
+            labels.setdefault(text.lower(), text)
+    return list(labels.values())
+
+
+def items_by_label() -> dict[str, list[str]]:
+    """Every label of item_labels() -> the cache keys label:NAME finds by it,
+    under its first spelling."""
+    spelling: dict[str, str] = {}
+    index: dict[str, list[str]] = {}
+    for key, obj in PLEX_Media.OBJ_BY_ID.items():
+        for label in item_labels(obj):
+            index.setdefault(spelling.setdefault(label.lower(), label), []).append(key)
     return index
 
 
@@ -32752,12 +32776,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 return bool(y) and _c(y, _yr)
             return label, _year_fn
 
-        # --- Label (Plex labels list) ---
+        # --- Label (Plex or on-disk) ---
         if field == 'label':
             needle = val.lower()
             label_str = f"label:{val}"
             def _label_fn(obj: dict[str, Any], fi: dict[str, Any], _n: str = needle) -> bool:
-                return any(_n == str(l).lower() for l in (obj.get('labels') or ()))
+                return any(_n == l.lower() for l in item_labels(obj))
             return label_str, _label_fn
 
         # --- Genre ---
@@ -33374,7 +33398,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 'imdb_id':      _ext_ids.get('imdb', '') or '',
                 'tmdb_id':      _ext_ids.get('tmdb', '') or '',
                 'tvdb_id':      _ext_ids.get('tvdb', '') or '',
-                'labels':       ', '.join(str(l) for l in (obj.get('labels') or [])),
+                'labels':       ', '.join(item_labels(obj)),
                 'last_watched': obj.get('lastViewedAt') or 0,
                 'view_count':   obj.get('viewCount', 0) or 0,
             })
@@ -46208,11 +46232,10 @@ def list_all_labels() -> None:
     """List all labels and the count of media items for each"""
     global CACHE
 
-    # Load plex_labels_index from cache
     load_cache()
-    plex_labels_index: dict[str, list[str]] = CACHE.get('plex_labels_index', {})
+    labels = items_by_label()
 
-    if not plex_labels_index:
+    if not labels:
         print("No labels found in media library.")
         return
 
@@ -46220,25 +46243,22 @@ def list_all_labels() -> None:
     print("-" * 55)
 
     # Sort labels alphabetically
-    for label in sorted(plex_labels_index.keys()):
-        count = len(plex_labels_index[label])
+    for label in sorted(labels):
+        count = len(labels[label])
         print(f"{label:<40} | {count:<10}")
 
-    print(f"\nTotal: {len(plex_labels_index)} unique labels")
+    print(f"\nTotal: {len(labels)} unique labels")
 
 def list_items_with_label(label: str) -> None:
     """List all media items that have the specified label"""
     global CACHE
 
-    # Load plex_labels_index from cache
     load_cache()
-    plex_labels_index: dict[str, list[str]] = CACHE.get('plex_labels_index', {})
+    object_ids = [key for name, keys in items_by_label().items() if name.lower() == label.lower() for key in keys]
 
-    if label not in plex_labels_index:
+    if not object_ids:
         print(f"No media items found with label '{label}'.")
         return
-
-    object_ids = plex_labels_index[label]
 
     print(f"\nMedia items with label '{label}' ({len(object_ids)} items):")
     print(f"\n{'PLEX-ID':<10} | {'TYPE':<10} | {'TITLE':<60} | {'YEAR':<6} | FILEPATH")
@@ -50693,21 +50713,8 @@ def main():
                         seen.add(gs.lower())
                         print(gs)
         elif _complete_what in ('labels', 'label'):
-            # Combine Plex labels (obj['labels']) with on-disk labels parsed
-            # from filenames (obj['ondisk_labels']) — the label: filter and
-            # --add-label / --remove-label both accept either kind.
-            seen = set()
-            for obj in PLEX_Media.OBJ_BY_ID.values():
-                for lbl in (obj.get('labels') or []):
-                    ls = str(lbl).strip()
-                    if ls and ls.lower() not in seen:
-                        seen.add(ls.lower())
-                        print(ls)
-                for lbl in (obj.get('ondisk_labels') or []):
-                    ls = str(lbl).strip()
-                    if ls and ls.lower() not in seen:
-                        seen.add(ls.lower())
-                        print(ls)
+            for label in items_by_label():
+                print(label)
         sys.exit(0)
 
     # =====================================================================
