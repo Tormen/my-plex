@@ -93,7 +93,7 @@ SCRIPT_LICENSE_URL   = "https://www.gnu.org/licenses/gpl-3.0.html"
 import os
 import subprocess
 import sys
-from typing import IO, Any, Callable, Final, Literal, NoReturn, TYPE_CHECKING, TypedDict, cast
+from typing import IO, Any, Callable, Final, Literal, NoReturn, TYPE_CHECKING, TypedDict, cast, get_args
 
 import my_plex_boot as _boot
 import my_term  # every key prompt: the house key line (my-term's; in a checkout a link to it)
@@ -2067,8 +2067,9 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     #   AUTO_MARK_ON_DISK      (bool)  True  → --reencode writes labels automatically
     #                                  False → only --reencode --mark writes labels
     #   LABELTEXT_ON_DISK      (str)   Label string written into filename, e.g. "reencode"
-    #   REMOVE_EXISTING_LABELS (bool)  True → strip all existing [label] markers before writing,
-    #                                         unless the name left is another file's or folder's
+    #   REMOVE_EXISTING_LABELS (bool)  True → strip the other [label] markers before writing, never
+    #                                         the watched mark ([vu], [vu@2026-02-14]), and none
+    #                                         where the name left is another file's or folder's
     #                                  False → keep existing markers (default — respect manual tagging)
     'PROBLEMS2DISK': {
         'reencode': {
@@ -2972,7 +2973,7 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #     'reencode': {{
 #         'AUTO_MARK_ON_DISK':      True,    # True = auto-mark on --reencode; False = need --reencode --mark
 #         'LABELTEXT_ON_DISK':      'reencode',  # Text placed between markers, e.g. [reencode]
-#         'REMOVE_EXISTING_LABELS': False,   # True = strip the other [label] markers before writing
+#         'REMOVE_EXISTING_LABELS': False,   # True = strip the other [label] markers before writing, never [vu@...]
 #                                            # (kept where the name left is another file's or folder's)
 #     }},
 # }}
@@ -6326,7 +6327,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print( "      'reencode': {")
             print( "          'AUTO_MARK_ON_DISK':      True,   # --problems also marks automatically")
             print( "          'LABELTEXT_ON_DISK':      'reencode',")
-            print( "          'REMOVE_EXISTING_LABELS': False,  # True: strip other labels before adding,")
+            print( "          'REMOVE_EXISTING_LABELS': False,  # True: strip other labels, never [vu@...], before adding,")
             print( "                                            # unless the name left is another's")
             print( "      },")
             print( "  }")
@@ -41612,11 +41613,32 @@ def _without_label(name: str) -> str:
     return re.sub(r'\s*' + re.escape(_label_marker()), '', name).strip()
 
 
+def _is_watched_mark(label: str) -> bool:
+    """Whether LABEL, brackets included, says "watched": [vu] and [vu@2026-02-14],
+    and what DISK_PLEX_MAP's WATCHED patterns read, for a file or any folder."""
+    scopes: tuple[DpmScope, ...] = get_args(DpmScope)
+    return bool(_extract_legacy_vu_marker(label)) or any(
+        _strip_aspect_markers(label, 'WATCHED', scope) != label for scope in scopes)
+
+
+def _without_other_labels(name: str) -> str:
+    """NAME, without an extension, without its [labels] and the space before
+    them.  The watched mark stays: the day in it may stand nowhere else."""
+    label = _ondisk_label_pattern()
+
+    def _kept(run: re.Match[str]) -> str:
+        labels = [found.group(0) for found in re.finditer(label, run.group(0))]
+        marks = [text for text in labels if _is_watched_mark(text)]
+        return run.group(0) if marks == labels else ''.join(f' {mark}' for mark in marks)
+
+    return re.sub(r'(?:\s*' + label + ')+', _kept, name).strip()
+
+
 def _labelled_names(places: Iterable[str], file_paths: set[str], remove_existing: bool) -> dict[str, str]:
     """{each of PLACES, a folder or one of FILE_PATHS: its name with the
     [reencode] label}; one that carries it already keeps its name.
-    REMOVE_EXISTING takes every other label off first -- but none where the
-    name left is another file's or folder's, whatever the extension:
+    REMOVE_EXISTING takes every other label but the watched mark off first --
+    but none where the name left is another file's or folder's, whatever the extension:
     'Film [720p].mkv' and 'Film [1080p].mkv' would both become 'Film', and
     the rename of the second replace the first."""
     names = {p: _with_label(os.path.basename(p), is_file=p in file_paths) for p in places}
@@ -41626,11 +41648,11 @@ def _labelled_names(places: Iterable[str], file_paths: set[str], remove_existing
     def _key(path: str, stem: str) -> str:
         return os.path.join(os.path.dirname(path), stem).casefold()     # a Mac's disk ignores case
 
-    bare: dict[str, tuple[str, str]] = {}       # place → (its name without any label, its extension)
+    bare: dict[str, tuple[str, str]] = {}       # place → (its name without the other labels, its extension)
     for place, name in names.items():
         old_name = os.path.basename(place)
         stem, ext = os.path.splitext(old_name) if place in file_paths else (old_name, '')
-        plain = re.sub(r'\s*' + _ondisk_label_pattern(), '', stem).strip()
+        plain = _without_other_labels(stem)
         if name != old_name and plain and plain != stem:
             bare[place] = (plain, ext)
     if not bare:

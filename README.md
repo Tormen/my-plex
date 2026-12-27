@@ -199,7 +199,8 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 files `[reencode]` on disk: a movie, season or series folder when every cached
 file below it needs it, else the single file with its `.srt` / `.nfo`. With
 `REMOVE_EXISTING_LABELS` (in `PROBLEMS2DISK`) the other `[labels]` of that name go,
-unless the name left is another file's or folder's. A path that
+never the watched mark (`[vu@2026-02-14]`), and none where the name left is another
+file's or folder's. A path that
 contains one of `REENCODE_EXCLUDE_FILEPATH_CONTAINS`, in upper or lower case
 alike, is neither listed nor labelled.
 `--reencode --resolve [SCOPE]` encodes everything labelled:

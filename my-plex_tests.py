@@ -3581,6 +3581,34 @@ class TestOndiskLabels(unittest.TestCase):
                                 self.assertEqual(renames, [])
                     self.assertEqual(renames, renamed)
 
+    def test_reencode_mark_never_removes_the_watched_mark(self):
+        """REMOVE_EXISTING_LABELS True took '[vu@2026-02-14]' off with the other
+        labels, and the day the film was watched was lost."""
+        from unittest import mock
+        lib = '/lib/library1'
+        own_map = {'WATCHED': {'scope': ['movie_dir'], 'values': {True: {'disk2plex': [r'\[seen (?P<WATCHED_DATE>[-\d]+)\]']}}}}
+        cases: list[tuple[dict[str, Any], str, str]] = [
+            # DISK_PLEX_MAP, the path of Movie:1 below its library, the new name of the file or its folder
+            ({}, 'Film [vu@2026-02-14].mkv', 'Film [vu@2026-02-14] [reencode].mkv'),
+            ({}, 'Film [vu].mkv', 'Film [vu] [reencode].mkv'),
+            ({}, 'Film [VU@2026-02].mkv', 'Film [VU@2026-02] [reencode].mkv'),
+            ({}, 'Film [vu@2026-02-14] [other].mkv', 'Film [vu@2026-02-14] [reencode].mkv'),
+            ({}, 'Film [other][vu@2026-02-14].mkv', 'Film [vu@2026-02-14] [reencode].mkv'),
+            ({}, 'Film[vu@2026-02-14] cut [other].mkv', 'Film[vu@2026-02-14] cut [reencode].mkv'),
+            ({}, 'Film [vudu].mkv', 'Film [reencode].mkv'),
+            ({}, 'Film (2023) [other] [vu@2026-02-14]/Film.mkv', 'Film (2023) [vu@2026-02-14] [reencode]'),
+            ({}, 'Film (2023) [seen 2026-02-14]/Film.mkv', 'Film (2023) [reencode]'),
+            (own_map, 'Film (2023) [other] [seen 2026-02-14]/Film.mkv', 'Film (2023) [seen 2026-02-14] [reencode]')]
+        for disk_plex_map, path, new_name in cases:
+            with self.subTest(path=path, own_map=bool(disk_plex_map)), \
+                    mock.patch.object(_main_module(), 'DISK_PLEX_MAP', disk_plex_map), \
+                    mock.patch.object(_main_module(), 'PROBLEMS2DISK', {'reencode': {'REMOVE_EXISTING_LABELS': True}}):
+                renames = self._on_library({'Movie:1': _make_movie(1, 'Film', f'{lib}/{path}', filesize=5_000_000_000)},
+                                           cache=self.LIBRARY1)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    PLEX_Media._mark_reencode_candidates_on_disk(['Movie:1'], None, 'reencode', True, False)
+                self.assertEqual(renames, [(f"{lib}/{path.split('/')[0]}", new_name)])
+
     def test_reencode_mark_keeps_the_labels_two_versions_differ_by(self):
         """REMOVE_EXISTING_LABELS True: 'e1 [1080p].mkv' and 'e1 [720p].mkv'
         would both become 'e1 [reencode].mkv', the second replacing the first."""
