@@ -1005,6 +1005,14 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2026-12-27 12:00  #FROM:https://developer.plex.tv/pms/ (API 1.2.5, "Supported in PMS >= 1.43.6")
+
+- What is playing now can be asked: `GET /status/sessions`; `/:/eventsource/notifications` and `/:/websocket/notifications` stream the server's events.
+- What can be changed: `PUT /:/rate` (0 to 10 on an item), `PUT /library/metadata/{ids}` (title, sort title); playlists can be created. All of it needs a user's token.
+- It says nothing of extensions inside Plex's own apps, so whether there are any is not known. https://support.plex.tv refuses automated reading (403) and was not read.
+
+So a page of one's own can show the episode now playing and take a word about it; a button inside Plex's apps is unproven.
+
 ### 2026-12-27 12:59  #FROM:https://www.fernsehserien.de/<SHOW>, .../<SHOW>/episodenguide and .../<SHOW>/episodenguide/0/<ID> (one show with 28 seasons and Specials)
 
 - A show's Specials are a guide of their own, at `/<SHOW>/episodenguide/0/<ID>` with another ID than the seasons', its pages `/2`, `/3`, ... beside it; `/0/<ID of the seasons>` is no page.
