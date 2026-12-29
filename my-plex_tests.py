@@ -1343,6 +1343,140 @@ class TestCodecNames(unittest.TestCase):
         self.assertEqual(set(offered.group(1).split()) - set(self.TYPED), set())
 
 
+class TestNotEqual(unittest.TestCase):
+    """`my-plex --offline --list 'codec!=h264'` printed the same 5416 lines as
+    codec:h264, byte for byte (2026-12-29): the text fields took `!=` and never
+    read it, so a scope written to leave the h264 files out picked exactly them.
+
+    The fixture's movies get one codec each, Movie:5 none at all."""
+
+    CODECS = {'Movie:1': 'hevc', 'Movie:2': 'h264', 'Movie:3': 'av1', 'Movie:4': 'mpeg4', 'Movie:5': None}
+    # every text field -> a value some items of the fixture have and others lack
+    TEXT_VALUES = {'resolution': '720', 'codec': 'h264', 'label': 'keep', 'genre': 'comedy',
+                   'director': 'nobody', 'directors': 'nobody', 'country': 'france', 'countries': 'france',
+                   'lang': 'de', 'language': 'german', 'subs': 'en', 'sub': 'en', 'subtitle': 'en',
+                   'subtitles': 'en', 'original_language': 'fr', 'originallang': 'fr', 'original_lang': 'fr',
+                   'watched': 'yes', 'library': 'library1', 'type': 'movie', 'layout': 'movie',
+                   'title': 'irgendein', 'originaltitle': 'irgendein', 'ep': 'irgendein', 'episode': 'irgendein'}
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix='my-plex-not-equal-')
+        self.addCleanup(shutil.rmtree, self._dir, True)
+        self._conf = _fixture_library(self._dir)
+        path = os.path.join(self._dir, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache: dict[str, Any] = pickle.load(f)
+        self.objects: dict[str, dict[str, Any]] = cache['obj_by_id']
+        for key, codec in self.CODECS.items():
+            self.objects[key]['video_codec'] = codec
+        # Movie:2 has every value the fixture gives to nobody
+        self.objects['Movie:2'].update({
+            'resolution': '720p', 'resolution_full': '1280x720', 'labels': ['keep'], 'directors': ['Nobody'],
+            'countries': ['France'], 'subtitle_languages': ['en'], 'original_language': 'fr',
+            'addedAt': 1600000000})     # 2020; the others 2023
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+
+    def _run(self, *args: str) -> 'subprocess.CompletedProcess[str]':
+        return subprocess.run([sys.executable, MAIN_SCRIPT, '--config', self._conf, '--offline', *args],
+                              capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+
+    def _movies(self, *args: str) -> set[str]:
+        r = self._run(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return set(re.findall(r'\bMovie:\d+', r.stdout))
+
+    def test_codec_is_not_h264_lists_every_item_but_the_h264_ones(self):
+        r = self._run('--list', 'codec!=h264')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Movie:6 and the episodes keep the fixture's h264
+        self.assertEqual(set(re.findall(r'\b(?:Movie|Episode|Season|Series):\d+', r.stdout)),
+                         {'Movie:1', 'Movie:3', 'Movie:4', 'Movie:5'}, r.stdout)
+
+    def test_every_text_field_not_equal_is_the_opposite_of_equal(self):
+        from unittest import mock
+        m = _main_module()
+        fields = {f for f in m._SCOPE_FILTER_FIELDS if f not in m._NUMBER_FILTER_FIELDS}
+        # writer and actor are display columns: no filter reads them, whatever the operator
+        self.assertEqual(fields - {'writer', 'writers', 'actor', 'actors'}, set(self.TEXT_VALUES) - {'ep', 'episode'})
+
+        # not in the file: a listing leaves a watched movie out by itself
+        self.objects['Movie:2']['viewCount'] = 1
+
+        def matching(expr: str) -> set[str]:
+            parsed = m.PLEX_Media._parse_filter_sub_expr(expr)
+            self.assertIsNotNone(parsed, expr)
+            return {key for key, obj in self.objects.items()
+                    if any(parsed[1](obj, fi) for fi in list(obj['files'].values()) or [{}])}
+
+        def layout(filepath: str) -> str:
+            return 'series' if '/S01/' in filepath else 'movie'
+
+        with mock.patch.object(m, '_lookup_layout_for_filepath', layout):
+            for field, value in self.TEXT_VALUES.items():
+                with self.subTest(field=field):
+                    equal = matching(f'{field}:{value}')
+                    self.assertTrue(equal, 'the control: `:` finds something')
+                    self.assertEqual(matching(f'{field}!={value}'), set(self.objects) - equal)
+
+    def test_an_order_on_a_text_field_is_refused_with_the_reason(self):
+        m = _main_module()
+        for field, value in self.TEXT_VALUES.items():
+            for op in ('<', '<=', '>', '>=', '!'):
+                with self.subTest(field=field, op=op):
+                    self.assertIsNone(m.PLEX_Media._parse_filter_sub_expr(f'{field}{op}{value}'))
+        for expr, reason in (('codec<h264', 'codec is text, it has no order for <'),
+                             ('title>=some', 'title is text, it has no order for >=')):
+            with self.subTest(expr=expr):
+                r = self._run('--list', expr)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn(reason, r.stdout + r.stderr)
+                self.assertNotIn('Movie:', r.stdout)
+
+    def test_a_number_field_takes_equal_and_not_equal_and_no_lone_mark(self):
+        m = _main_module()
+        for field in m._NUMBER_FILTER_FIELDS:
+            with self.subTest(field=field):
+                self.assertIsNone(m.PLEX_Media._parse_filter_sub_expr(f'{field}!3'))
+                # what `--help list` promises for every field
+                for op in (':', '=', '==', '!='):
+                    self.assertIsNotNone(m.PLEX_Media._parse_filter_sub_expr(f'{field}{op}3'), op)
+        # 1800000 bytes in 7200 s are 0.002 Mbps
+        record, file_info = {'duration': 7_200_000}, {'filesize': 1_800_000}
+        for expr, wanted in (('bitrate:0.002', True), ('bitrate=0.002', True), ('bitrate==0.002', True),
+                             ('bitrate!=0.002', False), ('bitrate:3', False), ('bitrate!=3', True)):
+            with self.subTest(expr=expr):
+                self.assertIs(m.PLEX_Media._parse_filter_sub_expr(expr)[1](record, file_info), wanted)
+        self.assertEqual(m.PLEX_Media._parse_filter_sub_expr('=2')[0], 'title~2', 'a bare `=2` is no bitrate')
+
+    def test_added_not_in_a_year(self):
+        self.assertEqual(self._movies('--list', 'added:2020'), {'Movie:2'})
+        self.assertEqual(self._movies('--list', 'added!=2020'), {f'Movie:{n}' for n in (1, 3, 4, 5, 6)})
+
+    def test_as_typed_without_list(self):
+        every = {f'Movie:{n}' for n in range(1, 7)}
+        for typed, wanted in {('codec!=h264',): every - {'Movie:2', 'Movie:6'},
+                              ('title!=irgendein', 'type:movie'): every - {'Movie:3'},
+                              ('NOT', 'codec!=h264', 'AND', 'library:library1'): {'Movie:2', 'Movie:6'},
+                              # it injected `--type movie`, whatever the operator
+                              ('-type!=movie',): set[str](),
+                              ('type!=movie',): set[str]()}.items():
+            with self.subTest(typed=typed):
+                self.assertEqual(self._movies(*typed), wanted)
+
+    def test_a_command_scope_leaves_the_same_items_out(self):
+        """The scope of the commands that change files, resolved as they do."""
+        from unittest import mock
+        m = _main_module()
+        with mock.patch.object(m.PLEX_Media, 'OBJ_BY_ID', self.objects):
+            for equal, not_equal in (('codec:h264', 'codec!=h264'), ('type:movie', 'type!=movie')):
+                with self.subTest(scope=not_equal):
+                    self.assertEqual([key for key, _ in m._get_universal_scope([not_equal])],
+                                     [key for key, _ in m._get_universal_scope(['NOT', equal])])
+            self.assertEqual({key for key, _ in m._get_universal_scope(['type!=movie'])},
+                             {'Series:10', 'Season:11', 'Episode:12', 'Episode:13'})
+
+
 class TestDuplicatesScope(unittest.TestCase):
     """`my-plex Episode:31626 --duplicates` printed all 1449 lines of the
     unscoped search, and its --resolve walked Episode:123922 first (2026-12-14):
@@ -13883,7 +14017,7 @@ class TestUncataloguedFolderMove(unittest.TestCase):
         """_get_universal_scope must route layout:-bearing token lists to the compound parser
         (otherwise per-token set-intersection would miss uncatalogued folders)."""
         src = self._read_script()
-        self.assertIn("any(re.match(r'^layout[:=]', t, re.IGNORECASE) for t in real_tokens)", src)
+        self.assertIn("if _filters_on('layout', real_tokens):", src)
 
     def test_cmd_move_handles_folder_type(self):
         """cmd_move must branch on type_str=='Folder' and SSH-mv the whole directory."""
@@ -31886,7 +32020,7 @@ _UNITTEST_SCOPES = {
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
     'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope,
-                   TestLabelsInFileNames, TestCodecNames],
+                   TestLabelsInFileNames, TestCodecNames, TestNotEqual],
     'misc':       [TestResolveLogIsNeverOverwritten, TestListLabel, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,

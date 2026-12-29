@@ -5024,7 +5024,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  title (free text)   'Le Samouraï'    bodyguard")
             print("                      (or original title; a series or season: its episodes too)")
             print()
-            print("  filter expression   field:value   field>value   field<value   field=value")
+            print("  filter expression   field:value   field=value   (is)")
+            print("                      field!=value                (is not)")
+            print("                      field>value   field<value   (also >= <=; numbers only)")
             print("    type:movie / type:series / type:season / type:episode  (PLEX object type)")
             print("    layout:movie / layout:series / layout:season / layout:episode (on-disk shape)")
             print("    lang:fr / language:german / lang:en       (audio language)")
@@ -5210,7 +5212,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  watched:yes       → --watched")
             print("  resolution:1080p  → filter expression")
             print("  codec:h265        → filter expression")
-            print("  Operators: < > <= >= = !=")
+            print("  Operators: = (or :)  !=  for every field; != lists what = leaves out,")
+            print("                           of a number field only the items that have the number")
+            print("             < > <= >=     for numbers only: bitrate year size duration")
+            print("                           rating stars critics added")
             print()
             print("DISPLAY COLUMNS (bare field name — no filtering, just adds column):")
             print("  title             → adds TITLE column to output")
@@ -32651,20 +32656,27 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
           Critics:    'critics>80'  (Rotten Tomatoes Tomatometer only; empty for IMDB/TMDB)
           Added:      'added>2024'  (year comparison on addedAt unix timestamp)
 
+        A text field takes `:` or `=` (is) and `!=` (is not: every item the
+        `=` form leaves out, one without a value included).  Only the number
+        fields (_NUMBER_FILTER_FIELDS) also take < <= > >=.
+
         Returns (display_label, fn) or None if not parseable.
         fn(obj) -> bool where obj is a cache dict (Movie or Episode level).
         fn takes an optional file_info dict as second arg for file-level fields.
         """
         # A predicate reads a cached record of any type, a collection, or a synthetic Folder
         # record, and one version's file entry (or {}): their keys vary by shape.
+        def _same(a: float, b: float) -> bool:
+            return abs(float(a) - float(b)) < 0.001 if isinstance(a, float) or isinstance(b, float) else a == b
         _OPS: dict[str, Callable[[float, float], bool]] = {
             '<': lambda a, b: a < b,
             '<=': lambda a, b: a <= b,
             '>': lambda a, b: a > b,
             '>=': lambda a, b: a >= b,
-            '=': lambda a, b: abs(float(a) - float(b)) < 0.001 if isinstance(a, float) or isinstance(b, float) else a == b,
-            '!=': lambda a, b: a != b,
+            '=': _same,
+            '!=': lambda a, b: not _same(a, b),
         }
+        _IS: Final = (':', '=', '==', ':=')     # the forms of `=`
 
         sub = sub_expr.strip()
 
@@ -32751,16 +32763,30 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     return True
                 return f"+{_display_field}", _display_fn
 
+        # --- Text field: `!=` negates the `=` form, an order does not exist ---
+        _text_re = _TEXT_FILTER_ODD_OP_RE.match(sub)
+        if _text_re:
+            if _text_re.group('op') != '!=':
+                return None
+            _text_field, _text_val = _text_re.group('field').lower(), _text_re.group('val').strip()
+            _is = PLEX_Media._parse_filter_sub_expr(f"{_text_field}={_text_val}")
+            if _is is None:
+                return None
+            _is_fn = _is[1]
+            def _is_not_fn(obj: dict[str, Any], fi: dict[str, Any]) -> bool:
+                return not _is_fn(obj, fi)
+            return f"{_text_field}!={_text_val}", _is_not_fn
+
         # --- Bitrate: bare '<N' '>N' or 'bitrate OP N [unit]' ---
         _bitrate_re = re.match(
             r'^(?:(?:bitrate|mb_per_hour|mbph)\s*)?'
-            r'(?P<op>[<>]=?|[!=]=)\s*'
+            r'(?P<op>[<>]=?|[!=]=|(?<=.)[:=])\s*'     # a bare `=2` is no bitrate
             r'(?P<value>[\d.]+)\s*'
             r'(?P<unit>mbps|mb/h(?:our|r)?|mb_per_hour)?$',
             sub, re.IGNORECASE
         )
         if _bitrate_re:
-            op    = _bitrate_re.group('op')
+            op    = '=' if _bitrate_re.group('op') in _IS else _bitrate_re.group('op')
             value = float(_bitrate_re.group('value'))
             unit  = (_bitrate_re.group('unit') or '').lower()
             is_mbph = 'mb' in unit and 'h' in unit
@@ -32935,7 +32961,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         field = _field_re.group('field').lower()
         raw_op = _field_re.group('op')
         val   = _field_re.group('val').strip().strip("'\"")
-        op    = '=' if raw_op in (':', '=', '==') else raw_op
+        op    = '=' if raw_op in _IS else raw_op
+        if op not in _OPS:      # a lone `!`
+            return None
 
         # --- Resolution ---
         if field == 'resolution':
@@ -33247,13 +33275,14 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             elif op in ('>', '>='):
                 ts_threshold = int(_dt.datetime(yr + (0 if op == '>=' else 1), 1, 1).timestamp()) - 1
             else:
-                # '=' means year matches
+                # '=' means year matches, '!=' that it is another one
                 ts_start = int(_dt.datetime(yr, 1, 1).timestamp())
                 ts_end   = int(_dt.datetime(yr + 1, 1, 1).timestamp()) - 1
-                label = f"added:{yr}"
-                def _added_eq_fn(obj: dict[str, Any], fi: dict[str, Any], _s: int = ts_start, _e: int = ts_end) -> bool:
+                label = f"added {op} {yr}"
+                def _added_eq_fn(obj: dict[str, Any], fi: dict[str, Any], _s: int = ts_start, _e: int = ts_end,
+                                 _same: bool = op == '=') -> bool:
                     t = obj.get('addedAt') or 0
-                    return _s <= t <= _e
+                    return bool(t) and (_s <= t <= _e) == _same
                 return label, _added_eq_fn
             cmp = _OPS.get(op, lambda a, b: False)
             label = f"added {op} {yr}"
@@ -33479,7 +33508,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         }
         _active_fields: set[str] = set()
         for lbl, _ in filters:
-            tok = re.split(r'[\s:~]', lbl)[0].lstrip('+').lower()
+            tok = re.split(r'[\s:~!]', lbl)[0].lstrip('+').lower()
             field_name = _LABEL_TO_FIELD.get(tok, tok)
             _active_fields.add(field_name)
         if media_type:    _active_fields.add('type')
@@ -39190,6 +39219,22 @@ _SCOPE_FILTER_RE = re.compile(
     r'(?P<op>[<>]=?|[:=!~]=?)(?P<val>.+)$',
     re.IGNORECASE
 )
+# The fields holding a number: they alone have an order (< <= > >=).
+_NUMBER_FILTER_FIELDS: Final = ('bitrate', 'year', 'size', 'duration', 'rating', 'stars', 'critics', 'added')
+# A text field with an operator other than `:` / `=` / `~`: `!=` is its
+# opposite, an order is refused.
+_TEXT_FILTER_ODD_OP_RE: Final = re.compile(
+    r'^(?P<field>' + '|'.join(f for f in _SCOPE_FILTER_FIELDS if f not in _NUMBER_FILTER_FIELDS) + r'|ep|episode)'
+    r'(?P<op>[<>]=?|!=)(?P<val>.+)$',
+    re.IGNORECASE
+)
+# A word that already says it searches titles: no `title~` goes in front of it.
+_TITLE_FILTER_RE: Final = re.compile(r'^(?:(?:title|originaltitle|ep|episode)(?:[~:=<>]|!=)|~)', re.IGNORECASE)
+
+
+def _filters_on(field: str, leaves: list[str]) -> bool:
+    """True when one of the filter's sub-expressions is on `field`, whichever its operator."""
+    return any(re.match(rf'^{field}[:=!]', leaf, re.IGNORECASE) for leaf in leaves)
 
 
 def _is_scope_filter_token(token: object) -> TypeGuard[str]:
@@ -39399,7 +39444,12 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
                 parsed = PLEX_Media._parse_filter_sub_expr(f'library:{atom}')
                 if parsed:
                     return parsed
-            err("00179", f"Cannot parse filter sub-expression: {atom!r}\n"
+            _odd_op = _TEXT_FILTER_ODD_OP_RE.match(atom)
+            _reason = (f" -- {_odd_op.group('field')} is text, it has no order for {_odd_op.group('op')}"
+                       if _odd_op and _odd_op.group('op') != '!=' else "")
+            err("00179", f"Cannot parse filter sub-expression: {atom!r}{_reason}\n"
+                      f"  Operators: `:` or `=` (is), `!=` (is not);  < <= > >= only for\n"
+                      f"  {' / '.join(_NUMBER_FILTER_FIELDS)}\n"
                       f"  Supported fields: bitrate / resolution / codec / year / label /\n"
                       f"  genre / size / duration / rating / stars / critics / added /\n"
                       f"  watched / lang / subs / director / country / original_lang /\n"
@@ -39481,12 +39531,8 @@ def _resolve_scope_filter_expr(expr: str | list[str]) -> list[ScopeItem]:
     if combined_fn is None:
         return []
 
-    has_type_filter = any(
-        re.match(r'^type[:=]', leaf, re.IGNORECASE) for leaf in leaves
-    )
-    has_layout_filter = any(
-        re.match(r'^layout[:=]', leaf, re.IGNORECASE) for leaf in leaves
-    )
+    has_type_filter = _filters_on('type', leaves)
+    has_layout_filter = _filters_on('layout', leaves)
 
     items: list[ScopeItem] = []
     seen: set[str] = set()
@@ -39652,7 +39698,7 @@ def _get_universal_scope(scope_tokens: ScopeTarget) -> list[ScopeItem]:
     # uncatalogued series-shaped wrappers in that library.  Route the WHOLE
     # token list through the compound filter pipeline (which natively
     # surfaces uncatalogued folders when layout: is present).
-    if any(re.match(r'^layout[:=]', t, re.IGNORECASE) for t in real_tokens):
+    if _filters_on('layout', real_tokens):
         return _resolve_scope_filter_expr(real_tokens)
 
     # Multi-token: intersect per-token key sets.
@@ -50792,7 +50838,7 @@ def main():
             # things like `-V` / `--debug` still work after the marker.
             if not arg.startswith('-'):
                 # v2.56: avoid double-prefix when user already typed `title~…`.
-                _filter_exprs.append(arg if arg.startswith(('title~','title:','title=','originaltitle~','originaltitle:','originaltitle=','~')) else f"title~{arg}")
+                _filter_exprs.append(arg if _TITLE_FILTER_RE.match(arg) else f"title~{arg}")
                 _translations.append((arg, f"--list search (after --): title~{arg}"))
                 _i += 1
                 continue
@@ -50897,7 +50943,7 @@ def main():
                     _filter_cols.append((len(_translations) - 1, _field_cols(_pm.group('field'))))
             elif _explicit_library_used:
                 # v2.56: avoid double-prefix when user already typed `title~…`.
-                _filter_exprs.append(arg if arg.startswith(('title~','title:','title=','originaltitle~','originaltitle:','originaltitle=','~')) else f"title~{arg}")
+                _filter_exprs.append(arg if _TITLE_FILTER_RE.match(arg) else f"title~{arg}")
                 _translations.append((arg, f"--list atom (inside parens, explicit library:): title~{arg}"))
             else:
                 _filter_exprs.append(arg)
@@ -50940,7 +50986,7 @@ def main():
             op    = _mnb.group('op')
             val   = _mnb.group('val')
             expr  = ''
-            if field == 'type':
+            if field == 'type' and op in (':', '=', '=='):
                 # type is Cat-A: translate to --type flag, then mark column hidden
                 _inject_flags += ['--type', val]
                 _translations.append((arg, f"--type {val}  (and hide TYPE column)"))
@@ -51007,7 +51053,7 @@ def main():
                           and (_explicit_library_used or not is_library_name(arg)))
             if _is_search and not arg.startswith('-'):
                 # v2.56: avoid double-prefix when user already typed `title~…`.
-                _filter_exprs.append(arg if arg.startswith(('title~','title:','title=','originaltitle~','originaltitle:','originaltitle=','~')) else f"title~{arg}")
+                _filter_exprs.append(arg if _TITLE_FILTER_RE.match(arg) else f"title~{arg}")
                 _typed[_filter_exprs[-1]] = arg
                 _translations.append((arg, f"--list search: title~{arg}"))
                 if DBG: print(f" ~~~ Search token '{arg}' → title~{arg}", file=sys.stderr)
