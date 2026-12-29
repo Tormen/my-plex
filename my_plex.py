@@ -42826,14 +42826,30 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
     sys.exit(1 if run.failed else 0)
 
 
+def _markers_to_transfer(sidecar: Mapping[str, dict[str, Any]], path: str, is_dir: bool = False) -> dict[str, str]:
+    """The markers of the file or folder PATH: those its sidecar entry tracks, else
+    the [vu] in its name; empty when there is neither.  An entry that --naming
+    alone wrote tracks no markers, so the name decides there too."""
+    tracked: dict[str, str] = sidecar.get(path, {}).get('markers') or {}
+    if tracked:
+        return tracked
+    name = os.path.basename(path)
+    from_name, ts_source = _migrate_legacy_vu_sidecar(name, is_dir=is_dir)
+    if from_name is None:
+        return {}
+    if VRB:
+        print(f"  Registered marker from {'dir ' if is_dir else ''}{name} ({ts_source})")
+    return from_name['markers']
+
+
 def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | None = None,
                               sidecar: dict[str, dict[str, Any]] | None = None
                               ) -> tuple[bool, str, dict[str, dict[str, Any]]]:
     """Transfer disk map markers from one file to another (for duplicate resolution).
 
-    Looks up src_path in sidecar, applies those markers to dst_path.
-    Also handles legacy VU migration: if src has a [vu] marker but no sidecar entry,
-    creates a synthetic entry before transferring.
+    Applies the markers of src_path (_markers_to_transfer) to dst_path, in place of
+    those my-plex wrote there; when src_path has none, dst_path keeps its name.
+    The sidecar entry of src_path goes either way.
 
     Args:
         src_path: Source filepath (being trashed/removed)
@@ -42843,7 +42859,8 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
                  If provided, caller is responsible for saving.
 
     Returns:
-        tuple: (success, new_dst_path, sidecar) — success bool, updated dst path, sidecar dict
+        tuple: (success, new_dst_path, sidecar) — success bool (False too when there
+        was nothing to transfer), updated dst path, sidecar dict
 
     A transferred WATCHED marker is recorded without what it was written on: it
     may have been handwritten on the source, which is gone, so --strip keeps it.
@@ -42853,16 +42870,9 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
         loaded: dict[str, dict[str, Any]] = load_disk_map_sidecar()
         sidecar = loaded
 
-    src_entry = sidecar.get(src_path)
-
-    # Legacy VU migration: detect [vu] marker on source without sidecar entry
-    if not src_entry:
-        src_basename = os.path.basename(src_path)
-        src_entry, ts_source = _migrate_legacy_vu_sidecar(src_basename)
-        if src_entry and VRB:
-            print(f"  Registered marker from {src_basename} ({ts_source})")
-
-    if not src_entry:
+    src_markers = _markers_to_transfer(sidecar, src_path)
+    sidecar.pop(src_path, None)
+    if not src_markers:
         if owns_sidecar:
             save_disk_map_sidecar(sidecar)
         return (False, dst_path, sidecar)
@@ -42872,12 +42882,12 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
 
     # Strip any existing markers from destination
     dst_sidecar_entry = sidecar.get(dst_path)
-    if not any(aspect.upper() == 'WATCHED' for aspect in src_entry['markers']):
+    if not any(aspect.upper() == 'WATCHED' for aspect in src_markers):
         dst_sidecar_entry = _without_unproven_watched(dst_sidecar_entry, dst_path, remote_host)
     clean_dst = strip_our_markers(dst_basename, dst_sidecar_entry)
 
     # Apply source markers to destination
-    new_basename = apply_markers(clean_dst, src_entry['markers'])
+    new_basename = apply_markers(clean_dst, src_markers)
 
     new_dst_path = dst_path
     transfer_success = True
@@ -42885,16 +42895,12 @@ def transfer_disk_map_markers(src_path: str, dst_path: str, remote_host: str | N
         new_dst_path = os.path.join(dst_dir, new_basename)
         rename_ok, _ = rename_file(dst_path, new_basename, remote_host)
         if rename_ok:
-            update_sidecar_entry(sidecar, dst_path, new_dst_path, src_entry['markers'], clean_dst)
+            update_sidecar_entry(sidecar, dst_path, new_dst_path, src_markers, clean_dst)
             print(f"  Transferred markers from {os.path.basename(src_path)} to {new_basename}")
         else:
             print(f"  WARNING: Failed to transfer markers to {dst_basename}", file=sys.stderr)
             new_dst_path = dst_path
             transfer_success = False
-
-    # Remove source entry
-    if src_path in sidecar:
-        del sidecar[src_path]
 
     if owns_sidecar:
         save_disk_map_sidecar(sidecar)
@@ -42922,16 +42928,9 @@ def transfer_disk_map_markers_dir(src_dir: str, dst_dir: str, remote_host: str |
         loaded: dict[str, dict[str, Any]] = load_disk_map_sidecar()
         sidecar = loaded
 
-    src_entry = sidecar.get(src_dir)
-
-    # Legacy VU migration
-    if not src_entry:
-        src_dirname = os.path.basename(src_dir)
-        src_entry, ts_source = _migrate_legacy_vu_sidecar(src_dirname, is_dir=True)
-        if src_entry and VRB:
-            print(f"  Registered marker from dir {src_dirname} ({ts_source})")
-
-    if not src_entry:
+    src_markers = _markers_to_transfer(sidecar, src_dir, is_dir=True)
+    sidecar.pop(src_dir, None)
+    if not src_markers:
         if owns_sidecar:
             save_disk_map_sidecar(sidecar)
         return (False, dst_dir, sidecar)
@@ -42941,12 +42940,12 @@ def transfer_disk_map_markers_dir(src_dir: str, dst_dir: str, remote_host: str |
 
     # Strip any existing markers from destination
     dst_sidecar_entry = sidecar.get(dst_dir)
-    if not any(aspect.upper() == 'WATCHED' for aspect in src_entry['markers']):
+    if not any(aspect.upper() == 'WATCHED' for aspect in src_markers):
         dst_sidecar_entry = _without_unproven_watched(dst_sidecar_entry, dst_dir, remote_host)
     clean_dst = strip_markers_from_dir(dst_dirname, dst_sidecar_entry)
 
     # Apply source markers to destination
-    new_dirname = apply_markers_to_dir(clean_dst, src_entry['markers'])
+    new_dirname = apply_markers_to_dir(clean_dst, src_markers)
 
     new_dst_dir = dst_dir
     transfer_success = True
@@ -42954,17 +42953,13 @@ def transfer_disk_map_markers_dir(src_dir: str, dst_dir: str, remote_host: str |
         new_dst_dir = os.path.join(dst_parent, new_dirname)
         rename_ok, _ = rename_file(dst_dir, new_dirname, remote_host)
         if rename_ok:
-            update_sidecar_entry(sidecar, dst_dir, new_dst_dir, src_entry['markers'], clean_dst, is_dir=True)
+            update_sidecar_entry(sidecar, dst_dir, new_dst_dir, src_markers, clean_dst, is_dir=True)
             _update_sidecar_child_paths(sidecar, dst_dir, new_dst_dir)
             print(f"  Transferred dir markers from {os.path.basename(src_dir)} to {new_dirname}")
         else:
             print(f"  WARNING: Failed to transfer dir markers to {dst_dirname}", file=sys.stderr)
             new_dst_dir = dst_dir
             transfer_success = False
-
-    # Remove source entry
-    if src_dir in sidecar:
-        del sidecar[src_dir]
 
     if owns_sidecar:
         save_disk_map_sidecar(sidecar)

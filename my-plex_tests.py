@@ -15323,6 +15323,70 @@ class TestSyncCommands(unittest.TestCase):
                 _ok, new_path, sidecar = transfer(trashed, new_path, sidecar=sidecar)
                 self.assertNotIn('watched_written_on', sidecar[new_path], "whose [vu] it was is not known")
 
+    def test_a_trashed_copy_that_naming_renamed_leaves_the_kept_name_alone(self):
+        """An entry that --naming alone wrote tracks no markers (KeyError: 'markers')."""
+        m = _main_module()
+        for transfer, suffix in ((m.transfer_disk_map_markers, '.mkv'), (m.transfer_disk_map_markers_dir, '')):
+            for trashed_name, kept_after in (('a', 'Some Movie [de]'), ('a [vu@2026-03-22]', 'Some Movie [vu@2026-03-22]')):
+                with self.subTest(suffix=suffix, trashed=trashed_name), tempfile.TemporaryDirectory() as d, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    kept, trashed = os.path.join(d, f'Some Movie [de]{suffix}'), os.path.join(d, trashed_name + suffix)
+                    os.mkdir(kept)
+                    sidecar: dict[str, Any] = {
+                        kept: {'markers': {'AUDIO_LANG': 'de'}, 'clean_name': f'Some Movie{suffix}'},
+                        trashed: {'clean_name': os.path.basename(trashed), 'naming_original': f'raw{suffix}'}}
+                    _ok, new_path, sidecar = transfer(trashed, kept, sidecar=sidecar)
+                    self.assertEqual(os.listdir(d), [kept_after + suffix])
+                    self.assertEqual(new_path, os.path.join(d, kept_after + suffix))
+                    self.assertEqual(list(sidecar), [new_path], "the trashed copy's entry goes")
+
+    def test_a_duplicate_that_naming_renamed_is_resolved_to_the_end(self):
+        """Copy and folder were in the trash when KeyError: 'markers' ended it: no
+        cache entry for the kept file, no operation in the log."""
+        import shutil
+        from unittest import mock
+        m = _main_module()
+        for choice, trashed, kept, kept_library in (('3', 0, 1, 'library2'), ('4', 1, 0, 'library1'),
+                                                    ('5', 0, 1, 'library1'), ('6', 1, 0, 'library2')):
+            with self.subTest(choice=choice), tempfile.TemporaryDirectory() as d:
+                names = ['Some Movie (2020)', 'Some Movie 2020']
+                files = [os.path.join(d, f'library{i + 1}', name, f'{name}.mkv') for i, name in enumerate(names)]
+                keys = ['Movie:1', 'Movie:2']
+                for file in files:
+                    os.makedirs(os.path.dirname(file))
+                    open(file, 'wb').close()
+                os.mkdir(os.path.join(d, 'trash'))
+
+                def trash(path: str, _host: 'str | None' = None, into: str = os.path.join(d, 'trash')) -> 'tuple[bool, str]':
+                    return True, shutil.move(path, into)
+
+                records: dict[str, Any] = {
+                    key: {'type': 'Movie', 'type_str': 'Movie', 'title': 'Some Movie', 'year': 2020, 'id': i + 1, 'item_id': i + 1,
+                          'library': f'library{i + 1}', 'file': files[i], 'files': {}, 'version': 'v1'}
+                    for i, key in enumerate(keys)}
+                naming = {path: {'clean_name': os.path.basename(path), 'naming_original': 'raw' + os.path.splitext(path)[1]}
+                          for path in (files[trashed], os.path.dirname(files[trashed]))}
+                log: dict[str, Any] = {'operations': []}
+                with mock.patch.multiple(
+                        m, DISK_MAP_FILE=os.path.join(d, 'disk_map.json'), VRB=False, OFFLINE=True, move_to_trash=trash,
+                        merge_metadata_from_duplicates=mock.Mock(return_value={'success': True})), \
+                        mock.patch.multiple(m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}, 'library2': {'type': 'movie'}}), \
+                        mock.patch.multiple(
+                            m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_FILEPATH={files[i]: [keys[i]] for i in (0, 1)},
+                            OBJ_BY_MOVIE={keys[i]: {'v1': files[i]} for i in (0, 1)},
+                            OBJ_BY_LIBRARY={f'library{i + 1}': {'Movie': [keys[i]]} for i in (0, 1)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    m.save_disk_map_sidecar(naming)
+                    self.assertTrue(m.execute_resolution_action(choice, files[0], files[1], None, files, keys, log, 1), out.getvalue())
+                    self.assertEqual(m.load_disk_map_sidecar(), {})
+                    kept_file = os.path.join(d, kept_library, names[kept], f'{names[kept]}.mkv')
+                    self.assertTrue(os.path.isfile(kept_file), out.getvalue())
+                    self.assertEqual(os.listdir(os.path.join(d, 'trash')), [names[trashed]])
+                    moved = choice in ('5', '6')  # to another library: Plex gives it a new ID
+                    self.assertEqual(m.PLEX_Media.OBJ_BY_FILEPATH, {} if moved else {kept_file: [keys[kept]]})
+                    self.assertEqual(list(m.PLEX_Media.OBJ_BY_ID), [] if moved else [keys[kept]])
+                    self.assertEqual([op['result'] for op in log['operations']], ['success'])
+
     def test_identity_is_the_same_after_a_rename_and_over_ssh(self):
         """The remote end's own command, run by this machine's shell."""
         from unittest import mock
