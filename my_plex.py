@@ -36499,8 +36499,8 @@ mv -f "$new" "$list"
 '''
 
 
-def _run_episodes_tsv_sh(script: str, *args: str, host: str, data: bytes = b'',
-                         timeout: int | None = None) -> tuple[str, str]:
+def _run_sh(script: str, *args: str, host: str, data: bytes = b'',
+            timeout: int | None = None) -> tuple[bytes, str]:
     """Run SCRIPT with ARGS on HOST ('' = this machine), DATA on its stdin.
     Returns (what it printed, why it failed: '' when it did not)."""
     command = ['/bin/sh', '-c', script, 'sh', *args]
@@ -36508,10 +36508,10 @@ def _run_episodes_tsv_sh(script: str, *args: str, host: str, data: bytes = b'',
         result = subprocess.run([*_ssh_args(host), shlex.join(command)] if host else command,
                                 input=data, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
-        return '', str(e)
+        return b'', str(e)
     failure = '' if result.returncode == 0 else (
         result.stderr.decode('utf-8', 'replace').strip() or f'exit {result.returncode}')
-    return result.stdout.decode('utf-8', 'replace').rstrip('\n'), failure
+    return result.stdout, failure
 
 
 def _replace_episodes_tsv(path: str, backup_suffix: str, set_aside: str, content: str, host: str) -> str:
@@ -36521,8 +36521,8 @@ def _replace_episodes_tsv(path: str, backup_suffix: str, set_aside: str, content
     went.  Returns why it failed, '' when it did not; after a failure the old list
     is still in place."""
     data = content.encode('utf-8')
-    return _run_episodes_tsv_sh(_REPLACE_EPISODES_TSV_SH, path, path + backup_suffix, set_aside, str(len(data)),
-                                host=host, data=data)[1]
+    return _run_sh(_REPLACE_EPISODES_TSV_SH, path, path + backup_suffix, set_aside, str(len(data)),
+                   host=host, data=data)[1]
 
 
 def _set_episodes_tsv_aside(tsv_path: str, updated: str) -> str | None:
@@ -36533,12 +36533,12 @@ def _set_episodes_tsv_aside(tsv_path: str, updated: str) -> str | None:
     if PLEX_DB_REMOTE_HOST:
         path = os.path.join(get_server_path(os.path.dirname(tsv_path)), EPISODES_TSV_FILENAME)
         via = ' via SSH'
-    kept, failure = _run_episodes_tsv_sh(_SET_EPISODES_TSV_ASIDE_SH, path, path + _episodes_tsv_backup_suffix(updated),
-                                         host=PLEX_DB_REMOTE_HOST, timeout=30)
+    kept, failure = _run_sh(_SET_EPISODES_TSV_ASIDE_SH, path, path + _episodes_tsv_backup_suffix(updated),
+                            host=PLEX_DB_REMOTE_HOST, timeout=30)
     if failure:
         print(f"  WARNING: Failed to rename {path}{via}: {failure}", file=sys.stderr)
         return None
-    return kept
+    return kept.decode('utf-8', 'replace').rstrip('\n')
 
 
 def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequence[Mapping[str, Any]]) -> None:
