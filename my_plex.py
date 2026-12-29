@@ -16086,12 +16086,16 @@ def _note_moved(folders: dict[str, set[str]], library: str, src: str, dst: str,
     """Note in FOLDERS ({library: folders}) the folder Plex must scan once
     SRC (in LIBRARY) moved to DST: the one folder holding both, so the scan
     sees the old path gone and the new one there; when DST lies in another
-    library (DST_LIBRARY), each one's own folder."""
+    library (DST_LIBRARY), each one's own folder.  A folder noted before that
+    was SRC, or lay in it, is gone under that name and leaves FOLDERS: the one
+    noted now holds it."""
+    folders[library] = {folder for folder in folders.get(library, set())
+                        if not f'{folder}/'.startswith(f'{src}/')}
     if dst_library and dst_library != library:
-        folders.setdefault(library, set()).add(os.path.dirname(src))
+        folders[library].add(os.path.dirname(src))
         folders.setdefault(dst_library, set()).add(os.path.dirname(dst))
         return
-    folders.setdefault(library, set()).add(os.path.commonpath([os.path.dirname(src), os.path.dirname(dst)]))
+    folders[library].add(os.path.commonpath([os.path.dirname(src), os.path.dirname(dst)]))
 
 
 def _rescan_folders(folders: dict[str, set[str]]) -> None:
@@ -31899,13 +31903,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return len(plan) - failed, failed
 
     @staticmethod
-    def _libraries_of(entry: Mapping[str, str]) -> set[str]:
-        """The libraries whose items hold the file or folder of the _carry_out()
-        ENTRY, one file can be in two; else the one whose folder it lies in, if any."""
-        keys = [entry['key'], *PLEX_Media.OBJ_BY_FILEPATH.get(entry['old_path'], [])]
+    def _libraries_of(path: str, keys: Iterable[str]) -> set[str]:
+        """The libraries of the items KEYS, those that hold the file or folder
+        PATH: one file can be in two; else the one whose folder PATH lies in, if any."""
         items = [PLEX_Media.OBJ_BY_ID.get(key) or {} for key in keys]
         return ({item.get('library') or '' for item in items} - {''}
-                or {library_of_path(entry['old_path']) or ''} - {''})
+                or {library_of_path(path) or ''} - {''})
 
     @staticmethod
     def _carry_out(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], command: str, log_name: str,
@@ -31946,14 +31949,12 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 old_path, new_path = entry['old_path'], entry['new_path']
                 log_entry = {name: entry[name] for name in ('key', 'rule', 'old_path', 'new_path')}
                 log_entries.append(log_entry)
-                libraries = PLEX_Media._libraries_of(entry)      # before the rename takes the file out of the cache
+                # Asked before the rename takes the file out of the cache.
+                libraries = PLEX_Media._libraries_of(old_path, [entry['key'], *PLEX_Media.OBJ_BY_FILEPATH.get(old_path, [])])
                 if PLEX_Media._rename_planned(entry, sidecar, revert, known_of):
                     save_disk_map_sidecar(sidecar)
                     done += 1
                     for library in libraries:
-                        # A folder renamed now is gone under its old name: the one above it, noted next, holds it.
-                        changed[library] = {folder for folder in changed.get(library, set())
-                                            if not f'{folder}/'.startswith(f'{old_path}/')}
                         _note_moved(changed, library, old_path, new_path)
                     if old_path in new_items:
                         with_new_items |= libraries
