@@ -101,6 +101,9 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
     and `--renumber` go by the seasons alone: no `S00` file gets another name because of them
   - When a list is read again, what the source says of an episode now stands, its title and its day; what it does
     not say stays
+  - Where fernsehserien.de has a second episode under a number, marked with a letter (32, 32a, 34), that one stands
+    at the number left out, 33, and so does its file (`S16E33`). Where no number is left out, and where the site gives
+    an episode none, it is not in the list, and the run names it with its day
   - One list holds one source: when the source changes, the list starts anew, and its file is kept beside
     as `episodes.tsv.<date>`
   - A refresh replaces the list in one rename, and the new one keeps the old one's mode and ACL; a further

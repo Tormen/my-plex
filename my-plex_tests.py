@@ -9257,16 +9257,22 @@ class TestFernsehserienGuide(unittest.TestCase):
                           for day, what, sender in days) + '</div>')
 
     def _read(self, pages: Mapping[str, str], on_disk: list[EpisodeTsvRow]) -> dict[str, EpisodeTsvRow]:
-        """The list ON_DISK once the show's guide, PAGES by season ('': the show's page), was read: by episode"""
+        """The list ON_DISK once the show's guide, PAGES by season ('': the show's page), was read: by episode.
+        What the run printed is in self.said."""
         from unittest import mock
         title = '<title>Quiz Night (D) Episodenguide – fernsehserien.de</title>'
         web = _web_answering({f'{self.SITE}quiz-night' + (f'/episodenguide/{at}' if at else ''): title + page
                               for at, page in pages.items()})
         with mock.patch('urllib.request.urlopen', side_effect=web), mock.patch('time.sleep'), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as out:
             read = _scrape_fernsehserien_de(('Quiz Night',), {'slug': 'quiz-night', 'series_id': '7'}, on_disk)
+        self.said = out.getvalue()
         assert read is not None
         return {f"S{row['season']:02d}E{row['episode']:02d}": row for row in read[1]}
+
+    def _read_season_16(self, page: str, on_disk: list[EpisodeTsvRow]) -> dict[str, EpisodeTsvRow]:
+        """_read, of a guide whose only episodes are season 16's, PAGE."""
+        return self._read({'staffel-1/7': '<a href="/quiz-night-d/episodenguide/staffel-16/7">16</a>', 'staffel-16/7': page}, on_disk)
 
     def test_an_episode_s_day_is_the_one_on_tv(self):
         """The real case: the guide said 2020-10-30, when RTL+ had the episode, and
@@ -9307,6 +9313,60 @@ class TestFernsehserienGuide(unittest.TestCase):
         rows = self._read({'staffel-1/7': page}, [])
         self.assertEqual([(row['title'], row.get('original_title'), row.get('sender_local')) for row in rows.values()],
                          [('Axel Schulz & Henry Maske', 'Salt & Pepper', 'RTL & ORF')])
+
+    def test_a_second_entry_of_a_number_stands_at_the_free_one_after_it(self):
+        """The real case: the guide has 16x32-folge-1182 of 2015-01-26, then 16x32-das-ueberraschungs-special of
+        2015-01-30, which it marks with the letter a, then 34.  The list had no row of 2015-01-30, and a
+        recording of that day got no number."""
+        premiere = 'Deutsche TV-Premiere'
+        first = self._episode(16, 32, ('2015-01-26', premiere, 'RTL'))
+        after = self._episode(16, 34, ('2015-02-02', premiere, 'RTL'))
+        lettered = self._episode(16, 32, ('2015-01-30', premiere, 'RTL')).replace('Folge 32<', 'The surprise<')
+        number = 'itemprop="episodeNumber" content="32"'
+        listed = {'S16E32': '2015-01-26', 'S16E33': '2015-01-30', 'S16E34': '2015-02-02'}
+        for how, second in (('32', lettered), ('32a', lettered.replace(number, number.replace('32', '32a'))),
+                            ('in the address alone', lettered.replace(number, ''))):
+            for order, page in (('after it', first + second + after), ('before it', second + first + after)):
+                with self.subTest(number=how, order=order):
+                    rows = self._read_season_16(page, [])
+                    self.assertEqual({at: row['date'] for at, row in rows.items()}, listed)
+                    self.assertEqual((rows['S16E32']['title'], rows['S16E33']['title']), ('Folge 32', 'The surprise'))
+                    self.assertEqual(self._read_season_16(page, list(rows.values())), rows, 'read again')
+        two = lettered.replace('2015-01-30', '2015-01-31') + lettered + first + after.replace('34', '35')
+        self.assertEqual({at: row['date'] for at, row in self._read_season_16(two, []).items()},
+                         {'S16E32': '2015-01-26', 'S16E33': '2015-01-30', 'S16E34': '2015-01-31', 'S16E35': '2015-02-02'})
+
+    def test_an_entry_without_a_number_of_its_own_is_named_and_takes_no_other_s(self):
+        """The real case: 'Folge vom 14.03.2005', which the guide has not numbered yet, was left out without a word."""
+        premiere = 'Deutsche TV-Premiere'
+        first = self._episode(16, 32, ('2015-01-26', premiere, 'RTL'))
+        after = self._episode(16, 33, ('2015-02-02', premiere, 'RTL'))
+        second = self._episode(16, 32, ('2015-01-30', premiere, 'RTL')).replace('Folge 32<', 'The surprise<')
+        unnumbered = ('<div itemprop="episode"><a itemprop="url" href="/quiz-night-d/folgen/folge-vom-14-03-2005-9">'
+                      '<span itemprop="name">Folge vom 14.03.2005</span></a><ea-angabe data-sort="0-2005-03-14">'
+                      '<ea-angabe-titel>TV-Premiere</ea-angabe-titel> <ea-angabe-datum>x</ea-angabe-datum> '
+                      '<ea-angabe-sender>RTL</ea-angabe-sender></ea-angabe></div>')
+        undated = self._episode(16, 32).replace('Folge 32<', 'Some day<')
+        by_hand: EpisodeTsvRow = {'season': 16, 'episode': 33, 'date': '2015-01-28', 'title': 'Not in the guide'}
+        both = {'S16E32': '2015-01-26', 'S16E33': '2015-02-02'}
+        gap = first + second + after.replace('33', '34')
+        cases: list[tuple[str, str, list[EpisodeTsvRow], dict[str, str], str]] = [
+            ('the next number is another one', first + second + after, [], both, '2015-01-30 The surprise'),
+            ('it is the last, and the next number is of an episode to come', first + second, [],
+             {'S16E32': '2015-01-26'}, '2015-01-30 The surprise'),
+            ('the list has another day there', gap, [by_hand],
+             {'S16E32': '2015-01-26', 'S16E33': '2015-01-28', 'S16E34': '2015-02-02'}, '2015-01-30 The surprise'),
+            ('no number', first + unnumbered + after, [], both, '2005-03-14 Folge vom 14.03.2005'),
+            ('no day', first + undated + after.replace('33', '34'), [],
+             {'S16E32': '2015-01-26', 'S16E34': '2015-02-02'}, 'no day Some day'),
+            ('its day is in the list', first + second.replace('2015-01-30', '2015-01-26') + after, [], both, '')]
+        for why, page, on_disk, days, named in cases:
+            with self.subTest(why):
+                rows = self._read_season_16(page, on_disk)
+                self.assertEqual({at: row['date'] for at, row in rows.items()}, days)
+                said = [line for line in self.said.splitlines() if 'not in the list' in line]
+                self.assertEqual(said, [f"  >> not in the list, as the guide gives it no number of its own: {named}"]
+                                 if named else [])
 
     def test_a_guide_with_no_season_between_the_first_and_the_14th_is_read_whole(self):
         """The real case: 1 episode of 430, as two seasons without a page ended the

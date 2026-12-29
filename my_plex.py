@@ -37856,6 +37856,33 @@ def _first_day(days: Sequence[tuple[str, str, str, str]], kind: str) -> tuple[st
                or [(day, sender) for day, sender, _on_tv in shown], default=('', ''))
 
 
+def _add_second_entries(rows: dict[tuple[int, int], EpisodeTsvRow], read: AbstractSet[tuple[int, int]],
+                        seconds: Iterable[EpisodeTsvRow]) -> list[EpisodeTsvRow]:
+    """Add to ROWS, a list by (season, episode), the entries its guide has under a
+    number another entry has: 32a beside 32.  READ are the numbers just read.
+
+    The site goes on counting past such an entry -- 32, 32a, 34 -- so it stands at
+    the number left out.  Where none is, or where it would be the season's last,
+    which the next episode to come gets, the entry is in the list returned."""
+    left_out: list[EpisodeTsvRow] = []
+    added: set[tuple[int, int]] = set()
+    for row in sorted(seconds, key=lambda row: (row['season'], row['episode'], row['date'])):
+        season, episode = row['season'], row['episode'] + 1
+        while (season, episode) in added:
+            episode += 1
+        key = (season, episode)
+        there = rows.get(key)
+        if (row['date'] and key not in read and any(s == season and e > episode for s, e in read)
+                and (there is None or there['date'] == row['date'])
+                and all(other['date'] != row['date'] for at, other in rows.items() if at != key)):
+            row['episode'] = episode
+            rows[key] = row
+            added.add(key)
+        else:
+            left_out.append(row)
+    return left_out
+
+
 def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: str | None,
                                existing_episodes: list[EpisodeTsvRow], year: int | None
                                ) -> tuple[dict[str, str], list[EpisodeTsvRow]]:
@@ -37896,6 +37923,8 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         existing_by_key[key] = ep.copy()
 
     new_count = 0
+    seconds: list[EpisodeTsvRow] = []       # under a number that another entry has
+    left_out: list[EpisodeTsvRow] = []      # under no number of their own
 
     if series_id:
         # Strategy 1: episodenguide/staffel-N (structured data)
@@ -37961,10 +37990,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                         # episode title is literally "Folge N"; the /folgen/ URL
                         # still starts with the episode number.
                         m_href = re.search(r'href="/[^/"]+/folgen/(?:\d+x)?(\d+)-', section)
-                        if not m_href:
-                            continue
-                        ep_num = int(m_href.group(1))
-                    key = (s, ep_num)
+                        ep_num = int(m_href.group(1)) if m_href else None
 
                     # German title (itemprop="name")
                     m_title = re.search(r'itemprop="name">([^<]*)<', section)
@@ -37989,18 +38015,23 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                     date = date_local or date_original
 
                     ep_data: EpisodeTsvRow = {
-                        'season': s, 'episode': ep_num, 'date': date, 'title': title,
+                        'season': s, 'episode': ep_num or 0, 'date': date, 'title': title,
                         'original_title': original_title,
                         'date_local': date_local, 'sender_local': sender_local,
                         'date_original': date_original, 'sender_original': sender_original,
                     }
+                    if ep_num is None:
+                        left_out.append(ep_data)
+                        continue
+                    key = (s, ep_num)
                     known = existing_by_key.get(key)
                     if known is None:
                         existing_by_key[key] = ep_data
                         new_count += 1
                     elif key in read:       # the guide has the number twice: the earlier one's
                         if date and date < (known.get('date') or 'Z'):
-                            existing_by_key[key] = ep_data
+                            existing_by_key[key], ep_data = ep_data, known
+                        seconds.append(ep_data)
                     else:       # what the guide says of the number now stands, title and day each as a whole
                         if title:
                             known['title'], known['original_title'] = title, original_title
@@ -38022,6 +38053,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
             else:
                 consecutive_empty += 1
             time.sleep(0.3)
+        left_out += _add_second_entries(existing_by_key, read, seconds)
 
     if not series_id or not existing_by_key:
         # Strategy 2: sendetermine pages (broadcast schedule)
@@ -38075,6 +38107,12 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
 
     w_prefix = _get_worker_prefix()
     print(f"  {w_prefix}>> fernsehserien.de: {len(episodes)} episodes in {max_s} seasons for '{titles[0]}'")
+    listed_days = {ep['date'] for ep in episodes}
+    lost = [f"{ep['date'] or 'no day'} {ep['title']}".rstrip() for ep in left_out
+            if not ep['date'] or ep['date'] not in listed_days]
+    if lost:
+        no_number = 'it no number of its own' if len(lost) == 1 else 'them no number of their own'
+        print(f"  {w_prefix}>> not in the list, as the guide gives {no_number}: {'; '.join(lost)}")
 
     return new_metadata, episodes
 
