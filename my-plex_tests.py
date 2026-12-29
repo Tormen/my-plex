@@ -20185,6 +20185,117 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                              ['Films/Two.mkv', 'Films/Two.srt', 'Films/poster.jpg'])
             self.assertEqual(self._index().get(two), ['Movie:2'])
 
+    def _nothing_listed(self) -> 'contextlib.AbstractContextManager[object]':
+        """my_plex_file_operation on the real files, but no folder is listed, as when ssh fails at that."""
+        from unittest import mock
+        real = self.mp.my_plex_file_operation
+
+        def _operation(operation: str, *args: Any, **options: Any) -> tuple[bool, Any]:
+            return (False, None) if operation == 'LIST_DIR' else real(operation, *args, **options)
+        return mock.patch.object(self.mp, 'my_plex_file_operation', _operation)
+
+    def test_mv_to_leaves_a_video_whose_folder_cannot_be_listed(self):
+        """The video went, its subtitle stayed behind without a word; nothing is
+        trashed for it either, and DEST_LIB gets no new folder."""
+        for host in (None, 'plexhost'):
+            for force in (False, True):
+                with self.subTest(host=host, force=force), tempfile.TemporaryDirectory() as root:
+                    self.mp.PLEX_Media.OBJ_BY_ID.clear()
+                    self._index().clear()
+                    old = self._episode(root, 1, 'library1', 'Show/X.mkv')
+                    self._write(os.path.dirname(old), ('X.srt',))
+                    there: list[str] = []
+                    if force:
+                        self._episode(root, 2, 'library2', 'Show/Season 1/X.mkv')
+                        there = ['Show/Season 1/X.mkv']
+                    with self._nothing_listed():
+                        result, out, err = self._mv_to_library2(root, 'Episode:1', force=force, host=host)
+                    self.assertEqual(result, (0, 0, 1), out)
+                    self.assertEqual(self._tree(os.path.join(root, 'library1')), ['Show/X.mkv', 'Show/X.srt'])
+                    self.assertEqual(self._tree(os.path.join(root, 'library2')), there)
+                    self.assertEqual(self._tree(os.path.join(root, 'trash')), [])
+                    self.assertEqual(err.count('ERROR'), 1, err)
+                    self.assertIn(f'its folder cannot be listed for its .srt, .nfo, ... (-V: why): {old}', err)
+                    self.assertEqual(self._index().get(old), ['Episode:1'])
+
+    def test_mv_to_leaves_a_movie_that_joins_a_folder_when_its_own_cannot_be_listed(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'One', 'library1', 'One/One.mkv', 'One.srt')
+            self._write(os.path.join(root, 'library2/One'), ('other.txt',))
+            with self._nothing_listed():
+                result, out, err = self._mv_to_library2(root, 'Movie:1')
+            self.assertEqual((result, err.count('ERROR')), ((0, 0, 1), 1), out + err)
+            self.assertEqual(self._tree(os.path.join(root, 'library1')), ['One/One.mkv', 'One/One.srt'])
+            self.assertEqual(self._tree(os.path.join(root, 'library2')), ['One/other.txt'])
+
+    def test_mv_to_moves_a_subtitle_of_two_versions_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self._movie(root, 1, 'One', 'library1', 'Films/X [a].mkv', 'X [b].mkv', 'X.srt')
+            self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv')
+            other = os.path.join(os.path.dirname(old), 'X [b].mkv')
+            files = self.mp.PLEX_Media.OBJ_BY_ID['Movie:1']['files']
+            files['v2'] = {**next(iter(files.values())), 'filepath': other}
+            self._index()[other] = ['Movie:1']
+            result, out, err = self._mv_to_library2(root, 'Movie:1')
+            self.assertEqual((result, err), ((1, 0, 0), ''), out)
+            self.assertEqual(self._tree(os.path.join(root, 'library2')),
+                             ['Films/X [a].mkv', 'Films/X [b].mkv', 'Films/X.srt'])
+            self.assertEqual(out.count('X.srt'), 2, 'one line, its old name and its new one: ' + out)
+
+    def test_mv_to_says_when_the_rest_of_a_folder_cannot_be_listed(self):
+        from unittest import mock
+        mp = self.mp
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as root:
+            self._write(os.path.join(root, 'One'), ('poster.jpg',))
+            with self._nothing_listed(), mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
+                 contextlib.redirect_stdout(out):
+                mp._move_rest_of_folder(os.path.join(root, 'One'), os.path.join(root, 'Two'), {root}, None)
+            self.assertEqual(self._tree(root), ['One/poster.jpg'])
+            self.assertIn(f"the rest of {os.path.join(root, 'One')} stays: it cannot be listed", out.getvalue())
+
+    def test_a_route_leaves_a_video_whose_folder_cannot_be_listed(self):
+        """One of a shared folder stays and counts as failed; a movie with a folder
+        of its own needs no listing, and goes."""
+        for host in (None, 'plexhost'):
+            for force in (False, True):
+                with self.subTest(host=host, force=force), tempfile.TemporaryDirectory() as root:
+                    self.mp.PLEX_Media.OBJ_BY_ID.clear()
+                    self._index().clear()
+                    one = self._movie(root, 1, 'One', 'library1', 'Films/One.mkv', 'One.srt', 'Two.mkv')
+                    self._index()[os.path.join(os.path.dirname(one), 'Two.mkv')] = ['Movie:9']
+                    self._movie(root, 3, 'Three', 'library1', 'Three/Three.mkv', 'Three.srt')
+                    self._write(os.path.join(root, 'library2/one'), ('One.mkv',) if force else ())
+                    with self._nothing_listed():
+                        result, out, err = self._route_to_library2(root, force=force, host=host)
+                    self.assertEqual(result, (1, 0, 1), out + err)
+                    self.assertIn('>>> Bulk done: 1 moved, 1 failed.', out)
+                    self.assertEqual(self._tree(os.path.join(root, 'library1')),
+                                     ['Films/One.mkv', 'Films/One.srt', 'Films/Two.mkv'])
+                    self.assertEqual([name for name in self._tree(os.path.join(root, 'library2')) if 'hree' in name],
+                                     ['Three/Three.mkv', 'Three/Three.srt'], out)
+                    self.assertEqual(self._tree(os.path.join(root, 'trash')), [])
+                    self.assertEqual(err.count('ERROR'), 1, err)
+                    self.assertIn(f'its folder cannot be listed for its .srt, .nfo, ... (-V: why): {one}', err)
+                    self.assertEqual(self._index().get(one), ['Movie:1'])
+
+    def test_a_move_takes_the_sidecars_where_the_folder_is_there_under_another_root_path(self):
+        from unittest import mock
+        for move, library2 in ((self._mv_to_library2, ['Films/One.mkv', 'Films/One.srt']),
+                               (self._route_to_library2, ['one/One.mkv', 'one/One.srt'])):
+            with self.subTest(move=move.__name__), tempfile.TemporaryDirectory() as root:
+                self.mp.PLEX_Media.OBJ_BY_ID.clear()
+                self._index().clear()
+                self._movie(root, 1, 'One', 'library1', 'Films/One.mkv', 'One.srt')
+                self._movie(root, 2, 'Two', 'library1', 'Films/Two.mkv')
+                os.rename(os.path.join(root, 'library1'), os.path.join(root, 'mount'))
+                roots = [(os.path.join(root, 'library1') + '/', os.path.join(root, 'mount') + '/')]
+                with mock.patch.object(self.mp, 'ALTERNATIVE_ROOTPATHS', roots):
+                    result, out, err = move(root, 'Movie:1' if move == self._mv_to_library2 else 'title:One')
+                self.assertEqual((result, err), ((1, 0, 0), ''), out)
+                self.assertEqual(self._tree(os.path.join(root, 'library2')), library2)
+                self.assertEqual(self._tree(os.path.join(root, 'mount')), ['Films/Two.mkv'])
+
     def test_routing_a_movie_overwrites_nothing_and_says_what_stays(self):
         """`mv -n` onto a file that is there does nothing and exits 0: it read as MOVED."""
         with tempfile.TemporaryDirectory() as root:
@@ -28917,6 +29028,27 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         self.assertNotEqual(os.path.dirname(holds['X S01E02.srt']), 'tagesschau', said)
         self.assertNotIn('+ sidecar: X S01E03.cut.mkv', said)
         self.assertEqual(len(holds), 4, said)
+
+    def test_sort_new_leaves_an_episode_whose_folder_cannot_be_listed(self):
+        """The episode went, its subtitle stayed behind without a word."""
+        from unittest import mock
+        real = self.mp.my_plex_file_operation
+
+        def _operation(operation: str, *args: Any, **options: Any) -> tuple[bool, Any]:
+            return (False, None) if operation == 'LIST_DIR' else real(operation, *args, **options)
+        for host in ('', 'fixture-server'):
+            with self.subTest(host=host):
+                self.mp.PLEX_DB_REMOTE_HOST = host
+                self._series('X S01E02.mkv', 'X S01E02.srt')
+                with mock.patch.object(self.mp, 'my_plex_file_operation', _operation):
+                    said = self._sort_new('Series:1')
+                self.assertEqual(self._tree(), {f'tagesschau/{name}': f'tagesschau/{name}'
+                                                for name in ('X S01E02.mkv', 'X S01E02.srt')}, said)
+                self.assertFalse(os.path.exists(os.path.join(self.lib, 'tagesschau', 's01')), said)
+                self.assertEqual(said.count('ERROR'), 1, said)
+                self.assertIn('its folder cannot be listed for its .srt, .nfo, ... (-V: why): '
+                              f'{self.lib}/tagesschau/X S01E02.mkv', said)
+                self.assertIn('0 episodes sorted, 1 failed', said)
 
     def test_the_placeholder_leaves_a_file_that_came_there_since(self):
         """The downloader writes the same name again while the film is being

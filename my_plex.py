@@ -6716,7 +6716,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("         else skipped.  So is a file that may repeat the day before's episode.")
             print("       my-plex --help get-episode-infos has the whole rule.")
             print("    3. Rename to 'S##E## - original_filename' and move to s##/ directory.")
-            print("    Sidecars (.nfo / .srt / artwork) follow the renamed video.")
+            print("    Sidecars (.nfo / .srt / artwork) follow the renamed video; where its")
+            print("    folder cannot be listed for them, it stays and counts as failed.")
             print()
             print("  Movie / other libraries — for each bare video in a scanned location:")
             print("    → Wrap it in a per-movie subdir <stem-lowercased-dots>/ in the SAME")
@@ -7350,7 +7351,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("their current Plex library to DEST_LIB.  Series and Season scopes are")
             print("expanded to all underlying Episodes automatically, so a single")
             print("`--mv DEST_LIB Series:NNN` invocation moves every season + episode")
-            print("of that series in one go.")
+            print("of that series in one go.  A video whose folder cannot be listed for")
+            print("its sibling files is not moved and counts as failed.")
             print()
             print("Files keep their relative directory structure under the new library's")
             print("rootpath (e.g. movie sub-folder, series/season folders for episodes).")
@@ -13235,23 +13237,25 @@ def siblings_that_follow(old_path: str, new_path: str, listing: list[str]) -> li
     return named_exactly + named_without_markers
 
 
-def files_beside(old_path: str, new_path: str, remote_host: str | None = None) -> list[str] | None:
+def files_beside(old_path: str, new_path: str, remote_host: str | None = None,
+                 skip_empty: bool = False) -> list[str] | None:
     """The files in OLD_PATH's folder, for siblings_that_follow(): asked BEFORE
     the media file OLD_PATH is renamed or moved to NEW_PATH.  [] unasked when
     only its extension changes: no sibling follows that.  Named by OLD_PATH's
     folder, though the disk may have it under another of its ALTERNATIVE_ROOTPATHS.
+    With SKIP_EMPTY without the files of zero bytes.
 
     None when the folder cannot be listed, said on stderr: the caller then leaves
-    OLD_PATH as it is and counts it as failed.  Renamed without its siblings, it
-    has its right name, and no later run would take them along.
+    OLD_PATH as it is and counts it as failed.  Renamed or moved without its
+    siblings, it is where it belongs, and no later run would take them along.
     """
     if os.path.splitext(old_path)[0] == os.path.splitext(new_path)[0]:
         return []
     folder = os.path.dirname(old_path)
-    ok, listing = my_plex_file_operation('LIST_DIR', folder, remote_host, maxdepth=1)
+    ok, listing = my_plex_file_operation('LIST_DIR', folder, remote_host, maxdepth=1, skip_empty=skip_empty)
     if not ok:
-        print(f"ERROR: not renamed, as its folder cannot be listed for its .srt, .nfo, ... (-V: why): {old_path}",
-              file=sys.stderr)
+        print("ERROR: neither renamed nor moved, as its folder cannot be listed for its .srt, .nfo, ... "
+              f"(-V: why): {old_path}", file=sys.stderr)
         return None
     names_of_folder: list[str] = get_alternative_paths(folder, including_path=True)
     return [os.path.join(folder, os.path.basename(f)) for f in cast(list[str], listing or [])
@@ -43777,7 +43781,10 @@ def _move_rest_of_folder(folder: str, dest: str, roots: set[str], remote_host: s
     if not there:
         return
     listed, files = my_plex_file_operation('LIST_DIR', folder, remote_host, skip_alternatives=True)
-    left: list[str] = files if listed and files else []
+    if not listed:
+        print(f"          ! the rest of {folder} stays: it cannot be listed (-V: why)")
+        return
+    left: list[str] = files or []
     held = {folder}
     for src in left:
         dst = dest + src[len(folder):]
@@ -44156,6 +44163,23 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
 
             src_wrapper = _movie_wrapper(filepaths, cache_key, src_root) if type_str == 'Movie' else ''
             dst_wrapper = _place_in(dest_root, src_root, src_wrapper) if src_wrapper else ''
+            # DEST_LIB has a folder of that name, e.g. from the other movie that
+            # shared it: the files join it one by one, and none is overwritten.
+            joins = bool(dst_wrapper) and bool(my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)[0])
+            # What lies beside each file that moves by itself, asked before
+            # anything of the item, or its duplicate, is touched.
+            beside: dict[str, list[str]] = {}
+            alone = filepaths if joins or not src_wrapper else []
+            for fp in alone:
+                found = files_beside(fp, _place_in(dest_root, src_root, fp), PLEX_DB_REMOTE_HOST)
+                if found is None:
+                    break
+                beside[fp] = found
+            if unlisted := [fp for fp in alone if fp not in beside]:
+                n_errors += 1
+                _log_op('error', cache_key, obj, src=unlisted[0], error='folder-not-listed')
+                continue
+
             replacement = Replacement()
             if action == 'overwrite':
                 replacement = _plan_replacement(
@@ -44217,9 +44241,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     PLEX_Media._drop_from_cache(key)
                 n_replaced += len(dup_keys)
 
-            # DEST_LIB has a folder of that name, e.g. from the other movie that
-            # shared it: the files join it one by one, and none is overwritten.
-            joins = bool(dst_wrapper) and not item_failed and bool(
+            # What was replaced can have been that folder.
+            joins = joins and not item_failed and bool(
                 my_plex_file_operation('CHECK', dst_wrapper, PLEX_DB_REMOTE_HOST)[0])
             if src_wrapper and not joins and not item_failed:
                 item_failed = not _make_folder(os.path.dirname(dst_wrapper), PLEX_DB_REMOTE_HOST)
@@ -44241,6 +44264,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
 
             # File by file: episodes, and movies without a folder to move whole.
             if not moved_as_wrapper and not item_failed:
+                settled: set[str] = set()   # the siblings of a version moved already: no other one's
                 for fp in filepaths:
                     new_path = _place_in(dest_root, src_root, fp)
                     if not _make_folder(os.path.dirname(new_path), PLEX_DB_REMOTE_HOST):
@@ -44259,8 +44283,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     print(f"       →  {actual_new}")
 
                     # Its siblings (.nfo, .srt, ...) follow it into its new folder.
-                    okls, listing = my_plex_file_operation('LIST_DIR', os.path.dirname(fp), PLEX_DB_REMOTE_HOST, maxdepth=1)
-                    for sib, sib_name in siblings_that_follow(fp, actual_new, listing if okls and listing else []):
+                    for sib, sib_name in siblings_that_follow(fp, actual_new, [f for f in beside[fp] if f not in settled]):
+                        settled.add(sib)
                         _move_along(sib, os.path.join(os.path.dirname(actual_new), sib_name), PLEX_DB_REMOTE_HOST)
                 if joins and not item_failed:
                     _move_rest_of_folder(src_wrapper, dst_wrapper, {src_root}, PLEX_DB_REMOTE_HOST)
@@ -44508,22 +44532,22 @@ def _clear_destinations(plan: list[_MovieRoutePlanEntry],
     return plan, trashed
 
 
-def _route_command(src: str, dst: str) -> str:
+def _route_command(src: str, dst: str, beside: list[str]) -> str:
     """The shell command that moves SRC, a movie's folder or its one file, to
-    DST, and a file's siblings with it.  Prints one line, MOVED or FAILED; what
-    was in the way goes to stderr."""
-    s, d = shlex.quote(src), shlex.quote(dst)
+    DST, and with a file its siblings among BESIDE, what files_beside() found.
+    Prints one line, MOVED or FAILED; what was in the way goes to stderr."""
+    there = resolve_path(src, PLEX_DB_REMOTE_HOST, check='any')[0]
+    s, d = shlex.quote(there), shlex.quote(dst)
     # tested first: mv moves INTO a folder that is there, and `mv -n` onto a
     # file that is there does nothing and exits 0
     free = f"{{ [ ! -e {d} ] || {{ echo {shlex.quote(dst + ' is there already')} >&2; false; }}; }}"
     along = ''
-    if _is_video(src):
-        listed, files = my_plex_file_operation('LIST_DIR', os.path.dirname(src), PLEX_DB_REMOTE_HOST, maxdepth=1)
-        for sib, name in siblings_that_follow(src, dst, files if listed and files else []):
-            sib_dst = os.path.join(os.path.dirname(dst), name)
-            stays = shlex.quote(f"sibling stays: {sib} -- {sib_dst} is there already")
-            along += (f" if [ -e {shlex.quote(sib_dst)} ]; then echo {stays} >&2;"
-                      f" else mv {shlex.quote(sib)} {shlex.quote(sib_dst)}; fi;")
+    for sib, name in siblings_that_follow(src, dst, beside):
+        sib_there = os.path.join(os.path.dirname(there), os.path.basename(sib))
+        sib_dst = os.path.join(os.path.dirname(dst), name)
+        stays = shlex.quote(f"sibling stays: {sib_there} -- {sib_dst} is there already")
+        along += (f" if [ -e {shlex.quote(sib_dst)} ]; then echo {stays} >&2;"
+                  f" else mv {shlex.quote(sib_there)} {shlex.quote(sib_dst)}; fi;")
     return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && {free} && mv -n {s} {d};"
             f" then echo MOVED;{along} else echo FAILED; fi")
 
@@ -44728,6 +44752,19 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                 continue
             print(f"  (didn't understand {confirm!r} — please answer y / n / e)")
 
+    # A file that moves without its folder: what lies beside it, asked before
+    # anything is trashed or moved.  Where that cannot be, the file stays.
+    beside: dict[str, list[str]] = {}
+    unlisted: list[_MovieRoutePlanEntry] = []
+    for entry in plan:
+        if _is_video(entry[4]):
+            found = files_beside(entry[4], entry[5], PLEX_DB_REMOTE_HOST)
+            if found is None:
+                unlisted.append(entry)
+            else:
+                beside[entry[4]] = found
+    plan = [entry for entry in plan if entry not in unlisted]
+
     # v2.69: snapshot durable state for every plan entry BEFORE the bulk
     # SSH mv.  Mirrors cmd_move's state-preservation: Plex assigns NEW
     # ratingKeys post-rescan and Playlists/Collections/Labels would
@@ -44773,7 +44810,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         outcomes: list[str] = []
         errors = ''
         if plan:
-            payload = " ; ".join(_route_command(sw, dw) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
+            payload = " ; ".join(_route_command(sw, dw, beside.get(sw, [])) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
             cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
             print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
             if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
@@ -44785,7 +44822,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         # a move the shell said nothing about is not known to have happened
         outcomes += [''] * (len(plan) - len(outcomes))
         n_moved = sum(1 for ln in outcomes if ln.strip() == 'MOVED')
-        n_errors = len(plan) - n_moved
+        n_errors = len(plan) - n_moved + len(unlisted)
         print(f">>> Bulk done: {n_moved} moved, {n_errors} failed.")
         if errors:
             print(f"    stderr: {errors}")
@@ -44881,7 +44918,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
                 'routes': routes,
                 'ops': [],
             }
-            for (key, obj, src, dst, sw, dw, ri), outcome in zip(plan, outcomes):
+            settled = [*zip(plan, outcomes), *((entry, 'FAILED') for entry in unlisted)]
+            for (key, obj, src, dst, sw, dw, ri), outcome in settled:
                 _log['ops'].append({
                     'key': key, 'type': obj.get('type', ''), 'title': obj.get('title', ''),
                     'src_lib': src, 'dst_lib': dst, 'rule_idx': ri,
@@ -45854,7 +45892,8 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
             """mkdir + move via SSH, then the video's sidecars (.nfo, .eng.srt,
             artwork): those siblings_that_follow() names, renamed with it so
             that Plex picks them up.  A sidecar whose new name is taken stays.
-            Returns True on success of the main file's mv.
+            Returns True on success of the main file's mv; nothing moves when
+            the video's folder cannot be listed for its sidecars.
 
             v2.58: when SORT_NEW_SCAN_LOCATIONS marks the source location
             with 'touch' / 'touch-all', leave a zero-byte placeholder at
@@ -45863,28 +45902,23 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
             sidecar.  Useful for external auto-downloaders that decide
             "already taken" by filename presence.
             """
+            dst_server = os.path.join(target_dir_server, new_name)
+            beside = files_beside(src_server, dst_server, remote_host, skip_empty=_current_touch_mode is not None)
+            if beside is None:
+                return False
             escaped_dir = shlex.quote(target_dir_server)
             mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
             result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
                 _nonfatal_err("00214", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
-            dst_server = os.path.join(target_dir_server, new_name)
             moves_a_file_in(library_name)
             if not move_on_server(src_server, dst_server):
                 _nonfatal_err("00215", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
-            src_dir = os.path.dirname(src_server)
-            files_in_src_dir: list[str]   # LIST_DIR answers with the paths in the directory
-            try:
-                ok_ls, files_in_src_dir = my_plex_file_operation(
-                    'LIST_DIR', src_dir, remote_host, maxdepth=1, skip_empty=_current_touch_mode is not None)
-            except (OSError, subprocess.SubprocessError):
-                ok_ls, files_in_src_dir = False, []
             moved_sidecar_src_paths: list[str] = []
-            candidates = [f for f in files_in_src_dir or []
-                          if os.path.dirname(f) == src_dir and f not in sidecars_settled]
-            for sib_src, new_sib_name in siblings_that_follow(src_server, dst_server, candidates if ok_ls else []):
+            candidates = [f for f in beside if f not in sidecars_settled]
+            for sib_src, new_sib_name in siblings_that_follow(src_server, dst_server, candidates):
                 sidecars_settled.add(sib_src)
                 new_sib_path = os.path.join(target_dir_server, new_sib_name)
                 if my_plex_file_operation('CHECK', new_sib_path, remote_host)[0]:
@@ -46379,38 +46413,34 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
         if lib_bare_count > 0:
             movie_summaries.append((lib_name, lib_bare_count, lib_sorted_count, lib_failed_count))
 
-    # Skip summary when targeting a specific series (not a library)
-    single_target = target and target not in PLEX_Library.OBJ_DICT
-
     if total_series_processed > 0 or movie_libs_processed > 0:
         verb = "would sort" if dry_run else "sorted"
-        if not single_target:
-            # Per-item summary
-            if series_summaries or movie_summaries:
-                print(f"\nSummary:")
-                for s_key, lib_name, series_title, unsorted_count, sorted_count, failed_count, skipped_count in series_summaries:
-                    status = f"{sorted_count} {verb}"
-                    if failed_count > 0:
-                        status += f", {failed_count} failed"
-                    if skipped_count > 0:
-                        status += f", {skipped_count} skipped (no certain SxxEyy)"
-                    print(f"  {s_key}: [{lib_name}] [{series_title}] {unsorted_count} unsorted file(s), {status}")
-                for lib_name, bare_count, sorted_count, failed_count in movie_summaries:
-                    status = f"{sorted_count} {verb}"
-                    if failed_count > 0:
-                        status += f", {failed_count} failed"
-                    print(f"  [{lib_name}] {bare_count} movie file(s) without directory, {status}")
+        # Per-item summary: for one series it would only repeat the totals
+        if (series_summaries or movie_summaries) and (not target or target in PLEX_Library.OBJ_DICT):
+            print(f"\nSummary:")
+            for s_key, lib_name, series_title, unsorted_count, sorted_count, failed_count, skipped_count in series_summaries:
+                status = f"{sorted_count} {verb}"
+                if failed_count > 0:
+                    status += f", {failed_count} failed"
+                if skipped_count > 0:
+                    status += f", {skipped_count} skipped (no certain SxxEyy)"
+                print(f"  {s_key}: [{lib_name}] [{series_title}] {unsorted_count} unsorted file(s), {status}")
+            for lib_name, bare_count, sorted_count, failed_count in movie_summaries:
+                status = f"{sorted_count} {verb}"
+                if failed_count > 0:
+                    status += f", {failed_count} failed"
+                print(f"  [{lib_name}] {bare_count} movie file(s) without directory, {status}")
 
-            # Totals
-            parts: list[str] = []
-            if total_series_processed > 0:
-                parts.append(f"{total_sorted} episodes {verb}, {total_failed} failed across {total_series_processed} series")
-            if movie_libs_processed > 0:
-                parts.append(f"{movie_sorted} movies {verb}, {movie_failed} failed across {movie_libs_processed} library(ies)")
-            if dry_run:
-                print(f"\n--try: {'; '.join(parts)}.  No changes applied.")
-            else:
-                print(f"\nDone: {'; '.join(parts)}")
+        # Totals
+        parts: list[str] = []
+        if total_series_processed > 0:
+            parts.append(f"{total_sorted} episodes {verb}, {total_failed} failed across {total_series_processed} series")
+        if movie_libs_processed > 0:
+            parts.append(f"{movie_sorted} movies {verb}, {movie_failed} failed across {movie_libs_processed} library(ies)")
+        if dry_run:
+            print(f"\n--try: {'; '.join(parts)}.  No changes applied.")
+        else:
+            print(f"\nDone: {'; '.join(parts)}")
     else:
         print("\nNothing to sort.")
 
