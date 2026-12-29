@@ -21,6 +21,7 @@ import itertools
 import pickle
 import io
 import contextlib
+import copy
 import json
 import shlex
 import shutil
@@ -34,6 +35,7 @@ import importlib.machinery
 import importlib.util
 from collections.abc import Callable, Generator, Iterable, Mapping
 from typing import Any, ClassVar, Final, NoReturn, TYPE_CHECKING, cast
+from unittest import mock
 
 # The tool's names the tests call directly.  Only the tool loads this suite
 # (--run-tests, --unittest), after its own import, so this binds the very
@@ -1811,18 +1813,6 @@ class TestCacheSkipLogic(unittest.TestCase):
         with open(TOOL_SOURCE, 'r') as f:
             return f.read()
 
-    def test_episode_skip_checks_file_paths(self):
-        content = self._read_script()
-        self.assertIn("new_paths", content,
-            "Episode skip logic must compare file paths to detect renames")
-        self.assertIn("cached_paths", content,
-            "Episode skip logic must compare cached file paths against new paths")
-
-    def test_movie_skip_checks_file_paths(self):
-        content = self._read_script()
-        self.assertGreaterEqual(content.count("new_paths == cached_paths"), 2,
-            "Both movie and episode skip logic must compare file paths")
-
     def test_collector_answers_count_each_file_once(self):
         """macado's reread printed "20753/20684 files processed": 69 result
         lines answered no file still unanswered, yet were counted, and their
@@ -2536,21 +2526,12 @@ class TestCacheStructureParity(unittest.TestCase):
         content = self._read_script()
         self.assertIn("OBJ_BY_SERIES[series_key][s_str] = season_key", content)
 
-    def test_obj_by_series_episodes_version_format(self):
-        content = self._read_script()
-        self.assertIn("OBJ_BY_SERIES_EPISODES[series_key][s_str][e_str][version]", content)
-        self.assertIn(".append(episode_key)", content)
-
     def test_obj_by_library_type_keys_format(self):
         content = self._read_script()
         self.assertIn("PLEX_Media.OBJ_BY_LIBRARY[library_name]['Movie'] = []", content)
         self.assertIn("lib_dict['Episode'] = []", content)
         self.assertIn("lib_dict['Series'] = []", content)
         self.assertIn("lib_dict['Season'] = []", content)
-
-    def test_obj_by_movie_version_filepath_format(self):
-        content = self._read_script()
-        self.assertIn("OBJ_BY_MOVIE[movie_key][ver] = file_info.get('filepath'", content)
 
     def test_get_obj_keys_iterates_by_type(self):
         content = self._read_script()
@@ -14483,6 +14464,229 @@ class TestSeriesKeepsItsOriginalLanguage(unittest.TestCase):
         record = self._update('99999')
         self.assertNotIn('original_language', record)
         self.assertEqual(record['external_ids'], {'tmdb': '99999'})
+
+
+class TestUpdateTakesAFileReplacedInPlace(unittest.TestCase):
+    """An incremental --update-cache takes the new size of a file replaced
+    under the same name, and probes it again -- once.
+
+    The real case (2026-12-29): a remux replaced S03E02 of a series in place.
+    Plex's database held the new size after its scan, the cache kept the old
+    one (428900086) after every --update-cache, beside a probe of a still
+    older file (1017040978): the update compared how many files an item has
+    and their paths, never their sizes."""
+
+    PATH = '/library1/Tagesschau/Season 03/S03E02.mkv'
+    CACHED = 428900086
+    PROBED = 1017040978
+    NEW = 401122334
+
+    def setUp(self) -> None:
+        mp = _main_module()
+        self.mp = mp
+        pm = mp.PLEX_Media
+        for name in ('OBJ_BY_ID', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE', 'OBJ_BY_SERIES',
+                     'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_FILEPATH'):
+            self.addCleanup(setattr, pm, name, getattr(pm, name))
+            setattr(pm, name, {})
+        if hasattr(pm, 'library_server_ids'):
+            self.addCleanup(setattr, pm, 'library_server_ids', pm.library_server_ids)
+        pm.library_server_ids = {}
+        self.addCleanup(setattr, mp.PLEX_Library, 'PATHS_DICT', mp.PLEX_Library.PATHS_DICT)
+        mp.PLEX_Library.PATHS_DICT = {'/library1': 'library1'}
+        settings: dict[str, Any] = {'FORCE_CACHE_UPDATE': True, 'FORCE_PLEXDATA': False,
+                                    'FORCE_METADATA': False, 'RESCAN_BROKEN': False,
+                                    '_metadata_batch_queue': []}
+        for name, value in settings.items():
+            self.addCleanup(setattr, mp, name, getattr(mp, name))
+            setattr(mp, name, value)
+        for owner, name in ((mp, '_ensure_tsv_and_normalize_episodes'), (pm, 'save_checkpoint')):
+            patcher = mock.patch.object(owner, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _record(self, kind: str, number: int, *files: 'tuple[str, int]') -> dict[str, Any]:
+        """What the database reader builds for item NUMBER holding FILES."""
+        entries: dict[str, Any] = {}
+        for i, (path, size) in enumerate(files):
+            version, _full = self.mp._build_version_string(
+                3648000, 720, 576, 'h264', 'mp3', size, str(900 + i), entries)
+            entries[version] = {'filepath': path, 'filesize': size, 'part_id': str(900 + i),
+                                'audio_languages': [], 'subtitle_languages': []}
+        first = next(iter(entries))
+        record: dict[str, Any] = {
+            'type': kind, 'type_str': kind, 'id': str(number), 'title': 'Tagesschau', 'library': 'library1',
+            'file': files[0][0], 'filesize': files[0][1], 'part_id': '900', 'version': first, 'files': entries}
+        if kind == 'Episode':
+            record.update({'series_key': 'Series:7', 'S_str': 'S03', 'S_idx': 3,
+                           'E_str': f'E{number:02d}', 'E_idx': number, 'S0XE0X': f'S03E{number:02d}'})
+        return record
+
+    def _update(self, *records: dict[str, Any]) -> str:
+        """One --update-cache on what Plex says NOW; returns its output."""
+        self.mp._metadata_batch_queue = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            records = copy.deepcopy(records)
+            if records[0]['type'] == 'Movie':
+                self.assertTrue(self.mp._process_movies_from_database(list(records), 'library1'))
+            else:
+                self.assertTrue(self.mp._process_series_from_database({'7': {
+                    'series_info': {'title': 'Tagesschau'},
+                    'seasons': {3: {'season_info': {'id': '70', 'index': 3}, 'episodes': list(records)}}}}, 'library1'))
+        return out.getvalue()
+
+    def _probe(self, key: str, **said: Any) -> None:
+        """Put a probe into every file of KEY, as the collector writes it."""
+        for entry in self.mp.PLEX_Media.OBJ_BY_ID[key]['files'].values():
+            entry['file_metadata'] = {'container_duration': 3648.0, 'filesize': entry['filesize'], **said}
+
+    def _only_file(self, key: str) -> dict[str, Any]:
+        files = self.mp.PLEX_Media.OBJ_BY_ID[key]['files']
+        self.assertEqual(len(files), 1)
+        return next(iter(files.values()))
+
+    def _is_probed_again(self, key: str) -> bool:
+        """Whether this update probes KEY's file: it queued it, or it left it
+        without a probe, which the sweep after the libraries queues."""
+        return ('file_metadata' not in self._only_file(key)
+                or any(queued[1] == key for queued in self.mp._metadata_batch_queue))
+
+    def test_an_episode_replaced_in_place(self):
+        pm = self.mp.PLEX_Media
+        self._update(self._record('Episode', 2, (self.PATH, self.CACHED)))
+        self._probe('Episode:2', filesize=self.PROBED)
+        now = self._record('Episode', 2, (self.PATH, self.NEW))
+        self._update(now)
+        self.assertEqual(self._only_file('Episode:2')['filesize'], self.NEW)
+        self.assertEqual(pm.OBJ_BY_ID['Episode:2']['filesize'], self.NEW)
+        self.assertNotIn('file_metadata', self._only_file('Episode:2'), "the probe of the replaced file was kept")
+        self.assertEqual(pm.OBJ_BY_SERIES_EPISODES['Series:7']['S03']['E02'], {now['version']: ['Episode:2']})
+
+        self._probe('Episode:2')
+        record = pm.OBJ_BY_ID['Episode:2']
+        self._update(now)
+        self.assertIs(pm.OBJ_BY_ID['Episode:2'], record, "the second run read an unchanged episode again")
+        self.assertFalse(self._is_probed_again('Episode:2'))
+
+    def test_a_movie_replaced_in_place(self):
+        pm = self.mp.PLEX_Media
+        path = '/library1/Tagesschau (1952)/Tagesschau.mkv'
+        self._update(self._record('Movie', 5, (path, self.CACHED)))
+        self._probe('Movie:5')
+        now = self._record('Movie', 5, (path, self.NEW))
+        self._update(now)
+        self.assertEqual(self._only_file('Movie:5')['filesize'], self.NEW)
+        self.assertNotIn('file_metadata', self._only_file('Movie:5'))
+        self.assertEqual(pm.OBJ_BY_MOVIE['Movie:5'], {now['version']: path},
+                         "the version of the replaced file is still listed")
+
+        self._probe('Movie:5')
+        record = pm.OBJ_BY_ID['Movie:5']
+        self._update(now)
+        self.assertIs(pm.OBJ_BY_ID['Movie:5'], record, "the second run read an unchanged movie again")
+        self.assertFalse(self._is_probed_again('Movie:5'))
+
+    def test_a_replacement_of_nearly_the_same_size(self):
+        """815076664 -> 814959414 is '777MB' both times: the version's name
+        does not change, so a probe found by that name is of the old file."""
+        for kind in ('Episode', 'Movie'):
+            with self.subTest(kind=kind):
+                key = f'{kind}:4'
+                before = self._record(kind, 4, (self.PATH, 815076664))
+                now = self._record(kind, 4, (self.PATH, 814959414))
+                self.assertEqual(before['version'], now['version'])
+                self._update(before)
+                self._probe(key)
+                self._update(now)
+                self.assertEqual(self._only_file(key)['filesize'], 814959414)
+                self.assertTrue(self._is_probed_again(key))
+
+    def test_a_probe_of_an_older_file_beside_the_right_size(self):
+        """45 files had Plex's size already, and the probe of the file before."""
+        for kind in ('Episode', 'Movie'):
+            for said in ({}, {'broken': True, 'reason': 'ffprobe_error'}):
+                with self.subTest(kind=kind, said=said):
+                    key = f'{kind}:4'
+                    now = self._record(kind, 4, (self.PATH, self.NEW))
+                    self._update(now)
+                    self._probe(key, filesize=self.PROBED, **said)
+                    self._update(now)
+                    self.assertTrue(self._is_probed_again(key))
+                    self._probe(key, **said)
+                    self._update(now)
+                    self.assertFalse(self._is_probed_again(key), "a probe of this very file is taken again")
+
+    def test_the_probe_of_the_same_file_is_kept(self):
+        """A second version arriving, a renamed file, and a version renamed by
+        Plex's new reading of the duration cost no new probe."""
+        for kind in ('Episode', 'Movie'):
+            with self.subTest(kind=kind):
+                pm = self.mp.PLEX_Media
+                key = f'{kind}:4'
+                self._update(self._record(kind, 4, (self.PATH, self.NEW)))
+                self._probe(key, container_duration=1.5)
+                self._update(self._record(kind, 4, ('/library1/Tagesschau/new name.mkv', self.NEW)))
+                self.assertEqual(self._only_file(key)['filepath'], '/library1/Tagesschau/new name.mkv')
+                self.assertEqual(self._only_file(key)['file_metadata']['container_duration'], 1.5)
+                drifted = self._record(kind, 4, ('/library1/Tagesschau/new name.mkv', self.NEW), (self.PATH, self.CACHED))
+                version = drifted['version']
+                drifted['version'] = '61.0min' + version
+                drifted['files'] = {'61.0min' + v if v == version else v: f for v, f in drifted['files'].items()}
+                self._update(drifted)
+                kept = [f.get('file_metadata', {}).get('container_duration') for f in pm.OBJ_BY_ID[key]['files'].values()]
+                self.assertEqual(kept, [1.5, None])
+
+    def test_the_indices_heal_without_a_change_in_plex(self):
+        """202 episodes were listed twice, 194 of them as their own sibling
+        (one file in two episodes), and 16 movies had versions long gone."""
+        pm = self.mp.PLEX_Media
+        episode = self._record('Episode', 2, (self.PATH, self.NEW))
+        movie = self._record('Movie', 5, ('/library1/Tagesschau.mkv', self.NEW))
+        self._update(episode)
+        self._update(movie)
+        pm.OBJ_BY_SERIES_EPISODES['Series:7']['S03']['E02'] = {
+            'gone': ['Episode:2'], episode['version']: ['Episode:2', 'Episode:2']}
+        pm.OBJ_BY_ID['Episode:2']['multi_episode_siblings'] = ['Episode:2', 'Episode:2']
+        pm.OBJ_BY_MOVIE['Movie:5']['gone'] = '/library1/Tagesschau.mkv'
+        self._update(episode)
+        self._update(movie)
+        self.assertEqual(pm.OBJ_BY_SERIES_EPISODES['Series:7'], {'S03': {'E02': {episode['version']: ['Episode:2']}}})
+        self.assertNotIn('multi_episode_siblings', pm.OBJ_BY_ID['Episode:2'])
+        self.assertEqual(pm.OBJ_BY_MOVIE['Movie:5'], {movie['version']: '/library1/Tagesschau.mkv'})
+
+    def test_two_episodes_in_one_replaced_file_stay_siblings(self):
+        pm = self.mp.PLEX_Media
+        for size in (self.CACHED, self.NEW, self.NEW):
+            self._update(self._record('Episode', 2, (self.PATH, size)), self._record('Episode', 3, (self.PATH, size)))
+            for key in ('Episode:2', 'Episode:3'):
+                self.assertEqual(pm.OBJ_BY_ID[key]['multi_episode_siblings'], ['Episode:2', 'Episode:3'])
+
+    def test_an_episode_given_another_number_leaves_its_old_place(self):
+        pm = self.mp.PLEX_Media
+        self._update(self._record('Episode', 2, (self.PATH, self.CACHED)))
+        moved = self._record('Episode', 2, (self.PATH, self.NEW))
+        moved.update({'E_str': 'E09', 'E_idx': 9})
+        self._update(moved)
+        self.assertEqual(pm.OBJ_BY_SERIES_EPISODES['Series:7'], {'S03': {'E09': {moved['version']: ['Episode:2']}}})
+
+    def test_force_plex_takes_the_probe_of_the_same_file_only(self):
+        """--force-plex finds the probes of the old cache by path alone."""
+        self._update(self._record('Episode', 2, (self.PATH, self.NEW)))
+        for size, kept in ((self.PROBED, 0), (self.NEW, 1)):
+            self.assertEqual(self.mp._reattach_file_metadata({self.PATH: {'filesize': size}}), kept)
+        self.assertEqual(self._only_file('Episode:2')['file_metadata'], {'filesize': self.NEW})
+
+    def test_a_replaced_movie_keeps_what_tmdb_said_of_it(self):
+        """A new file is the same work: only a new TMDB match is another one."""
+        for tmdb, kept in (('84234', True), ('99999', False)):
+            with self.subTest(tmdb=tmdb):
+                fields = {'original_language': 'fr', 'tmdb_collection_id': None, 'tmdb_collection_name': None}
+                before = self._record('Movie', 5, (self.PATH, self.CACHED))
+                self.mp.PLEX_Media.OBJ_BY_ID['Movie:5'] = {**before, 'external_ids': {'tmdb': '84234'}, **fields}
+                self._update({**self._record('Movie', 5, (self.PATH, self.NEW)), 'external_ids': {'tmdb': tmdb}})
+                record = self.mp.PLEX_Media.OBJ_BY_ID['Movie:5']
+                self.assertEqual({name: record[name] for name in fields if name in record}, fields if kept else {})
 
 
 class TestUnmatchedResolve(unittest.TestCase):
@@ -32595,7 +32799,7 @@ class TestSortToken(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
-    'cache':      [TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
+    'cache':      [TestUpdateTakesAFileReplacedInPlace, TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,

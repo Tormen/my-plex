@@ -4468,7 +4468,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("Usage: my-plex --update-cache [MODIFIERS]")
             print()
-            print("Updates the cache by comparing with Plex server and adding missing items.")
+            print("Updates the cache by comparing with Plex server: adds missing items, takes a")
+            print("file replaced under its old name (its size in Plex is another: its metadata")
+            print("is collected again), and removes items Plex no longer has.")
             print()
             print("NOTE: By default, --update-cache does NOT trigger a Plex library scan.")
             print("Use --scan to explicitly trigger a scan before updating the cache.")
@@ -4524,7 +4526,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("COMBINATIONS:")
             print()
-            print("  # Incremental update (only add missing items)")
+            print("  # Incremental update (only what is new or changed in Plex)")
             print("  my-plex --update-cache")
             print()
             print("  # Fresh start (delete cache and rebuild everything)")
@@ -23885,6 +23887,94 @@ def add_media_obj_via_PLEX_API(obj: PlexObject, library: PlexObject, item: PlexO
 _metadata_batch_queue: list[tuple[str, str, str, str | None]] = []  # [(filepath, obj_key, version, display_title), ...]
 
 
+def _is_of_another_file(file_metadata: dict[str, Any], filesize: int | None) -> bool:
+    """Whether a probe (or a broken marker) was taken of a file of another
+    size than FILESIZE: the file was replaced under its name since. A size
+    that one side does not know tells nothing, and the probe stands."""
+    probed = file_metadata.get('filesize')
+    return probed is not None and filesize is not None and probed != filesize
+
+
+def _is_unchanged(new: MediaRecord, cached: MediaRecord) -> bool:
+    """Whether Plex's record NEW holds the files CACHED holds, at the same
+    place in its series. A path alone does not tell: a file replaced in place
+    keeps it, and has another size, codec or duration (the version's name
+    carries those) or another part in Plex."""
+    def held(record: MediaRecord) -> tuple[object, ...]:
+        return (record.get('file'), record.get('filesize'), record.get('version'),
+                record.get('series_key'), record.get('S_str'), record.get('E_str'),
+                {version: (entry.get('filepath'), entry.get('filesize'), str(entry.get('part_id')))
+                 for version, entry in record.get('files', {}).items()})
+    return held(new) == held(cached)
+
+
+def _keep_file_metadata(new_files: dict[str, FileEntry], cached_files: dict[str, FileEntry]) -> None:
+    """Give NEW_FILES the probes CACHED_FILES hold of the same files -- each
+    costs an ffmpeg run. A file is found by its version's name (it may have
+    been renamed), else by its path (a new reading of its duration in Plex
+    renames the version); the probe of a file replaced since is left out."""
+    by_path = {entry.get('filepath'): entry for entry in cached_files.values()}
+    for version, entry in new_files.items():
+        if entry.get('file_metadata') is not None:
+            continue
+        for cached in (cached_files.get(version), by_path.get(entry.get('filepath'))):
+            probe = cached.get('file_metadata') if cached is not None else None
+            if probe is not None and not _is_of_another_file(probe, entry.get('filesize')):
+                entry['file_metadata'] = probe
+                break
+
+
+def _keep_tmdb_fields(new: MediaRecord, cached: MediaRecord) -> None:
+    """Give NEW what the TMDB backfill wrote into CACHED. It belongs to the
+    TMDB match: kept while Plex names the same TMDB id, fetched again for a
+    new one. Dropping it made every night's backfill refetch every Series."""
+    if (cached.get('external_ids') or {}).get('tmdb') != (new.get('external_ids') or {}).get('tmdb'):
+        return
+    filled, held = cast("dict[str, Any]", new), cast("dict[str, Any]", cached)
+    for name in ('original_language', 'tmdb_collection_id', 'tmdb_collection_name'):
+        if name in held:
+            filled[name] = held[name]
+
+
+def _file_episode_in_index(episode_key: str, episode: MediaRecord, series_key: str, s_str: str) -> None:
+    """List EPISODE in OBJ_BY_SERIES_EPISODES at its season and number, once,
+    under the version Plex names now -- and nowhere else. To be called while
+    OBJ_BY_ID still holds the cached record, which says where it was listed."""
+    e_str = episode['E_str']
+    assert e_str is not None  # the database builder writes E_str on every Episode
+    index = PLEX_Media.OBJ_BY_SERIES_EPISODES
+    season = index[series_key][s_str]
+    slot = season.setdefault(e_str, {})
+    cached = media_record(episode_key)
+    old_season = index.get(cached.get('series_key', ''), {}).get(cached.get('S_str') or '', {}) if cached else {}
+    old_e_str = (cached.get('E_str') or '') if cached else ''
+    old_slot = old_season.get(old_e_str, slot)
+    for place in (old_slot, slot):
+        for version in list(place):
+            place[version] = [key for key in place[version] if key != episode_key]
+            if not place[version]:
+                del place[version]
+    if old_slot is not slot and not old_slot:
+        del old_season[old_e_str]
+    slot.setdefault(episode.get('version', ''), []).append(episode_key)
+
+
+def _reattach_file_metadata(preserved: dict[str, dict[str, Any]]) -> int:
+    """Give every file without a probe the one PRESERVED (path -> probe) holds
+    of it; the probe of a file replaced since is left out. Returns how many."""
+    reattached = 0
+    for obj in PLEX_Media.OBJ_BY_ID.values():
+        if obj['type'] not in ('Movie', 'Episode'):
+            continue
+        for entry in obj.get('files', {}).values():
+            probe = preserved.get(entry.get('filepath', ''))
+            if (probe is not None and entry.get('file_metadata') is None
+                    and not _is_of_another_file(probe, entry.get('filesize'))):
+                entry['file_metadata'] = probe
+                reattached += 1
+    return reattached
+
+
 def _collect_missing_file_metadata(cached_obj: MediaRecord | CollectionRecord, display_title: str | None) -> int:
     """Queue cached files needing metadata for batch collection.
 
@@ -23892,6 +23982,7 @@ def _collect_missing_file_metadata(cached_obj: MediaRecord | CollectionRecord, d
     Accumulates filepaths into _metadata_batch_queue instead of probing
     each file individually — the actual collection happens in a single
     SSH call at the end via _run_batch_metadata_collection().
+    The probe of a file replaced since is dropped: that file has none yet.
     """
     if not FORCE_CACHE_UPDATE:
         return 0
@@ -23901,6 +23992,9 @@ def _collect_missing_file_metadata(cached_obj: MediaRecord | CollectionRecord, d
     obj_key = f"{cached_obj.get('type', 'Unknown')}:{cached_obj.get('id', '?')}"
     for version, file_info in cached_obj.get('files', {}).items():
         existing_metadata = file_info.get('file_metadata')
+        if existing_metadata and _is_of_another_file(existing_metadata, file_info.get('filesize')):
+            del file_info['file_metadata']
+            existing_metadata = None
         if existing_metadata and not existing_metadata.get('broken') and not FORCE_METADATA:
             continue  # Already has valid metadata
         if existing_metadata and existing_metadata.get('reason') == 'ffprobe_error':
@@ -24557,22 +24651,18 @@ def _process_movies_from_database(all_movies: list[MediaRecord], library_name: s
 
         movie_key = f"Movie:{movie_dict['id']}"
 
-        # Skip if already cached (resume mode) — but update if file versions or paths changed
+        # The versions Plex holds now, and no other: one whose file was replaced is gone
+        PLEX_Media.OBJ_BY_MOVIE[movie_key] = {ver: file_info.get('filepath', '')
+                                              for ver, file_info in movie_dict.get('files', {}).items()}
+
+        # Skip if already cached (resume mode) — but update if its files changed
+        cached = media_record(movie_key)
         if FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
-            if movie_key in PLEX_Media.OBJ_BY_ID:
-                cached = PLEX_Media.OBJ_BY_ID[movie_key]
-                new_files = movie_dict.get('files', {})
-                cached_files = cached.get('files', {})
-                new_file_count = len(new_files)
-                cached_file_count = len(cached_files)
-                # Also check if file paths changed (e.g. rename .mkv → .mp4)
-                new_paths = sorted(fi.get('filepath', '') for fi in new_files.values())
-                cached_paths = sorted(fi.get('filepath', '') for fi in cached_files.values())
-                if new_file_count == cached_file_count and new_paths == cached_paths:
-                    if DBG: print(f"{DBGPFX}update_movie_library_objs_db(): SKIPPING movie '{movie_dict['title']}' - already in cache ({cached_file_count} files)")
+            if cached is not None:
+                if _is_unchanged(movie_dict, cached):
+                    if DBG: print(f"{DBGPFX}update_movie_library_objs_db(): SKIPPING movie '{movie_dict['title']}' - already in cache ({len(cached.get('files', {}))} files)")
                     _collect_missing_file_metadata(cached, display_title)
                     continue
-                # File versions or paths changed — update the cached entry
                 if VRB: print(f"{VRBPFX}Updating '{movie_dict['title']}': file change detected")
 
         processed_count += 1
@@ -24591,18 +24681,12 @@ def _process_movies_from_database(all_movies: list[MediaRecord], library_name: s
                     PLEX_Media.cache_rebuild_lock.write_progress(f"Processing '{library_name}': {movie_idx}/{total_movies} movies ({100*movie_idx//total_movies}%)")
 
         # Populate cache directly (bypassing add_media_obj_via_PLEX_API for Plex metadata)
-        is_new_movie = movie_key not in PLEX_Media.OBJ_BY_ID
-        # Preserve file_metadata from existing cache entry (expensive to re-collect via ffmpeg)
-        if not is_new_movie:
-            cached_files: dict[str, FileEntry] = PLEX_Media.OBJ_BY_ID[movie_key].get('files', {})
-            for ver, new_fi in movie_dict.get('files', {}).items():
-                if new_fi.get('file_metadata') is None:
-                    cached_fi = cached_files.get(ver)
-                    if cached_fi is not None and (cached_meta := cached_fi.get('file_metadata')) is not None:
-                        new_fi['file_metadata'] = cached_meta
+        if cached is not None:
+            _keep_file_metadata(movie_dict.get('files', {}), cached.get('files', {}))
+            _keep_tmdb_fields(movie_dict, cached)
         PLEX_Media.OBJ_BY_ID[movie_key] = movie_dict
 
-        _track_delta(display_title, 'Movie', is_new_movie)
+        _track_delta(display_title, 'Movie', cached is None)
 
         # Update other cache indices — register ALL filepaths for multi-version items
         for _version, file_info in movie_dict.get('files', {}).items():
@@ -24619,11 +24703,6 @@ def _process_movies_from_database(all_movies: list[MediaRecord], library_name: s
             PLEX_Media.OBJ_BY_LIBRARY[library_name]['Movie'] = []
         if movie_key not in PLEX_Media.OBJ_BY_LIBRARY[library_name]['Movie']:
             PLEX_Media.OBJ_BY_LIBRARY[library_name]['Movie'].append(movie_key)
-
-        if movie_key not in PLEX_Media.OBJ_BY_MOVIE:
-            PLEX_Media.OBJ_BY_MOVIE[movie_key] = {}
-        for ver, file_info in movie_dict.get('files', {}).items():
-            PLEX_Media.OBJ_BY_MOVIE[movie_key][ver] = file_info.get('filepath', '')
 
     if VRB:
         lib_label = f"library '{display_title}'"
@@ -25016,57 +25095,22 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
                     if first_episode_filepath is None:
                         first_episode_filepath = ep_filepath
 
-                # Skip if already cached (resume mode) — but update if file versions or paths changed
+                _file_episode_in_index(episode_key, episode_dict, series_key, s_str)
+
+                # Skip if already cached (resume mode) — but update if its files changed
+                cached = media_record(episode_key)
                 if FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
-                    if episode_key in PLEX_Media.OBJ_BY_ID:
-                        cached = PLEX_Media.OBJ_BY_ID[episode_key]
-                        new_files = episode_dict.get('files', {})
-                        cached_files = cached.get('files', {})
-                        new_file_count = len(new_files)
-                        cached_file_count = len(cached_files)
-                        # Also check if file paths changed (e.g. rename .mkv → .mp4)
-                        new_paths = sorted(fi.get('filepath', '') for fi in new_files.values())
-                        cached_paths = sorted(fi.get('filepath', '') for fi in cached_files.values())
-                        if new_file_count == cached_file_count and new_paths == cached_paths:
-                            if DBG: print(f"{DBGPFX}_process_series_from_database(): SKIPPING episode '{episode_dict['S0XE0X']}' - already cached ({cached_file_count} files)")
+                    if cached is not None:
+                        if _is_unchanged(episode_dict, cached):
+                            if DBG: print(f"{DBGPFX}_process_series_from_database(): SKIPPING episode '{episode_dict['S0XE0X']}' - already cached ({len(cached.get('files', {}))} files)")
                             _collect_missing_file_metadata(cached, display_title)
                             continue
                         if VRB: print(f"{VRBPFX}Updating episode '{episode_dict['S0XE0X']}': file change detected")
 
-                is_new_episode = episode_key not in PLEX_Media.OBJ_BY_ID
                 processed_count += 1
 
-                # Preserve file_metadata from existing cache entry (expensive to re-collect via ffmpeg).
-                # v2.41: also match by filepath+filesize when the version string has drifted —
-                # Plex's library.refresh() re-probes files and may report a slightly different
-                # duration that rounds to a different `dur_min` in _build_version_string,
-                # producing a new version key for the SAME physical file.  Without this fallback
-                # every --scan re-queues all 9000+ episode files for ffmpeg probing.
-                if not is_new_episode:
-                    cached_files: dict[str, FileEntry] = PLEX_Media.OBJ_BY_ID[episode_key].get('files', {})
-                    # Index cached entries by filepath for fallback lookup.
-                    by_filepath: dict[str, list[FileEntry]] = {}
-                    for _cv, _cfi in cached_files.items():
-                        if _cfi.get('filepath') and _cfi.get('file_metadata'):
-                            by_filepath.setdefault(_cfi['filepath'], []).append(_cfi)
-                    for ver, new_fi in episode_dict.get('files', {}).items():
-                        if new_fi.get('file_metadata') is not None:
-                            continue
-                        # 1. exact version-key match
-                        cached_fi = cached_files.get(ver)
-                        if cached_fi is not None and (cached_meta
- := cached_fi.get('file_metadata')) is not None:
-                            new_fi['file_metadata'] = cached_meta
-                            continue
-                        # 2. filepath+filesize fallback (version drift across --scan)
-                        new_fp = new_fi.get('filepath')
-                        new_sz = new_fi.get('filesize')
-                        for _alt in by_filepath.get(new_fp, []):
-                            _alt_fm = _alt.get('file_metadata')
-                            if (isinstance(_alt_fm, dict) and not _alt_fm.get('broken')
-                                    and _alt_fm.get('filesize') == new_sz):
-                                new_fi['file_metadata'] = _alt_fm
-                                break
+                if cached is not None:
+                    _keep_file_metadata(episode_dict.get('files', {}), cached.get('files', {}))
 
                 # Rewrite the display-only S0XE0X string using this series's padding
                 # widths. S_str/E_str stay at 2-digit (structural keys used in
@@ -25077,7 +25121,7 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
 
                 # Populate cache — Episode in OBJ_BY_ID
                 PLEX_Media.OBJ_BY_ID[episode_key] = episode_dict
-                _track_delta(display_title, 'Episode', is_new_episode)
+                _track_delta(display_title, 'Episode', cached is None)
 
                 # OBJ_BY_FILEPATH — register ALL filepaths for multi-version episodes
                 for _version, file_info in episode_dict.get('files', {}).items():
@@ -25093,16 +25137,6 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
                     lib_dict['Episode'] = []
                 if episode_key not in lib_dict['Episode']:
                     lib_dict['Episode'].append(episode_key)
-
-                # OBJ_BY_SERIES_EPISODES — {version: [episode_keys]}
-                e_str = episode_dict['E_str']
-                assert e_str is not None  # the database builder writes E_str on every Episode
-                version = episode_dict.get('version', '')
-                if e_str not in PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][s_str]:
-                    PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][s_str][e_str] = {}
-                if version not in PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][s_str][e_str]:
-                    PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][s_str][e_str][version] = []
-                PLEX_Media.OBJ_BY_SERIES_EPISODES[series_key][s_str][e_str][version].append(episode_key)
 
             # Create Season object in OBJ_BY_ID (matching old API structure)
             season_dir = os.path.dirname(first_season_ep_filepath) if first_season_ep_filepath else ''
@@ -25171,6 +25205,9 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
                         _file_to_eps.setdefault(_fp, []).append(_ep_key)
         for _fp, _sib_keys in _file_to_eps.items():
             if len(_sib_keys) < 2:
+                _alone = media_record(_sib_keys[0])
+                if _alone is not None:
+                    _alone.pop('multi_episode_siblings', None)   # the file it shared was replaced
                 continue
             _sib_keys.sort(key=lambda k: _sibling_e_idx(k))  # pyright: ignore[reportArgumentType, reportCallIssue] -- an Episode's E_idx is an int; a None raises here, as it always did
             for _ep_key in _sib_keys:
@@ -25236,28 +25273,20 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
             'episode': None, 'E_str': None, 'E_idx': None, 'S0XE0X': None,
             'S_pad_width': S_pad_width, 'E_pad_width': E_pad_width,
         }
-        is_new_series = series_key not in PLEX_Media.OBJ_BY_ID
-        if not is_new_series and FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
+        cached_series_obj = media_record(series_key)
+        if cached_series_obj is not None and FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
             # Skip tracking if series data hasn't changed
-            cached_series_obj = PLEX_Media.OBJ_BY_ID[series_key]
             changed = (cached_series_obj.get('title') != series_dict['title']
                        or cached_series_obj.get('file') != series_dict['file']
                        or cached_series_obj.get('external_ids') != series_dict.get('external_ids')
                        or cached_series_obj.get('guid') != series_dict.get('guid'))
-            # The TMDB backfill's original_language belongs to the TMDB match:
-            # kept while Plex names the same TMDB id, fetched again for a new one.
-            # Dropping it here made every night's backfill refetch every Series.
-            _cached_lang = cached_series_obj.get('original_language')
-            if (_cached_lang
-                    and (cached_series_obj.get('external_ids') or {}).get('tmdb')
-                    == (series_dict.get('external_ids') or {}).get('tmdb')):
-                series_dict['original_language'] = _cached_lang  # pyright: ignore[reportGeneralTypeIssues] -- a key MediaRecord does not declare yet
+            _keep_tmdb_fields(series_dict, cached_series_obj)
             PLEX_Media.OBJ_BY_ID[series_key] = series_dict
             if changed:
                 _track_delta(display_title, 'Series', False)
         else:
             PLEX_Media.OBJ_BY_ID[series_key] = series_dict
-            _track_delta(display_title, 'Series', is_new_series)
+            _track_delta(display_title, 'Series', cached_series_obj is None)
 
         # OBJ_BY_LIBRARY — Show
         if 'Series' not in lib_dict:
@@ -28484,17 +28513,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         # Re-attach preserved file_metadata from --force-plex rebuild
         if hasattr(PLEX_Media, '_preserved_file_metadata') and PLEX_Media._preserved_file_metadata:
-            reattached = 0
-            for obj in PLEX_Media.OBJ_BY_ID.values():
-                if obj['type'] == 'Collection' or obj['type'] not in ('Movie', 'Episode'):
-                    continue
-                for _ver, file_info in obj.get('files', {}).items():
-                    if file_info.get('file_metadata') is not None:
-                        continue  # Already has metadata
-                    fp = file_info.get('filepath')
-                    if fp and fp in PLEX_Media._preserved_file_metadata:
-                        file_info['file_metadata'] = PLEX_Media._preserved_file_metadata[fp]
-                        reattached += 1
+            reattached = _reattach_file_metadata(PLEX_Media._preserved_file_metadata)
             if reattached > 0:
                 print(f"  Re-attached preserved file metadata to {reattached} files")
                 print(f"  To force rebuilding metadata, use: my-plex --update-cache --force-plex --force-metadata")
