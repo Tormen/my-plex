@@ -3456,7 +3456,7 @@ class TestOndiskLabels(unittest.TestCase):
             hosts.append(remote_host)
             return True, _path
 
-        with mock.patch.object(mp, 'my_plex_file_operation', side_effect=_op), \
+        with mock.patch.multiple(mp, my_plex_file_operation=_op, ensure_plex_api=_watching_plex()[0]), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             media._mark_reencode_candidates_on_disk(['Movie:1'], None, 'reencode', False)
         self.assertTrue(hosts)
@@ -3465,7 +3465,8 @@ class TestOndiskLabels(unittest.TestCase):
     def _on_library(self, objs: 'dict[str, MediaRecord]', seasons: dict[str, Any] | None = None,
                     listing: list[str] | None = None, cache: dict[str, Any] | None = None) -> list[tuple[str, str]]:
         """Make OBJS the whole cache until this test ends; returns the list
-        that collects every rename as (path, new name). SEASONS: their
+        that collects every rename as (path, new name); self.scans collects
+        the folders Plex is asked to scan. SEASONS: their
         OBJ_BY_SERIES_EPISODES; LISTING: what every LIST_DIR finds."""
         from unittest import mock
         mp = _main_module()
@@ -3494,6 +3495,8 @@ class TestOndiskLabels(unittest.TestCase):
         _put(mp, 'CACHE', cache or {})
         _put(mp, 'update_and_save_cache', mock.Mock())
         _put(mp, 'my_plex_file_operation', _op)
+        plex, self.scans = _watching_plex()
+        _put(mp, 'ensure_plex_api', plex)
         return renames
 
     LIBRARY1 = {'library_stats': {'locations': {'library1': ['/lib/library1']}}}
@@ -3632,6 +3635,52 @@ class TestOndiskLabels(unittest.TestCase):
         self.assertEqual(sorted(PLEX_Media.OBJ_BY_FILEPATH), paths)
         self.assertEqual([_main_module().media_record(k)['files']['orig']['filepath'] for k in keys], paths)
         self.assertEqual(sorted(PLEX_Media.OBJ_BY_ONDISK_LABEL['reencode']), ['Episode:1', 'Episode:3'])
+
+    def test_reencode_mark_has_plex_scan_the_folder_of_the_file_it_renames(self):
+        """Plex kept the old path until its daily scan, and could not play the
+        file: --mark only printed 'Run --scan to update Plex library paths.'"""
+        path = '/lib/library1/Show/s01/a.mkv'
+        episode = _make_episode(1, 'a', path, 'Series:9', 'Show', 1, 1, filesize=5_000_000_000, library='library1')
+        renames = self._on_library({'Episode:1': episode, 'Episode:2': _make_episode(
+            2, 'b', '/lib/library1/Show/s01/b.mkv', 'Series:9', 'Show', 1, 2, filesize=1_000_000, library='library1')},
+            cache=self.LIBRARY1)
+        self.assertNotIn('Plex scans', self._marked(['Episode:1', 'Episode:2'], dry_run=True))
+        self.assertEqual((renames, self.scans), ([], []))
+        out = self._marked(['Episode:1', 'Episode:2'])
+        self.assertEqual(renames, [(path, 'a [reencode].mkv')])
+        self.assertEqual(self.scans, [('library1', '/lib/library1/Show/s01')])
+        self.assertIn("> Plex scans /lib/library1/Show/s01 in 'library1'", out)
+        self.assertNotIn('--scan', out)
+        self._marked(['Episode:1', 'Episode:2'])
+        self.assertEqual(len(self.scans), 1, "the second --mark renames nothing, so nothing is to scan")
+
+    def test_a_label_rename_that_failed_asks_no_scan(self):
+        from unittest import mock
+        path = '/lib/library1/Show/s01/a.mkv'
+        self._on_library({'Episode:1': _make_episode(1, 'a', path, 'Series:9', 'Show', 1, 1, library='library1')},
+                         cache=self.LIBRARY1)
+        mp = _main_module()
+
+        def _refused(op: str, *_a: object, **_k: object) -> tuple[bool, object]:
+            return (True, []) if op == 'LIST_DIR' else (False, 'refused')
+
+        with mock.patch.object(mp, 'my_plex_file_operation', _refused), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mp._rename_for_label({path: 'a [reencode].mkv'}, {path}, False), set())
+        self.assertEqual(self.scans, [])
+
+    def test_a_label_on_a_folder_has_plex_scan_the_one_above_it(self):
+        """Once per library that holds a file below it, and not the folder of a
+        file renamed just before, which is gone under that name."""
+        season, path = '/lib/library1/Show/s01', '/lib/library1/Show/s01/a [reencode].mkv'
+        episodes: dict[str, MediaRecord] = {
+            f'Episode:{n}': _make_episode(n, 'a', path, 'Series:9', 'Show', 1, 1, library=f'library{n}') for n in (1, 2)}
+        renames = self._on_library(episodes, cache=self.LIBRARY1)
+        PLEX_Media.OBJ_BY_FILEPATH[path] = ['Episode:1', 'Episode:2']
+        with contextlib.redirect_stdout(io.StringIO()):
+            _main_module()._rename_for_label({season: 's01 [reencode]', path: 'a.mkv'}, {path}, False)
+        self.assertEqual(renames, [(path, 'a.mkv'), (season, 's01 [reencode]')])
+        self.assertEqual(self.scans, [('library1', '/lib/library1/Show'), ('library2', '/lib/library1/Show')])
 
     def test_reencode_mark_leaves_a_labelled_place_alone(self):
         """A second --mark renames nothing: below a labelled folder, and for a
@@ -19831,7 +19880,8 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
             with mock.patch.multiple(mp, ALTERNATIVE_ROOTPATHS=[('/m/library1/', mount + '/')],
                                      PLEX_DB_REMOTE_HOST=None, READ_ONLY_MODE=False,
                                      update_and_save_cache=mock.Mock(), _update_cache_child_paths=mock.Mock(),
-                                     refresh_ondisk_labels_from_cache=mock.Mock()), \
+                                     refresh_ondisk_labels_from_cache=mock.Mock(),
+                                     ensure_plex_api=_watching_plex()[0]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(sorted(mp.files_beside(old, new)), ['/m/library1/A/a.mkv', '/m/library1/A/a.srt'])
                 self.assertEqual(mp._rename_for_label({old: 'a [x].mkv'}, {old}, False), {old})

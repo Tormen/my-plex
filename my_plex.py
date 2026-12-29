@@ -6236,6 +6236,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  A labeled file's siblings (.srt, .nfo) are renamed with it.  The cache")
             print("  follows every rename: the paths of the series, season, movie and episodes.")
+            print("  Plex scans each folder a rename changed, so the files stay playable.")
             print()
             print("MODES:")
             print()
@@ -39181,13 +39182,22 @@ def _reencode_files_in(obj_keys: list[str], library_name: str | None) -> list[Re
 
 def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: bool) -> set[str]:
     """Give each path of NEW_NAMES its new name on the Plex server -- one of
-    FILE_PATHS, a media file, with its sibling files (.srt, .nfo) -- and save
-    the cache with the new paths and labels.  DRY_RUN only prints it.
+    FILE_PATHS, a media file, with its sibling files (.srt, .nfo) -- save the
+    cache with the new paths and labels, and have Plex scan each folder a
+    rename changed: until then it plays none of them.  DRY_RUN only prints it.
     Returns the paths renamed, or with DRY_RUN those that would be; a rename
     that failed is said on stderr."""
     pfx = "[DRY-RUN] " if dry_run else ""
     remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
     renamed: set[str] = set()
+    folders: dict[str, set[str]] = {}
+    items_in: dict[str, list[str]] = {}     # path to rename → the items with a file there, asked before a rename moves them
+    for file_path in file_paths:
+        place = file_path
+        while place not in ('', '/'):
+            if place in new_names:
+                items_in.setdefault(place, []).extend(PLEX_Media.OBJ_BY_FILEPATH.get(file_path, []))
+            place = os.path.dirname(place)
     for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):    # deepest first: the paths above stay valid
         old_name, new_name = os.path.basename(path), new_names[path]
         new_path = os.path.join(os.path.dirname(path), new_name)
@@ -39205,12 +39215,14 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
         rename_file_siblings(path, new_path, beside, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
         if not dry_run:
             _update_cache_child_paths(path, new_path)
+            for library in PLEX_Media._libraries_of(path, items_in.get(path, [])):
+                _note_moved(folders, library, path, new_path)
     if renamed and not dry_run:
         refresh_ondisk_labels_from_cache()
         update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
                                'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
                                'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
-        print("  Cache updated. Run --scan to update Plex library paths.")
+        _rescan_folders(folders)
     return renamed
 
 
