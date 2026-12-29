@@ -6268,12 +6268,14 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print(f"  hidden beside it: .<name>{REENCODE_TEMP_SUFFIX}")
             print(f"  The check: duration within {REENCODE_DURATION_TOLERANCE_S:g}s of the original's and a clean end")
             print("  (ffprobe).  Failed: TMP trashed, the original kept and still labelled.")
-            print("  Passed: the original is removed for good (no trash), the encode takes")
-            print("  its name -- .mkv, without the label -- and its .srt/.nfo follow.  A")
-            print("  labelled folder loses the label at its first file done; the files under")
-            print("  it not done yet carry it instead.  The cache follows in the same run;")
-            print("  Plex scans each folder a swap changed, that folder alone, even when it")
-            print("  watches the disk itself.")
+            print("  Passed, but not smaller than the original: TMP trashed, the original")
+            print("  kept, without the label, so no later run encodes it again.")
+            print("  Passed and smaller: the original is removed for good (no trash), the")
+            print("  encode takes its name -- .mkv, without the label.")
+            print("  Either way its .srt/.nfo follow, and a labelled folder loses the label")
+            print("  at its first file done; the files under it not done yet carry it instead.")
+            print("  The cache follows in the same run; Plex scans each folder a rename")
+            print("  changed, that folder alone, even when it watches the disk itself.")
             print("  Log: ~/.my-plex/logs/reencode_resolve_<TS>.json (my-handbrake's output")
             print("  beside it, .handbrake.log).")
             print()
@@ -42387,8 +42389,8 @@ def _reencode_failed(code: str, message: str) -> str:
 
 class _ReencodeRun:
     """One --reencode --resolve run: the plan, what is done, what to log.
-    State with an invariant: an item is in exactly one of todo, done and
-    failed, and every rename on disk is applied to todo's paths."""
+    State with an invariant: an item is in exactly one of todo, done, kept
+    and failed, and every rename on disk is applied to todo's paths."""
 
     def __init__(self, items: list[ReencodeItem], host: str | None, scheduled: bool,
                  window_end: datetime | None) -> None:
@@ -42397,6 +42399,7 @@ class _ReencodeRun:
         self.scheduled = scheduled          # started by the schedule: it mails
         self.window_end = window_end
         self.done: list[str] = []           # the encodes' final paths
+        self.kept: list[str] = []           # the originals whose encode was not smaller
         self.failed: list[str] = []         # one line per failed file
         self.records: list[dict[str, Any]] = []
         self.before = self.after = 0
@@ -42438,6 +42441,8 @@ class _ReencodeRun:
             evenings = f", {max(1, int(-(-media_s / speed // span)))} more evening(s)"
         so_far = (f"{len(self.done)} encoded so far ({format_filesize(self.before)} -> "
                   f"{format_filesize(self.after)})") if self.done else "nothing encoded"
+        if self.kept:
+            so_far += f", {len(self.kept)} original(s) kept"
         print(f">>> window ended: {so_far}, {n} left: {self.estimate(media_s)}{evenings}")
 
     def mail(self, subject: str, body: str) -> None:
@@ -42469,7 +42474,7 @@ class _ReencodeRun:
                 others = {p for p in PLEX_Media.OBJ_BY_FILEPATH
                           if p.startswith(folder + os.sep) and os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS}
                 others |= {i.path for i in self.todo if i.path.startswith(folder + os.sep)}
-                others -= {final, *self.done}
+                others -= {final, *self.done, *self.kept}
                 for p in sorted(others):
                     base, ext = os.path.splitext(os.path.basename(p))
                     if marker in base:
@@ -42495,8 +42500,9 @@ class _ReencodeRun:
                     return final, notes
                 _update_cache_child_paths(folder, new_folder)
                 self.rewrite_paths(folder, new_folder)
-                self.done = [new_folder + d[len(folder):] if d.startswith(folder + os.sep) else d
-                             for d in self.done]
+                for settled in (self.done, self.kept):
+                    settled[:] = [new_folder + p[len(folder):] if p.startswith(folder + os.sep) else p
+                                  for p in settled]
                 final = new_folder + final[len(folder):]
                 notes.append(f"folder label removed: {os.path.basename(new_folder)}"
                              + (f" (moved onto {len(others)} file(s) not encoded yet)" if others else ""))
@@ -42588,12 +42594,9 @@ class _ReencodeRun:
                 self.complete(item, item.path, f, final, probed[1] if probed else 0, rec)
         return acted
 
-    def complete(self, item: ReencodeItem, src: str, done: str, final: str, size: int, rec: dict[str, Any],
-                 media_s: float = 0.0, took: float = 0.0) -> None:
-        """The swap of a checked encode DONE, and all that follows it: the
-        original SRC removed for good (when it is still there), DONE to
-        FINAL, the siblings, the cache -- saved now, so a cut later in the
-        night loses nothing -- and the folder labels."""
+    def complete(self, item: ReencodeItem, src: str, done: str, final: str, size: int, rec: dict[str, Any]) -> None:
+        """The swap of a checked encode DONE: the original SRC removed for
+        good (when it is still there), DONE settled at FINAL."""
         host = self.host
         if my_plex_file_operation('CHECK', src, host, skip_alternatives=True)[0]:
             removed, _none = my_plex_file_operation('REMOVE_REPLACED', src, host, replacement=done,
@@ -42606,13 +42609,50 @@ class _ReencodeRun:
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
-        beside = files_beside(src, final, host)
-        if beside is None or not rename_file(done, os.path.basename(final), remote_host=host)[0]:
-            rec['result'] = _reencode_failed("00196", f"could not give {done}, a checked encode, its name"
-                                                      f" {os.path.basename(final)}: the next run takes the swap up")
-            self.failed.append(rec['result'])
+        settled = self.settle(item, src, done, final, size, rec, self.done)
+        if settled is None:
             return
-        rename_file_siblings(src, final, beside, remote_host=host)
+        final, notes = settled
+        before = item.size or 0
+        if before:                      # unknown for a cut swap the cache forgot
+            self.before += before
+            self.after += size
+        rec.update({'result': 'encoded', 'final': final, 'size_before': before, 'size_after': size})
+        print(f"    > renamed: {os.path.basename(final)}; original removed" + "".join(f"; {n}" for n in notes))
+
+    def keep(self, item: ReencodeItem, src: str, size: int, encode_size: int, rec: dict[str, Any]) -> None:
+        """The original SRC, SIZE bytes, stays: its encode has ENCODE_SIZE,
+        not less.  It loses the label, its own or its folder's, or every
+        night would encode it again to the same end."""
+        rec.update({'size_before': size, 'size_after': encode_size})
+        final = os.path.join(os.path.dirname(src), _without_label(os.path.basename(src)))
+        settled = self.settle(item, src, src, final, size, rec, self.kept)
+        if settled is None:
+            return
+        final, notes = settled
+        rec.update({'result': 'kept: encode not smaller', 'final': final})
+        if os.path.basename(final) != os.path.basename(src):
+            notes.insert(0, f"label removed: {os.path.basename(final)}")
+        if notes:
+            print(f"    > {'; '.join(notes)}")
+
+    def settle(self, item: ReencodeItem, src: str, at: str, final: str, size: int, rec: dict[str, Any],
+               into: list[str]) -> tuple[str, list[str]] | None:
+        """What this run has finished with takes its place: the file AT -- the
+        encode of SRC, or SRC itself when it is kept -- gets the name FINAL,
+        without the label, and is noted in INTO; SRC's siblings follow, then
+        the folder labels and the cache, saved now, so a cut later in the
+        night loses nothing.  Returns the final path and what was renamed
+        above it; None, the failure told, when AT could not get that name."""
+        host = self.host
+        if at != final:
+            beside = files_beside(src, final, host)
+            if beside is None or not rename_file(at, os.path.basename(final), remote_host=host)[0]:
+                rec['result'] = _reencode_failed("00196", f"could not give {at} its name"
+                                                          f" {os.path.basename(final)}: the next run takes it up")
+                self.failed.append(rec['result'])
+                return None
+            rename_file_siblings(src, final, beside, remote_host=host)
         for k in PLEX_Media.OBJ_BY_FILEPATH.pop(item.path, []) + (PLEX_Media.OBJ_BY_FILEPATH.pop(src, []) if src != item.path else []):
             obj = media_record(k)
             if obj is not None:
@@ -42622,26 +42662,17 @@ class _ReencodeRun:
                     if fi.get('filepath') == final:
                         fi['filesize'] = size
             _index_filepath(final, k)
-        self.done.append(final)
+        into.append(final)
         final, notes = self.drop_folder_labels(final)
-        self.done[-1] = final
         refresh_ondisk_labels_from_cache()
         if not READ_ONLY_MODE:
             update_and_save_cache(build_media_cache_dict())
         # The folder that changed: FINAL's own, or, where a folder above it
         # lost its label, the one holding that renamed folder.
         library = item.library or library_of_path(final)
-        if library:
+        if library and at != final:
             _note_moved(self.folders, library, src, final)
-        before = item.size or 0
-        if before:                      # unknown for a cut swap the cache forgot
-            self.before += before
-            self.after += size
-        if took:
-            _record_reencode_speed(media_s, took)
-        rec.update({'result': 'encoded', 'final': final, 'size_before': before, 'size_after': size})
-        print(f"    > renamed: {os.path.basename(final)}; original removed"
-              + "".join(f"; {n}" for n in notes if not n.startswith('could not')))
+        return final, [n for n in notes if not n.startswith('could not')]
 
     def wait(self, child: 'subprocess.Popen[bytes]', current: ReencodeItem) -> int:
         """Wait for the encode, mailing at the window's end meanwhile."""
@@ -42727,6 +42758,14 @@ class _ReencodeRun:
             rec['result'] = _reencode_failed("00201", f"{os.path.basename(src)}: {problem} -- {kept}")
             self.failed.append(rec['result'])
             return True
+        rec['duration_s'] = round(original[0], 1)
+        _record_reencode_speed(original[0], took)
+        if checked[1] >= original[1]:
+            trash_tmp()
+            print(f"    > done in {_hm(took)} -- original kept: its encode is not smaller "
+                  f"({format_filesize(original[1])} -> {format_filesize(checked[1])}), and trashed")
+            self.keep(item, src, original[1], checked[1], rec)
+            return True
         # The swap, in an order no cut can lose both files by: the checked
         # encode is renamed DONE (still hidden) and flushed to disk, the
         # original removed for good, DONE given its name -- the next run
@@ -42738,10 +42777,9 @@ class _ReencodeRun:
             self.failed.append(rec['result'])
             return True
         before = item.size or 0
-        rec['duration_s'] = round(original[0], 1)
         print(f"    > done in {_hm(took)} -- {format_filesize(before) if before else '?'} -> "
               f"{format_filesize(checked[1])}; checked: duration {_hm(checked[0])} = {_hm(original[0])}, ends cleanly")
-        self.complete(item, src, done, final, checked[1], rec, original[0], took)
+        self.complete(item, src, done, final, checked[1], rec)
         return True
 
     def encode_plan(self) -> None:
@@ -42773,7 +42811,8 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
     """--reencode --resolve [SCOPE|PATH] [--now] [--try] [--yes]: encode with
     my-handbrake's `reencode` preset every file labelled [reencode] within
     SCOPE, newest download first -- or, given paths, every video file at
-    them, labelled or not -- and swap each in once it passes the check.
+    them, labelled or not -- and swap each in once it passes the check and
+    is smaller than its original.
 
     A run with neither --now nor a path is the scheduled one: it starts new
     files only inside the window REENCODE_SCHEDULE / REENCODE_DURATION name,
@@ -42841,7 +42880,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
     elif not run.records:
         print(">>> nothing encoded")
         sys.exit(0)
-    if run.done:
+    if run.folders:
         _rescan_folders(run.folders)
     if run.failed and scheduled:
         run.mail(f"my-plex: {len(run.failed)} reencode(s) FAILED",
@@ -42852,6 +42891,8 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
         'records': run.records, 'left': [i.path for i in run.todo]})
     sizes = f" ({format_filesize(run.before)} -> {format_filesize(run.after)})" if run.before else ""
     parts = [f"{len(run.done)} encoded{sizes}"] if run.done else []
+    if run.kept:
+        parts.append(f"{len(run.kept)} original(s) kept, the encode not smaller")
     if run.failed:
         parts.append(f"{len(run.failed)} FAILED")
     if run.todo:

@@ -232,7 +232,11 @@ alike, is neither listed nor labelled.
   original's within 2 seconds, and its last packet reaches its end with no
   error (ffprobe). A file that fails is trashed; the original stays,
   labelled, and the failure is printed (`ERROR <code> [1]`) and logged.
-- **The swap:** the checked encode is renamed `.<name>.reencode.DONE.mkv` and
+- **An encode that is not smaller** than its original, by both files' sizes on
+  the disk, is trashed and the original kept: re-encoding an already small file
+  can triple it. The original loses its label, so no later run encodes it
+  again; it is no failure (exit 0, no mail), and the log line gives both sizes.
+- **The swap:** the checked, smaller encode is renamed `.<name>.reencode.DONE.mkv` and
   flushed to disk (over ssh: `sync`), the original is removed for good -- not
   trashed: a night's originals, ~1 GB each, would fill the Trash -- and the
   encode takes the original's name, as `.mkv` and without ` [reencode]`; its
@@ -284,8 +288,11 @@ $ my-plex --reencode --resolve --yes
     > done in 10:51 -- 1.4 GB -> 610 MB; checked: duration 44:02 = 44:02, ends cleanly
     > renamed: une.serie.s01e01.mkv; original removed; folder label removed: Une Serie (moved onto 1 file(s) not encoded yet)
     > waiting: Plex is transcoding (Plex Transcoder pid 4711, stream: une.serie.s01e01.mkv) -- next look 21:15
+>>> Episode:63768 Season 01/une.serie.s01e02 [reencode].avi  (104 MB, 44:10)
+    > done in 10:40 -- original kept: its encode is not smaller (104 MB -> 310 MB), and trashed
+    > label removed: une.serie.s01e02.avi
 ...
->>> SUMMARY: 3 encoded (12.7 GB -> 5.45 GB)
+>>> SUMMARY: 2 encoded (12.6 GB -> 5.45 GB), 1 original(s) kept, the encode not smaller
     > log: ~/.my-plex/logs/reencode_resolve_20261115_183000.json
 ```
 

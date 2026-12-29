@@ -30046,10 +30046,11 @@ class TestLegacyInlineBlock(unittest.TestCase):
 
 _REENCODE_STUBS = {
     # my-handbrake: `file <SRC> -- encode reencode --output-fn <OUT>`.  The
-    # media are text files, "duration=<S> end=<S>": the encode copies the
-    # original, or -- as $STUB_DIR/hb_mode says -- comes out SHORT, does not
-    # END cleanly, FAILs, or HANGs as a real encode does (a child that writes,
-    # in a process group the stub shares).
+    # media are text files, "duration=<S> end=<S>": the encode is the original
+    # without its last newline, so one byte smaller, or -- as
+    # $STUB_DIR/hb_mode says -- comes out SHORT, does not END cleanly, GROWs by
+    # 206 KB, stays the SAME size, FAILs, or HANGs as a real encode does (a
+    # child that writes, in a process group the stub shares).
     'my-handbrake': r'''#!/bin/dash
 src=$2; out=
 while [ $# -gt 0 ]; do [ "$1" = --output-fn ] && out=$2; shift; done
@@ -30058,9 +30059,11 @@ mode=$(cat "$STUB_DIR/hb_mode" 2>/dev/null)
 case $mode in
   short) echo "duration=100 end=100" > "$out" ;;
   noend) d=$(sed -n 's/.*duration=\([0-9]*\).*/\1/p' "$src"); echo "duration=$d end=10" > "$out" ;;
+  grow)  { cat "$src"; head -c 210944 /dev/zero | tr '\0' x; } > "$out" ;;
+  same)  cp "$src" "$out" ;;
   fail)  exit 3 ;;
   hang)  echo "partial" > "$out"; sleep 60 & echo $! > "$STUB_DIR/hb_child"; wait ;;
-  *)     cp "$src" "$out" ;;
+  *)     printf %s "$(cat "$src")" > "$out" ;;
 esac
 ''',
     # ffprobe: format=duration,size -> the file's duration= and its size;
@@ -30342,6 +30345,91 @@ class TestReencodeResolve(unittest.TestCase):
         self.assertEqual(code, 1, out + errs)
         self.assertTrue(os.path.exists(src))
         self.assertIn('its last packet is at 0:10', errs)
+
+    def grown_episode(self, n: int, folder: str, label: str = '') -> str:
+        """Episode N in FOLDER: 104 KB, which the `grow` encoder makes 310 KB."""
+        head = f"duration=2640 end=2640 episode {n}\n"
+        src = self.put(f'{folder}/s01e0{n}{label}.avi', text=head + 'o' * (104 * 1024 - len(head)))
+        self.cache(f'Episode:{n}', src, added=n, duration=2640)
+        return src
+
+    def log_records(self, out: str) -> list[dict[str, Any]]:
+        """The records of the JSON log the run in OUT names."""
+        path = re.search(r'> log: (.+)', out)
+        assert path is not None, out
+        with open(os.path.expanduser(path.group(1))) as f:
+            return json.load(f)['records']
+
+    def test_an_encode_BIGGER_than_the_original_is_never_swapped_in(self):
+        """A server's logs, 2026-12: 55 of 239 encodes grew, most of them episodes
+        of one series, about 104 MB before and 310 MB after -- right length,
+        clean end -- and each original was removed for good.  The original
+        stays, byte for byte; without its label, or every night would encode
+        it again to the same end."""
+        src = self.grown_episode(1, 'Serie/Season 01', ' [reencode]')
+        self.put('Serie/Season 01/s01e01 [reencode].de.srt', text='subs')
+        original = open(src).read()
+        self.mode('grow')
+        code, out, errs = self.resolve()
+        self.assertEqual((code, errs), (0, ''), out)
+        folder = os.path.dirname(src)
+        kept = os.path.join(folder, 's01e01.avi')
+        self.assertEqual(sorted(os.listdir(folder)), ['s01e01.avi', 's01e01.de.srt'], out)
+        self.assertEqual(open(kept).read(), original, "the original was replaced")
+        self.assertEqual(len(self.trashed()), 1, "the encode is not in the trash")
+        self.assertIn('original kept: its encode is not smaller (104 KB -> 310 KB)', out)
+        self.assertNotIn('original removed', out)
+        self.assertIn('>>> SUMMARY: 1 original(s) kept, the encode not smaller\n', out)
+        self.assertEqual(self.cached_path('Episode:1'), kept)
+        episode = self.m.media_record('Episode:1')
+        assert episode is not None
+        self.assertEqual(episode['files']['v1']['filesize'], 104 * 1024)
+        self.assertTrue(self.saved_cache, "the cache was not saved in the same run")
+        self.assertEqual([(r['result'], r['size_before'], r['size_after']) for r in self.log_records(out)],
+                         [('kept: encode not smaller', 104 * 1024, 310 * 1024)])
+        code, out, errs = self.resolve()
+        self.assertIn('0 file(s) labelled', out, "the next night encodes it again")
+        self.assertEqual(len(self.lines('hb_calls')), 1)
+
+    def test_an_encode_of_the_SAME_size_is_not_swapped_in(self):
+        """Nothing won, a generation of quality lost."""
+        src = self.put('M (1999)/same.avi')
+        self.cache('Movie:2', src)
+        self.mode('same')
+        code, out, errs = self.resolve([src])
+        self.assertEqual((code, errs), (0, ''), out)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ['same.avi'], out)
+        self.assertIn('its encode is not smaller', out)
+
+    def test_a_labelled_season_whose_encodes_all_grow_keeps_every_original(self):
+        """The series of the real case, labelled at its season folder: every
+        episode is tried once, every original is kept, no label is left."""
+        for n in (1, 2, 3):
+            self.grown_episode(n, 'Serie/Season 01 [reencode]')
+        self.mode('grow')
+        code, out, errs = self.resolve()
+        self.assertEqual((code, errs), (0, ''), out)
+        season = os.path.join(self.media, 'Serie', 'Season 01')
+        self.assertEqual(sorted(os.listdir(season)), ['s01e01.avi', 's01e02.avi', 's01e03.avi'], out)
+        self.assertEqual({os.path.getsize(os.path.join(season, f)) for f in os.listdir(season)}, {104 * 1024})
+        self.assertEqual(len(self.lines('hb_calls')), 3, out)
+        self.assertEqual([self.cached_path(f'Episode:{n}') for n in (1, 2, 3)],
+                         [os.path.join(season, f's01e0{n}.avi') for n in (1, 2, 3)])
+        self.assertEqual(self.m.reencode_labelled_plan(None), [])
+        self.assertIn('>>> SUMMARY: 3 original(s) kept, the encode not smaller\n', out)
+
+    def test_a_kept_original_whose_name_without_the_label_is_taken_stays_labelled(self):
+        """`s01e01 [reencode].avi` beside another `s01e01.avi`: neither is
+        touched, and the run says so in its exit status."""
+        src = self.grown_episode(1, 'Serie/Season 01', ' [reencode]')
+        other = self.put('Serie/Season 01/s01e01.avi', text='another film')
+        self.mode('grow')
+        code, out, errs = self.resolve()
+        self.assertEqual(code, 1, out + errs)
+        self.assertIn('ERROR 00196', errs)
+        self.assertEqual(open(other).read(), 'another film')
+        self.assertEqual(os.path.getsize(src), 104 * 1024)
+        self.assertEqual(self.cached_path('Episode:1'), src)
 
     def test_a_name_taken_by_ANOTHER_file_stops_before_anything_is_encoded(self):
         """`x [reencode].avi` becomes `x.mkv` -- which may be another file
