@@ -6745,7 +6745,7 @@ class TestSortNew(unittest.TestCase):
         idx = src.index('def _sort_new_consolidate_season_wrappers(')
         end = src.index('\ndef cmd_sort_new(', idx)
         body = src[idx:end]
-        self.assertIn('mv -n', body, 'moves must be no-clobber')
+        self.assertIn("my_plex_file_operation('MOVE'", body, 'moves must be no-clobber')
         self.assertIn('move_to_trash(', body, 'stale artifacts must be TRASHED, never rm')
         self.assertNotIn('rm -r', body, 'consolidation must never rm recursively')
         self.assertIn('rmdir', body, 'emptied wrapper goes via non-recursive rmdir')
@@ -24621,7 +24621,7 @@ class _RealFiles(unittest.TestCase):
     """Real files for my_plex_file_operation(), on the server and locally.
 
     The remote half runs the command that was sent in a real shell: the ssh
-    here is a stub that hands its last argument to sh."""
+    here is a stub that hands what follows the host to sh."""
 
     HOSTS: Final = ('fixture-server', None)
 
@@ -24633,7 +24633,7 @@ class _RealFiles(unittest.TestCase):
         os.mkdir(self.bin)
         stub = os.path.join(self.bin, 'ssh')
         with open(stub, 'w') as f:
-            f.write('#!/bin/dash\nfor last; do :; done\nexec /bin/sh -c "$last"\n')
+            f.write('#!/bin/dash\nshift\nexec /bin/sh -c "$*"\n')
         os.chmod(stub, 0o755)
 
     @contextlib.contextmanager
@@ -25196,6 +25196,298 @@ def at_the_last_moment(dst, comes, disk, real=ctypes.CDLL):
                     self.assertFalse(undone, said)
                     self.assertEqual(media.OBJ_BY_FILEPATH, {new: ['Movie:1']})
                 self.assertEqual(self._tree(), {'new.mkv': 'one', 'old.mkv': 'two'})
+
+
+class TestEveryMoveKeepsWhatIsThere(_RealFiles):
+    """The moves the commands make themselves -- --misplaced --resolve,
+    --unmatched --resolve, --sort-new, --bad-structure --resolve -- leave what
+    has the new name alone, and say the source was not moved.
+
+    The reason it exists: `mv -n` onto a taken name does nothing and exits 0.
+    It read as moved, and --misplaced --resolve then trashed the film that was
+    still in its old folder as a leftover."""
+
+    def _path(self, name: str) -> str:
+        return os.path.join(self.files, name)
+
+    def _resolve_misplaced(self, host: str | None, records: dict[str, MediaRecord],
+                           answers: list[str]) -> tuple[str, Any, list[str], list[str]]:   # Any: the mocked Plex
+        """Run --misplaced --resolve --yes over RECORDS: what it said, Plex, what
+        went to the trash, and the libraries whose cache it refreshed."""
+        import types
+        from unittest import mock
+        mp = _main_module()
+        trashed: list[str] = []
+        plex = mock.MagicMock()
+        episodes: dict[str, dict[str, list[str]]] = {}
+        for key, record in records.items():
+            if record['type'] == 'Episode':
+                for entry in record['files'].values():
+                    entry['file_metadata'] = {'container_duration': 95 * 60 * 1000}
+                episodes.setdefault(f"E{record['E_idx']:02d}", {})['v1'] = [key]
+
+        def trash(path: str, remote_host: str | None = None) -> tuple[bool, str]:
+            trashed.append(os.path.relpath(path, self.files))
+            os.rename(path, os.path.join(self.dir, f'trashed-{len(trashed)}'))
+            return True, f'trash/{len(trashed)}'
+
+        def search(_title: str, kind: str) -> list[dict[str, str | int]]:
+            return [{'title': 'Tagesschau', 'year': 2020, 'tmdb_id': 1}] if kind == 'movie' else []
+
+        libraries = {name: types.SimpleNamespace(locations=[self._path(name)]) for name in ('library1', 'library2')}
+        with mock.patch.object(mp.PLEX_Media, 'OBJ_BY_ID', records), \
+                mock.patch.object(mp.PLEX_Media, 'OBJ_BY_SERIES_EPISODES', {'Series:1': {'S01': episodes}}), \
+                mock.patch.object(mp.PLEX_Library, 'OBJ_DICT', libraries), \
+                mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', host), \
+                mock.patch.object(mp, 'MISPLACED_TARGET_LIBRARY', dict[str, str]()), \
+                mock.patch.object(mp, '_search_unmatched_candidates', side_effect=search), \
+                mock.patch.object(mp, '_search_tmdb_collections', return_value=[]), \
+                mock.patch.object(mp, 'ensure_plex_api', return_value=plex), \
+                mock.patch.object(mp, 'move_to_trash', side_effect=trash), \
+                mock.patch.object(mp, '_write_resolve_log', return_value=None) as log, \
+                mock.patch.object(mp, 'wait_for_plex_scan_complete'), \
+                mock.patch.object(mp, 'update_cache_for_library') as refreshed, \
+                mock.patch('builtins.input', side_effect=answers):
+            _nothing, said = self._said(lambda mp: mp.cmd_misplaced_resolve(None, yes=True))
+        self.logged = log.call_args.args[1]
+        return said, plex, trashed, [call.args[0] for call in refreshed.call_args_list]
+
+    def _a_film_filed_as_a_series(self, *episodes: int) -> dict[str, MediaRecord]:
+        folder = self._path('library1/Tagesschau')
+        series = _make_movie(1, 'Tagesschau', folder, version='Series', library='library1')
+        series['type'] = 'Series'
+        records = {'Series:1': series}
+        for number in episodes:
+            name = f'library1/Tagesschau/S01/Tagesschau.S01E{number:02d}.mkv'
+            self._write(name, f'film {number}')
+            records[f'Episode:{number + 1}'] = _make_episode(
+                number + 1, 'Tagesschau', self._path(name), 'Series:1', 'Tagesschau', 1, number, library='library1')
+        self._write('library1/Tagesschau/S01/episodes.tsv', 'sidecar')
+        return records
+
+    def test_a_misplaced_film_whose_new_name_is_taken_stays_whole(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_filed_as_a_series(1)
+                self._write('library2/tagesschau.(2020)/Tagesschau.mkv', 'another film')
+                before = self._tree()
+                said, plex, trashed, _refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(self._tree(), before, said)
+                self.assertEqual(trashed, [], said)
+                plex.fetchItem.assert_not_called()
+                self.assertIn('move failed', said)
+                self.assertNotIn('✓ moved', said)
+                self.assertIn('SUMMARY: 0 fixed, 0 skipped, 1 failed, 1 total', said)
+                self.assertEqual([(a['status'], a['reason']) for a in self.logged['actions']], [('fail', 'mv-failed')])
+
+    def test_a_misplaced_film_moves_to_a_free_name(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_filed_as_a_series(1)
+                said, plex, trashed, refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(self._tree(), {'library2/tagesschau.(2020)/Tagesschau.mkv': 'film 1'}, said)
+                self.assertEqual(trashed, ['library1/Tagesschau/S01/episodes.tsv'], said)
+                plex.fetchItem.assert_called_once_with(1)
+                self.assertEqual(refreshed, ['library1', 'library2'], said)
+                self.assertIn('SUMMARY: 1 fixed, 0 skipped, 0 failed, 1 total', said)
+
+    def test_two_misplaced_files_that_would_get_one_name_are_both_kept(self):
+        """Without its SxxEyy the second has the first one's name.  The first
+        has moved by then, so Plex and the cache are told."""
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_filed_as_a_series(1, 2)
+                said, plex, trashed, refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(self._tree(), {'library2/tagesschau.(2020)/Tagesschau.mkv': 'film 1',
+                                                'library1/Tagesschau/S01/Tagesschau.S01E02.mkv': 'film 2',
+                                                'library1/Tagesschau/S01/episodes.tsv': 'sidecar'}, said)
+                self.assertEqual(trashed, [], said)
+                plex.fetchItem.assert_not_called()
+                self.assertEqual(refreshed, ['library1', 'library2'], said)
+
+    def test_a_misplaced_episode_whose_new_name_is_taken_keeps_its_plex_entry(self):
+        for host in self.HOSTS:
+            for taken in (True, False):
+                with self._on(host), self.subTest(taken=taken):
+                    self._write('library1/Tagesschau.S01E02.mkv', 'episode 2')
+                    if taken:
+                        self._write('library2/Tagesschau/S01/Tagesschau.S01E02.mkv', 'another')
+                    before = self._tree()
+                    movie = _make_movie(7, 'Tagesschau', self._path('library1/Tagesschau.S01E02.mkv'), library='library1')
+                    said, plex, _trashed, refreshed = self._resolve_misplaced(
+                        host, {'Movie:7': movie}, ['library2', 'Tagesschau'])
+                    if taken:
+                        self.assertEqual(self._tree(), before, said)
+                        plex.fetchItem.assert_not_called()
+                        self.assertIn('move failed', said)
+                        self.assertNotIn('✓ moved', said)
+                        self.assertEqual(refreshed, [], said)
+                        self.assertIn('SUMMARY: 0 fixed, 0 skipped, 1 failed, 1 total', said)
+                    else:
+                        self.assertEqual(self._tree(), {'library2/Tagesschau/S01/Tagesschau.S01E02.mkv': 'episode 2'}, said)
+                        plex.fetchItem.assert_called_once_with(7)
+
+    def test_an_unmatched_rename_onto_a_taken_name_is_a_failed_one(self):
+        """Onto a folder `mv -n` put the source inside it."""
+        from unittest import mock
+        with self._on('fixture-server'):
+            for name in ('old1/a.mkv', 'new1/b.mkv', 'old2.mkv', 'new2.mkv', 'old3/c.mkv'):
+                self._write(name, name)
+            queue = [(f'Movie:{n}', None, self._path(old), self._path(new), None, None)
+                     for n, (old, new) in enumerate((('old1', 'new1'), ('old2.mkv', 'new2.mkv'), ('old3', 'new3')))]
+            mp = _main_module()
+            with mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', 'fixture-server'), \
+                    mock.patch.object(mp, 'update_and_save_cache'), \
+                    mock.patch.object(mp, 'library_of_path', return_value='library1'):
+                _folders, said = self._said(lambda mp: mp._run_unmatched_renames(queue))
+            self.assertEqual(self._tree(), {'old1/a.mkv': 'old1/a.mkv', 'new1/b.mkv': 'new1/b.mkv',
+                                            'old2.mkv': 'old2.mkv', 'new2.mkv': 'new2.mkv',
+                                            'new3/c.mkv': 'old3/c.mkv'}, said)
+            self.assertIn('Bulk rename done: 1 moved, 2 failed.', said)
+            self.assertIn(f"{self._path('new1')} is there already", said)
+
+    def test_a_routed_movie_leaves_a_link_that_leads_nowhere_alone(self):
+        """`[ -e ]` says a dangling link is not there, and mv replaced it."""
+        from unittest import mock
+        mp = _main_module()
+        for taken, moved, expected in (
+                ('new/a.mkv', 'FAILED', {'old/a.mkv': 'film', 'old/a.srt': 'text', 'new/a.mkv': '-> nowhere'}),
+                ('new/a.srt', 'MOVED', {'new/a.mkv': 'film', 'old/a.srt': 'text', 'new/a.srt': '-> nowhere'})):
+            with self._on('fixture-server'), self.subTest(taken=taken):
+                self._write('old/a.mkv', 'film')
+                self._write('old/a.srt', 'text')
+                os.mkdir(self._path('new'))
+                os.symlink('nowhere', self._path(taken))
+                with mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None):
+                    command = mp._route_command(self._path('old/a.mkv'), self._path('new/a.mkv'), [self._path('old/a.srt')])
+                ran = subprocess.run(['/bin/sh', '-c', getattr(mp, '_MOVE_SHELL', '') + command], capture_output=True, text=True)
+                self.assertEqual(self._tree(), expected, ran.stderr)
+                self.assertEqual(ran.stdout, moved + '\n')
+                self.assertIn(f'{self._path(taken)} is there already', ran.stderr)
+
+    def test_a_season_wrapper_leaves_what_has_the_new_name(self):
+        from unittest import mock
+        mp = _main_module()
+        for host in self.HOSTS:
+            with self._on(host):
+                self._write('Show.s01.release/Show.e01.mkv', 'one')
+                self._write('Show.s01.release/Show.e02.mkv', 'two')
+                os.makedirs(self._path('Show/s01'))
+                os.symlink('nowhere', self._path('Show/s01/Show.e01.mkv'))
+                series = _make_movie(10, 'Show', self._path('Show.s01.release'), version='Series', library='lib6')
+                series['type'] = 'Series'
+                with mock.patch.object(mp.PLEX_Media, 'OBJ_BY_ID', {'Series:10': series}), \
+                        mock.patch.object(mp.PLEX_Media, 'OBJ_BY_FILEPATH', dict[str, str]()), \
+                        mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {'lib6': [self.files]}}}), \
+                        mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', host), \
+                        mock.patch.object(mp, 'load_disk_map_sidecar', return_value={}), \
+                        mock.patch.object(mp, 'save_disk_map_sidecar'), \
+                        mock.patch.object(mp, 'update_and_save_cache'), \
+                        mock.patch.object(mp, 'build_media_cache_dict'), \
+                        mock.patch.object(mp, '_owe_scan'), \
+                        mock.patch.object(mp, '_write_resolve_log', return_value=None):
+                    _result, said = self._said(lambda mp: mp._sort_new_consolidate_season_wrappers(
+                        [('Series:10', series, 'lib6')], yes=True))
+                self.assertEqual(self._tree(), {'Show.s01.release/Show.e01.mkv': 'one', 'Show/s01/Show.e01.mkv': '-> nowhere',
+                                                'Show/s01/Show.e02.mkv': 'two'}, said)
+                self.assertIn(f"NOT MOVED: {self._path('Show.s01.release/Show.e01.mkv')}", said)
+
+    def _in_batch(self, act: Callable[[Any], Any]) -> tuple[Any, str]:   # Any: the main module; a batch's result
+        """ACT with the trash of --bad-structure's scripts in the test's folder."""
+        from unittest import mock
+        with mock.patch.dict(os.environ, HOME=self._path('home')), \
+                mock.patch.object(_main_module(), 'PLEX_DB_REMOTE_HOST', 'fixture-server'):
+            return self._said(act)
+
+    def test_the_second_version_put_in_a_wrapper_leaves_the_first(self):
+        mp = _main_module()
+        with self._on('fixture-server'):
+            for name in ('a/Film.mkv', 'b/Film.mkv', 'b/Film.srt'):
+                self._write(name, name)
+            wraps = [mp._BareMovieWrap('Movie:1', _make_movie(1, 'Film', self._path(name)), self._path(name),
+                                       self._path('Film'), siblings)
+                     for name, siblings in (('a/Film.mkv', ()), ('b/Film.mkv', (self._path('b/Film.srt'),)))]
+            results, said = self._in_batch(lambda mp: mp._bad_structure_wrap_batch(wraps))
+            self.assertEqual(self._tree(), {'Film/Film.mkv': 'a/Film.mkv', 'b/Film.mkv': 'b/Film.mkv',
+                                            'b/Film.srt': 'b/Film.srt'}, said)
+            self.assertEqual([result.ok for result in results], [True, False])
+            self.assertIn(f"{self._path('Film/Film.mkv')} is there already", results[1].reason)
+
+    def test_a_flattened_folder_goes_whole_and_its_trash_keeps_both_of_one_name(self):
+        """Two files of one name, trashed in one second: the second replaced
+        the first."""
+        with self._on('fixture-server'):
+            for name, text in (('in/Film.mkv', 'film'), ('in/info.nfo', 'first'), ('in/cd/info.nfo', 'other'),
+                               ('out/info.nfo', 'FIRST'), ('out/cd/info.nfo', 'OTHER')):
+                self._write(name, text)
+            os.makedirs(self._path('home/.Trash'))
+            results, said = self._in_batch(
+                lambda mp: mp._bad_structure_flatten_batch([(self._path('in'), self._path('out'))]))
+            self.assertEqual(results, {0: (True, '')}, said)
+            tree = self._tree()
+            self.assertEqual(sorted(text for name, text in tree.items() if name.startswith('home/')), ['first', 'other'])
+            self.assertEqual({name: text for name, text in tree.items() if not name.startswith('home/')},
+                             {'out/Film.mkv': 'film', 'out/info.nfo': 'FIRST', 'out/cd/info.nfo': 'OTHER'})
+
+    def test_a_folder_whose_flatten_fails_gets_its_name_back(self):
+        with self._on('fixture-server'):
+            self._write('in/Film.mkv', 'one')
+            self._write('out/Film.mkv', 'two')
+            before = self._tree()
+            results, said = self._in_batch(
+                lambda mp: mp._bad_structure_flatten_batch([(self._path('in'), self._path('out'))]))
+            self.assertEqual(self._tree(), before, said)
+            self.assertFalse(results[0][0])
+            self.assertIn('media-file collision (manual review)', results[0][1])
+
+    def test_a_season_folder_is_relocated_to_a_free_name(self):
+        with self._on('fixture-server'):
+            self._write('in/S01/a.mkv', 'one')
+            os.mkdir(self._path('Show'))
+            moves: list[tuple[str, str, list[str]]] = [
+                     (self._path('in/S01'), self._path('Show/S01'), [self._path('in')]),
+                     (self._path('gone/S02'), self._path('Show/S02'), [])]
+            results, said = self._in_batch(lambda mp: mp._bad_structure_relocate_season_batch(moves))
+            self.assertEqual(self._tree(), {'Show/S01/a.mkv': 'one'}, said)
+            self.assertEqual(results[0], (True, ''))
+            self.assertFalse(results[1][0])
+            self.assertIn('No such file or directory', results[1][1])
+
+    def test_the_shell_form_of_the_move_works_in_every_shell(self):
+        mp = _main_module()
+        script = mp._MOVE_SHELL + 'my_plex_move "$1" "$2"; echo "rc=$?"'
+        for shell in ('/bin/sh', '/bin/dash', '/bin/bash', '/bin/zsh'):
+            if not os.path.exists(shell):
+                continue
+            with self._on(None), self.subTest(shell=shell):
+                for name in ('a b.mkv', 'taken.mkv', 'c.mkv', 'folder/d.mkv'):
+                    self._write(name, name)
+
+                def move(src: str, dst: str) -> tuple[str, str]:
+                    ran = subprocess.run([shell, '-c', script, shell, self._path(src), self._path(dst)],
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    return ran.stdout, ran.stderr.strip()
+
+                self.assertEqual(move('a b.mkv', "it's $new.mkv"), ('rc=0\n', ''))
+                for taken in ('taken.mkv', 'folder'):
+                    self.assertEqual(move('c.mkv', taken), ('rc=1\n', f'{self._path(taken)} is there already'))
+                said, why = move('gone.mkv', 'free.mkv')
+                self.assertEqual(said, 'rc=1\n')
+                self.assertIn('No such file or directory', why)
+                self.assertEqual(self._tree(), {"it's $new.mkv": 'a b.mkv', 'taken.mkv': 'taken.mkv',
+                                                'c.mkv': 'c.mkv', 'folder/d.mkv': 'folder/d.mkv'})
+
+    def test_only_the_trash_moves_by_a_bare_mv(self):
+        """A trash name is made free by what makes it; any other name can be taken."""
+        with open(_main_module().__file__, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        found = [line.strip() for line in lines
+                 if not line.lstrip().startswith('print(')
+                 and re.search(r"""(?:^|&&|\|\||then|else|if|["'{;(])\s*mv (?:-n|--|\{|"?\$)""", line)]
+        self.assertEqual(found, [
+            'f"[ -e {escaped_src} ] && mv {escaped_src} {escaped_dst} && echo MOVED || echo FAILED"]',
+            'mv -- "$_file" "$_trash" || return 1'])
+
 
 
 def _install_lines(d: str, remote: str = 'me@192.0.2.10') -> str:
@@ -32047,6 +32339,7 @@ _UNITTEST_SCOPES = {
     'check':              [TestCheckFindsFilesAndFolders],
     'rename-taken':       [TestRenameKeepsWhatIsThere],
     'move-taken':         [TestMoveKeepsWhatIsThere],
+    'every-move-taken':   [TestEveryMoveKeepsWhatIsThere],
     'sidecars':           [TestSidecarsGoWithTheirVideo],
     'quoting':            [TestRemoteQuoting, TestSqliteHeaderOrder, TestSchemaCheckStopsTheUpdate],
     'reencode':           [TestReencodeResolve, TestReencodeDaemonInstall],

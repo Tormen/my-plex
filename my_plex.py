@@ -11768,6 +11768,21 @@ def _move_on_server_cmd(src_path: str, dst_path: str, over_placeholder: bool) ->
                        'placeholder' if over_placeholder else ''])
 
 
+# The same move for a script that makes many in one ssh session: this once at its
+# top, then `my_plex_move SRC DST` for each.  0 = moved; 1 = not, the reason on
+# stderr.  It reads nothing from stdin, which is where `bash -s` has its script.
+# For sh, dash, zsh and bash 3.2, which misreads quotes inside $( ): so the
+# python goes through a variable.
+_MOVE_SHELL: Final = f'_my_plex_move_script={shlex.quote(_MOVE_SCRIPT)}\n' r'''my_plex_move() {
+  case "$(python3 -c "$_my_plex_move_script" "$1" "$2" '' </dev/null)" in
+    MOVED) return 0 ;;
+    TAKEN) printf '%s\n' "$2 is there already" >&2 ;;
+  esac
+  return 1
+}
+'''
+
+
 def _leave_placeholder(path: str, remote_host: str) -> None:
     """An empty file at PATH on the server, for a program that takes a name it
     finds there for one it has already; a file that came there since stays."""
@@ -16522,7 +16537,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                     if sib in result.moved_siblings:
                         print(f"      + sibling: {_os.path.basename(sib)}")
                     else:
-                        print(f"      ! sibling stays: {sib} -- its mv failed")
+                        print(f"      ! sibling stays: {sib} -- it could not be moved")
             else:
                 failed += 1
                 print(f"  ✗ {wrap.key}: wrap failed — {result.reason}")
@@ -16691,7 +16706,7 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                        f"{flattened} flatten(s) done stay, the conflicts after it not flattened")
 
 
-_BAD_STRUCTURE_MERGE_SH = r'''
+_BAD_STRUCTURE_MERGE_SH = _MOVE_SHELL + r'''
 # v2.45 — recursive per-file merge of $1 (src) into $2 (dst).
 # Conflict resolution depends on the file kind:
 #
@@ -16749,7 +16764,14 @@ bs_trash() {
   _ts=$(date +%Y%m%d_%H%M%S)
   local _base
   _base=$(basename "$_file")
-  mv -- "$_file" "$_trash_dir/${_ts}_${_base}" || return 1
+  # mv replaces what has the name: two files of one name can go in one second
+  local _trash="$_trash_dir/${_ts}_${_base}"
+  local _n=2
+  while [ -e "$_trash" ] || [ -L "$_trash" ]; do
+    _trash="$_trash_dir/${_ts}_${_n}_${_base}"
+    _n=$((_n + 1))
+  done
+  mv -- "$_file" "$_trash" || return 1
 }
 bs_merge_dir() {
   local _src="$1"
@@ -16788,15 +16810,15 @@ bs_merge_dir() {
           continue
         fi
         if [ "$_ssz" -gt "$_dsz" ]; then
-          # dst is the smaller noise file — trash it first so we can mv src into its spot.
+          # dst is the smaller noise file — trash it first so src can take its name.
           bs_trash "$_dst/$_f" || { echo "FAIL|$_IDX|trash smaller dst failed: $_dst/$_f"; return 1; }
-          mv -- "$_f" "$_dst/$_f" || { echo "FAIL|$_IDX|mv (src bigger) failed: $_src/$_f"; return 1; }
+          _why=$(my_plex_move "$_src/$_f" "$_dst/$_f" 2>&1) || { echo "FAIL|$_IDX|not moved: $_src/$_f -- $_why"; return 1; }
         else
           bs_trash "$_f" || { echo "FAIL|$_IDX|trash smaller src failed: $_src/$_f"; return 1; }
         fi
         continue
       fi
-      mv -- "$_f" "$_dst/$_f" || { echo "FAIL|$_IDX|mv failed: $_src/$_f"; return 1; }
+      _why=$(my_plex_move "$_src/$_f" "$_dst/$_f" 2>&1) || { echo "FAIL|$_IDX|not moved: $_src/$_f -- $_why"; return 1; }
     done
   )
 }
@@ -16820,10 +16842,11 @@ def _bad_structure_flatten_block(i: int, src_q: str, dst_q: str) -> str:
         f"_IDX={i}\n"
         f"_orig_src={src_q}\n"
         f"_tmp_src=$_orig_src.__bs_tmp.$$\n"
-        f"mv -- {src_q} \"$_tmp_src\" || {{ echo \"FAIL|{i}|pre-rename src failed\"; exit 0; }}\n"
-        f"bs_merge_dir \"$_tmp_src\" {dst_q} || {{\n"
-        # Best-effort rollback so we don't leave the user with a renamed src.
-        f"  mv -- \"$_tmp_src\" {src_q} 2>/dev/null || true\n"
+        f"_why=$(my_plex_move \"$_orig_src\" \"$_tmp_src\" 2>&1) || {{ echo \"FAIL|{i}|not renamed for the merge: $_why\"; exit 0; }}\n"
+        f"_why=$(bs_merge_dir \"$_tmp_src\" {dst_q}) || {{\n"
+        # The source gets its own name back; when it cannot, the reason says where it is.
+        f"  my_plex_move \"$_tmp_src\" \"$_orig_src\" 2>/dev/null || _why=\"$_why -- its folder is now $_tmp_src\"\n"
+        f"  printf '%s\\n' \"$_why\"\n"
         f"  exit 0\n"
         f"}}\n"
         f"rmdir \"$_tmp_src\" || {{ echo \"FAIL|{i}|rmdir tmp src failed (not empty?)\"; exit 0; }}\n"
@@ -16848,6 +16871,10 @@ def _bad_structure_wrap_batch(wraps: list[_BareMovieWrap]) -> list[_WrapResult]:
     made_by: dict[tuple[str, str], int] = {}   # (key, wrapper) -> the wrap that makes the folder
     for i, wrap in enumerate(wraps):
         wrap_q = _shlex.quote(wrap.wrapper)
+
+        def in_wrapper(path: str, wrapper: str = wrap.wrapper) -> str:
+            return _shlex.quote(os.path.join(wrapper, os.path.basename(path)))
+
         maker = made_by.setdefault((wrap.key, wrap.wrapper), i)
         if maker == i:
             blocks.append(
@@ -16857,15 +16884,15 @@ def _bad_structure_wrap_batch(wraps: list[_BareMovieWrap]) -> list[_WrapResult]:
                 f"else echo 'FAIL|{i}|mkdir wrapper failed'; fi")
         blocks.append(
             f"if [ \"$made_{maker}\" = yes ]; then\n"
-            f"  if mv -- {_shlex.quote(wrap.filepath)} {wrap_q}/; then\n"
+            f"  if _why=$(my_plex_move {_shlex.quote(wrap.filepath)} {in_wrapper(wrap.filepath)} 2>&1); then\n"
             f"    echo 'OK|{i}'\n"
-            + ''.join(f"    if mv -- {_shlex.quote(sib)} {wrap_q}/; then echo 'SIBLING|{i}|{n}'; fi\n"
+            + ''.join(f"    if my_plex_move {_shlex.quote(sib)} {in_wrapper(sib)}; then echo 'SIBLING|{i}|{n}'; fi\n"
                       for n, sib in enumerate(wrap.siblings))
-            + f"  else echo 'FAIL|{i}|mv main file failed'; fi\n"
+            + f"  else printf '%s\\n' \"FAIL|{i}|main file not moved: $_why\"; fi\n"
             + (f"else echo 'FAIL|{i}|the wrapper of its other version was not made'\n" if maker != i else '')
             + "fi")
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input="\n".join(blocks) + "\n", capture_output=True, text=True, start_new_session=True)
+    proc = _sp.run(argv, input=_MOVE_SHELL + "\n".join(blocks) + "\n", capture_output=True, text=True, start_new_session=True)
     moved: set[int] = set()
     moved_siblings: dict[int, list[str]] = {}
     failed: dict[int, str] = {}
@@ -16983,7 +17010,7 @@ def _bad_structure_relocate_season_batch(moves: list[tuple[str, str, list[str]]]
             f"    echo \"FAIL|{i}|target exists and src or target is not a dir\"; exit 0\n"
             f"  fi\n"
             f"else\n"
-            f"  mv -- {src_q} {tgt_q} || {{ echo \"FAIL|{i}|mv failed (src missing?)\"; exit 0; }}\n"
+            f"  _why=$(my_plex_move {src_q} {tgt_q} 2>&1) || {{ echo \"FAIL|{i}|not moved: $_why\"; exit 0; }}\n"
             f"fi\n"
             f"{rmdir_lines}\n"
             f"echo \"OK|{i}\"\n"
@@ -17043,7 +17070,7 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename]) -> dict[str, se
     """Run --unmatched --resolve's renames in one ssh session, drop the moved
     items from the cache, and return the folders Plex must scan ({library:
     folders}); None when ssh itself failed, so nothing is to be scanned."""
-    # Build a single bulk SSH command of MV statements, separated by `;`.
+    # Build a single bulk SSH command of moves, separated by `;`.
     # ControlMaster multiplexing keeps this to one connection.
     # Skip entirely if rename_queue is empty (refresh-only path).
     folders: dict[str, set[str]] = {}
@@ -17051,8 +17078,8 @@ def _run_unmatched_renames(rename_queue: list[_UnmatchedRename]) -> dict[str, se
         bulk_cmds: list[str] = []
         for _key, _obj, src, dst, _yr, _tmdb in rename_queue:
             # POSIX-safe quoting — quote the paths to survive special chars.
-            bulk_cmds.append(f"mv -n {shlex.quote(src)} {shlex.quote(dst)} && echo MOVED || echo FAILED")
-        ssh_payload = " ; ".join(bulk_cmds)
+            bulk_cmds.append(f"my_plex_move {shlex.quote(src)} {shlex.quote(dst)} && echo MOVED || echo FAILED")
+        ssh_payload = _MOVE_SHELL + " ; ".join(bulk_cmds)
         cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), ssh_payload]
         if DBG: print(f"{DBGPFX}SSH bulk-mv ({len(rename_queue)} ops)…", file=sys.stderr)
         try:
@@ -18092,7 +18119,7 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
       3. Ask the operator which target Movie library to move into.
          MISPLACED_TARGET_LIBRARY config provides defaults per source lib.
       4. List the source files + proposed destination paths.
-      5. --try: stop after the plan.  Otherwise: y/N confirm → SSH-move
+      5. --try: stop after the plan.  Otherwise: y/N confirm → move
          each file under '<target_lib_root>/<movie-title> (<year>)/<file>',
          then delete the Plex Series shell, trigger a scan of the target
          library, wait for completion.
@@ -18187,6 +18214,7 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
     }
     fixed = 0
     skipped = 0
+    failed  = 0
     quit_early = False
     stop: KeyboardInterrupt | EOFError | None = None   # what ended the walk before its last answer
     libs_to_scan: set[str] = set()
@@ -18464,20 +18492,16 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 log_payload['actions'].append({'key': key, 'status': 'skip', 'reason': 'user-declined'})
                 continue
 
-        # 6. Execute moves via SSH (mkdir -p + mv per file).
+        # 6. Execute the moves.  One that failed keeps the rest of its series, and
+        #    its Plex entry, as they are.
         remote_host = PLEX_DB_REMOTE_HOST
         _moves_done: list[tuple[str, str]] = []
         _move_failed = False
         _source_dirs: set[str] = set()
         for ek, src, dest_dir, dest in plan:
-            _esc_dir  = shlex.quote(dest_dir)
-            _esc_src  = shlex.quote(src)
-            _esc_dest = shlex.quote(dest)
-            _cmd = f"mkdir -p {_esc_dir} && mv -n {_esc_src} {_esc_dest}"
-            r = subprocess.run([*_ssh_args(remote_host), _cmd],
-                               capture_output=True, text=True, timeout=120)
-            if r.returncode != 0:
-                print(f"    ✗ move failed: {src}: {r.stderr.strip() or r.stdout.strip()}")
+            if not (_make_folder(dest_dir, remote_host)
+                    and my_plex_file_operation('MOVE', src, remote_host, dest_path=dest, skip_alternatives=True)[0]):
+                print(f"    ✗ move failed: {src}")
                 _move_failed = True
                 break
             print(f"    ✓ moved: {os.path.basename(src)}")
@@ -18492,11 +18516,13 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 'key': key, 'status': 'fail', 'reason': 'mv-failed',
                 'moves_done': [{'src': s, 'dest': d} for s, d in _moves_done],
             })
+            failed += 1
+            if _moves_done:
+                libs_to_scan.update((chosen_target, lib_name))
             continue
 
         # Cleanup orphan source dirs.  TRASH (never `rm`) every leftover
-        # file; then `rmdir` (non-recursive, empty-only — explicitly
-        # allowed by the trash-not-rm memory rule) the now-empty wrappers
+        # file; then `rmdir` (non-recursive, empty-only) the now-empty wrappers
         # innermost first.  Series leaves behind episodes.tsv / .err
         # sidecars from scrape; without this the next Plex scan
         # re-detects an empty Series shell.
@@ -18554,7 +18580,7 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
     # episode markers (SxxEyy or [NxNN]).  Here the operator supplies
     # target series library + target series subdir; we parse the
     # SxxEyy from the filename, build the S<NN>/<basename> dest path,
-    # SSH mv, delete the Movie shell, scan.
+    # move it, delete the Movie shell, scan.
     sxxeyy_pat = re.compile(r'(?i)S(\d{1,2})E(\d{1,3})')
     bracket_pat = re.compile(r'\[(\d+)x(\d+)\]')
     bare_pat    = re.compile(r'\b(\d{1,2})x(\d{1,3})\b')
@@ -18658,14 +18684,10 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                     skipped += 1
                     log_payload['actions'].append({'key': key, 'phase': 'B', 'status': 'skip', 'reason': 'user-declined'})
                     continue
-            _esc_dir  = shlex.quote(dest_dir)
-            _esc_src  = shlex.quote(src_fp)
-            _esc_dest = shlex.quote(dest)
-            r = subprocess.run([*_ssh_args(PLEX_DB_REMOTE_HOST),
-                                f"mkdir -p {_esc_dir} && mv -n {_esc_src} {_esc_dest}"],
-                               capture_output=True, text=True, timeout=120)
-            if r.returncode != 0:
-                print(f"    ✗ move failed: {r.stderr.strip() or r.stdout.strip()}")
+            if not (_make_folder(dest_dir, PLEX_DB_REMOTE_HOST)
+                    and my_plex_file_operation('MOVE', src_fp, PLEX_DB_REMOTE_HOST, dest_path=dest, skip_alternatives=True)[0]):
+                print(f"    ✗ move failed: {src_fp}")
+                failed += 1
                 log_payload['actions'].append({'key': key, 'phase': 'B', 'status': 'fail', 'reason': 'mv-failed'})
                 continue
             print(f"    ✓ moved")
@@ -18804,13 +18826,13 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
 
     # 9. Log + summary.
     log_payload['finished'] = _dt.datetime.now().isoformat(timespec='seconds')
-    log_payload['summary']  = {'fixed': fixed, 'skipped': skipped, 'total_A': len(flagged), 'total_B': len(movies_b) if 'movies_b' in dir() else 0}
+    log_payload['summary']  = {'fixed': fixed, 'skipped': skipped, 'failed': failed, 'total_A': len(flagged), 'total_B': len(movies_b) if 'movies_b' in dir() else 0}
     _write_resolve_log('misplaced_resolve', log_payload)
 
     print()
     print("=" * 70)
     _total_all = len(flagged) + (len(movies_b) if 'movies_b' in dir() else 0)
-    print(f"SUMMARY: {fixed} fixed, {skipped} skipped, {_total_all} total ({len(flagged)} Series-of-Movies + {len(movies_b) if 'movies_b' in dir() else 0} Movie-with-SxxEyy)")
+    print(f"SUMMARY: {fixed} fixed, {skipped} skipped, {failed} failed, {_total_all} total ({len(flagged)} Series-of-Movies + {len(movies_b) if 'movies_b' in dir() else 0} Movie-with-SxxEyy)")
     # EXPLICIT report of every disk side-effect — operator MUST notice.
     _trashed = log_payload.get('trashed_files', [])
     _trash_fail = log_payload.get('trash_failed', [])
@@ -44582,20 +44604,18 @@ def _clear_destinations(plan: list[_MovieRoutePlanEntry],
 def _route_command(src: str, dst: str, beside: list[str]) -> str:
     """The shell command that moves SRC, a movie's folder or its one file, to
     DST, and with a file its siblings among BESIDE, what files_beside() found.
-    Prints one line, MOVED or FAILED; what was in the way goes to stderr."""
+    Prints one line, MOVED or FAILED; what was in the way goes to stderr.
+    _MOVE_SHELL stands before it, once for all the commands of a session."""
     there = resolve_path(src, PLEX_DB_REMOTE_HOST, check='any')[0]
     s, d = shlex.quote(there), shlex.quote(dst)
-    # tested first: mv moves INTO a folder that is there, and `mv -n` onto a
-    # file that is there does nothing and exits 0
-    free = f"{{ [ ! -e {d} ] || {{ echo {shlex.quote(dst + ' is there already')} >&2; false; }}; }}"
     along = ''
     for sib, name in siblings_that_follow(src, dst, beside):
         sib_there = os.path.join(os.path.dirname(there), os.path.basename(sib))
         sib_dst = os.path.join(os.path.dirname(dst), name)
-        stays = shlex.quote(f"sibling stays: {sib_there} -- {sib_dst} is there already")
-        along += (f" if [ -e {shlex.quote(sib_dst)} ]; then echo {stays} >&2;"
-                  f" else mv {shlex.quote(sib_there)} {shlex.quote(sib_dst)}; fi;")
-    return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && {free} && mv -n {s} {d};"
+        stays = shlex.quote(f"sibling stays: {sib_there}")
+        along += (f" _why=$(my_plex_move {shlex.quote(sib_there)} {shlex.quote(sib_dst)} 2>&1)"
+                  f" || printf '%s -- %s\\n' {stays} \"$_why\" >&2;")
+    return (f"if mkdir -p {shlex.quote(os.path.dirname(dst))} && my_plex_move {s} {d};"
             f" then echo MOVED;{along} else echo FAILED; fi")
 
 
@@ -44607,7 +44627,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     scope through the filter grammar.  Computes a CLEAN destination
     wrapper basename (TVOON suffix stripped — see _strip_tvoon_suffix).
     Shows a single plan, then asks [y]es / [n]o / [e]dit.  Execution is ONE SSH session
-    of `mv` commands (ControlMaster-multiplexed) — fast, atomic-ish,
+    of moves (ControlMaster-multiplexed) — fast, atomic-ish,
     no per-item scan triggers.  A destination that is taken fails its move;
     with FORCE what is there goes to the trash first.
 
@@ -44844,7 +44864,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             except (ValueError, TypeError, OSError) as _e:
                 print(f"  ⚠ state-snapshot {_key}: {_e}")
 
-    # Phase 4: bulk SSH mv.  ONE session.  Per-op outcome on its own
+    # Phase 4: the moves.  ONE session.  Per-op outcome on its own
     # stdout line so we can attribute MOVED/FAILED back to plan entries.
     import subprocess
     # What is there already fails its move; --force trashes it first.  Cross-library
@@ -44857,7 +44877,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
         outcomes: list[str] = []
         errors = ''
         if plan:
-            payload = " ; ".join(_route_command(sw, dw, beside.get(sw, [])) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
+            payload = _MOVE_SHELL + " ; ".join(_route_command(sw, dw, beside.get(sw, [])) for _key, _obj, _src, _dst, sw, dw, _ri in plan)
             cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), payload]
             print(f"\n>>> Executing {len(plan)} move(s) in ONE SSH session…")
             if DBG: print(f"{DBGPFX}sort-new SSH bulk-mv ({len(plan)} ops)", file=sys.stderr)
@@ -45025,7 +45045,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
 
       1. cuts the wrapper name at the token → canonical series name + NN,
       2. moves the wrapper's contents to <library_root>/<series>/s<NN>/
-         (created as needed; existing files are never clobbered — mv -n),
+         (created as needed; a file that is there stays, and so does its source),
       3. removes the emptied wrapper (rmdir, non-recursive),
       4. updates cache + sidecar paths in-process.
 
@@ -45157,26 +45177,8 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
     moved_total = trashed_total = failed_total = 0
 
     def _move_one(src_path: str, dest_path: str) -> bool:
-        dest_dir = os.path.dirname(dest_path)
-        if remote_host:
-            escaped_dir = shlex.quote(dest_dir)
-            escaped_src = shlex.quote(src_path)
-            escaped_dst = shlex.quote(dest_path)
-            result = subprocess.run(
-                [*_ssh_args(remote_host),
-                 f'mkdir -p {escaped_dir} && mv -n {escaped_src} {escaped_dst} '
-                 f'&& [ ! -e {escaped_src} ] && echo MOVED || echo FAILED'],
-                capture_output=True, text=True, start_new_session=True)
-            return result.returncode == 0 and result.stdout.strip() == 'MOVED'
-        try:
-            os.makedirs(dest_dir, exist_ok=True)
-            if os.path.exists(dest_path):
-                return False   # never clobber
-            import shutil as _shutil
-            _shutil.move(src_path, dest_path)
-            return True
-        except OSError:
-            return False
+        return (_make_folder(os.path.dirname(dest_path), remote_host)
+                and my_plex_file_operation('MOVE', src_path, remote_host, dest_path=dest_path, skip_alternatives=True)[0])
 
     for series_key, library_name, wrapper_dir, dest_series_dir, dest_season_dir, moves, trashes in candidates:
         wrapper_failed = 0
@@ -45190,7 +45192,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
             else:
                 wrapper_failed += 1
                 failed_total += 1
-                print(f"    ✗ NOT MOVED: {src_path}  (target exists or move failed)")
+                print(f"    ✗ NOT MOVED: {src_path}")
                 status = 'failed'
             log_entries.append({'series_key': series_key, 'from': src_path,
                                 'to': dest_path, 'status': status})
