@@ -5852,7 +5852,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  episode number changes.  my-plex then keeps what was watched, rated,")
             print("  labelled or in a playlist, has Plex scan the library, and gives it to")
             print("  the new item.  A stopped run is finished by the next --resolve or")
-            print("  --revert.")
+            print("  --revert.  Where no file becomes a new item, Plex scans the folders")
+            print("  with a rename in them, and those alone.")
             print()
             print("ROLLBACK:")
             print("  Every applied rename records the FIRST original name as")
@@ -6418,6 +6419,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("                       --sort-new --redo instead gives the number and moves it.")
             print("                       What was watched of it goes with the file, so Plex must be")
             print("                       reachable; --naming --revert takes the new names back.")
+            print("                       Plex then scans what changed (--help naming, WATCHED STATE).")
             print()
             print("  --renumber --fix --try")
             print("                       Dry-run of --fix: show what WOULD be renamed,")
@@ -6812,6 +6814,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  of them; when no episode does, nothing is renamed and an error says so.")
             print("  What was watched of a file goes with it, so Plex must be reachable;")
             print("  --naming --revert takes the new names back.")
+            print("  Plex then scans what changed (--help naming, WATCHED STATE).")
             print()
             print("  --dry-run / -n   Show what would be renamed without changing files")
             print()
@@ -31839,6 +31842,15 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return len(plan) - failed, failed
 
     @staticmethod
+    def _libraries_of(entry: Mapping[str, str]) -> set[str]:
+        """The libraries whose items hold the file or folder of the _carry_out()
+        ENTRY, one file can be in two; else the one whose folder it lies in, if any."""
+        keys = [entry['key'], *PLEX_Media.OBJ_BY_FILEPATH.get(entry['old_path'], [])]
+        items = [PLEX_Media.OBJ_BY_ID.get(key) or {} for key in keys]
+        return ({item.get('library') or '' for item in items} - {''}
+                or {library_of_path(entry['old_path']) or ''} - {''})
+
+    @staticmethod
     def _carry_out(plan: Sequence[Mapping[str, str]], sidecar: dict[str, Any], command: str, log_name: str,
                    revert: bool = False, also: Sequence[str] = ()) -> tuple[int, int]:
         """Carry out PLAN, the renames of COMMAND -- every command that renames
@@ -31848,16 +31860,24 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         SIDECAR is saved after every rename: it alone knows the name from
         before.  The cache is saved and the log LOG_NAME written once, at the
         end -- also after a Ctrl-C, which ends the loop between two renames
-        and then the run as interrupted.  Plex then gives the files that are new
-        items to it back what it knew of them."""
+        and then the run as interrupted.
+
+        Plex then scans what the renames changed, or it could play none of the
+        files until its daily scan: folder by folder while each file keeps its
+        item.  When one became a new item, the changed libraries are scanned
+        whole and waited for, as the cache is read anew after it, and the new
+        items get back what Plex knew of them; a Ctrl-C leaves a library with
+        such an item to the next run."""
         done_word, not_done = ('reverted', 'not reverted') if revert else ('renamed', 'not applied')
         done, failed = 0, 0
         log_entries: list[dict[str, str]] = []
-        new_items = [entry for entry in plan if not entry['rule'].endswith('_DIR')
-                     and not _same_plex_item(entry['old_path'], entry['new_path'])]
+        new_items = {entry['old_path'] for entry in plan if not entry['rule'].endswith('_DIR')
+                     and not _same_plex_item(entry['old_path'], entry['new_path'])}
         # Without Plex their watched state could be neither read nor given back.
         plex: PlexServer | None = ensure_plex_api(required=True) if new_items else None
         playlists = _build_playlist_membership_map(plex) if new_items else {}
+        changed: dict[str, set[str]] = {}       # per library, the folders with a rename done
+        with_new_items: set[str] = set()        # the libraries where one of them made a new item
 
         def known_of(obj: ScopeRecord) -> dict[str, Any]:
             return _snapshot_plex_item_state(plex, obj, playlists)
@@ -31869,9 +31889,17 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 old_path, new_path = entry['old_path'], entry['new_path']
                 log_entry = {name: entry[name] for name in ('key', 'rule', 'old_path', 'new_path')}
                 log_entries.append(log_entry)
+                libraries = PLEX_Media._libraries_of(entry)      # before the rename takes the file out of the cache
                 if PLEX_Media._rename_planned(entry, sidecar, revert, known_of):
                     save_disk_map_sidecar(sidecar)
                     done += 1
+                    for library in libraries:
+                        # A folder renamed now is gone under its old name: the one above it, noted next, holds it.
+                        changed[library] = {folder for folder in changed.get(library, set())
+                                            if not f'{folder}/'.startswith(f'{old_path}/')}
+                        _note_moved(changed, library, old_path, new_path)
+                    if old_path in new_items:
+                        with_new_items |= libraries
                     log_entry['status'] = done_word
                     print(f"  ✓ {done_word:<8}: {_old_and_new_name(old_path, new_path)}")
                 else:
@@ -31880,7 +31908,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     print(f"  ✗ FAILED  : {old_path} → {os.path.basename(new_path)}")
 
             # Still held: a Ctrl-C now does not cut the save or the log short.
-            _remove_emptied_folders([os.path.dirname(entry['old_path']) for entry in new_items],
+            _remove_emptied_folders([os.path.dirname(path) for path in sorted(new_items)],
                                     _library_roots(), PLEX_DB_REMOTE_HOST)
             update_and_save_cache(build_media_cache_dict())
             print(f"\n  SUMMARY  {command}")
@@ -31894,13 +31922,15 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             })
             if log_path:
                 print(f"  Log: {log_path}")
+        if stop_requested() or not with_new_items:
+            _rescan_folders({library: changed[library] for library in changed.keys() - with_new_items})
         if stop_requested():
             ctrl_c_stopped(command, f"{done + failed} rename(s) done are saved and logged, "
                                     f"{len(plan) - done - failed} {not_done}"
                                     + (f"; the next my-plex {command} gives the moved files their watched state back"
-                                       if new_items else ''))
-        if new_items:
-            _give_back_moved_states({library_of_path(entry['new_path']) or '' for entry in new_items} - {''})
+                                       if with_new_items else ''))
+        if with_new_items:
+            _give_back_moved_states(set(changed))
         return done, failed
 
     @staticmethod

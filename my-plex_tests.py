@@ -18450,6 +18450,8 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
         self.item_at: dict[tuple[int, int], int] = {}                                   # number -> rating key
         self.plex_number: dict[str, tuple[int, int]] = {}           # a name without a number -> the one Plex gave it
         self.items_of: dict[str, list[int]] = {}        # a file, by the name it came with -> its items at the last scan
+        connect, self.folder_scans = _watching_plex()
+        self.library = cast(Any, connect()).library
         for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES',
                      'OBJ_BY_SERIES_SCRAPED'):
             empty: dict[str, object] = {}
@@ -18806,6 +18808,54 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
                 said = self._run(command)
                 self.assertEqual(self._found(), {name: (new, [self.TWICE])}, said)
 
+    def _have_two_seasons(self) -> dict[str, tuple[str, list['State']]]:
+        """Names that show the episode alone, as '02-X.avi' in 'Season 2'; what _found() says once they are renumbered."""
+        names = {'01-A.mkv': (2, 1), '02-B.mkv': (2, 2), '01-C.mkv': (3, 1)}
+        states = dict(zip(names, (self.TWICE, self.HALF, self.NEVER)))
+        self.plex_number = dict(names)
+        guide = {number: f'2025-01-0{day}' for day, number in enumerate(names.values(), 1)}
+        self._have(guide, {name: states[name] for name in ('01-A.mkv', '02-B.mkv')}, folder='Season 2')
+        self._have(guide, {'01-C.mkv': states['01-C.mkv']}, folder='Season 3')
+        return {name: (f'S{season:02d}E{number:02d} Pilot.mkv', [states[name]]) for name, (season, number) in names.items()}
+
+    def test_plex_scans_once_each_folder_with_a_renamed_file(self):
+        """12 files kept folder and number, so nobody asked Plex for a scan: fourteen hours later it still held the
+        12 old paths, and could play none of them."""
+        from unittest import mock
+        renamed = self._have_two_seasons()
+        with mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache') as whole_library:
+            self._run(lambda: self.mp.PLEX_Media._fix_renumber_candidates(list(self.mp.PLEX_Media.OBJ_BY_ID), dry_run=True))
+            self.assertEqual(self.folder_scans, [], '--try renames nothing')
+            said = self._run(self._renumber)
+            scans = [('library1', os.path.join(self.show, season)) for season in ('Season 2', 'Season 3')]
+            self.assertEqual(self.folder_scans, scans, said)
+            self._run(self._renumber)
+            self.assertEqual(self.folder_scans, scans, 'the second run renames nothing')
+        whole_library.assert_not_called()
+        self.assertEqual(self._found(), renamed, said)
+
+    def test_plex_scans_no_folder_where_the_rename_failed(self):
+        renamed = self._have_two_seasons()
+        os.chmod(self.season, 0o555)
+        self.addCleanup(os.chmod, self.season, 0o755)
+        said = self._run(self._renumber)
+        self.assertEqual(self.folder_scans, [('library1', os.path.join(self.show, 'Season 2'))], said)
+        os.chmod(self.season, 0o755)
+        self.assertEqual(self._found(), {**renamed, '01-C.mkv': ('01-C.mkv', [self.NEVER])}, said)
+
+    def test_the_whole_library_is_scanned_when_one_of_the_files_becomes_a_new_item(self):
+        """The cache is read anew after that scan: a folder scan still running would leave old paths in it."""
+        from unittest import mock
+        names = {'02-A.mkv': self.TWICE, 'S26E19 - 2025-02-17 x.mkv': self.HALF}
+        self.plex_number = {'02-A.mkv': (26, 2)}
+        self._have({(26, 1): '2025-01-01', (26, 2): '2025-01-02', (26, 18): '2025-02-17'}, names)
+        with mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache', side_effect=self._scan) as whole_library:
+            said = self._run(self._renumber)
+        whole_library.assert_called_once_with({'library1'})
+        self.assertEqual(self.folder_scans, [], said)
+        self.assertEqual(self._found(), {'02-A.mkv': ('S26E02 Pilot.mkv', [self.TWICE]),
+                                         'S26E19 - 2025-02-17 x.mkv': ('S26E18 - 2025-02-17 x.mkv', [self.HALF])}, said)
+
     def test_naming_revert_takes_a_renumbering_back_with_what_was_watched(self):
         names = {'S26E10 - 2025-01-10 a.mkv': self.NEVER, 'S26E11 - 2025-01-11 b.mkv': self.TWICE}
         self._have(self.SHIFTED, names)
@@ -18838,7 +18888,8 @@ class TestRenameList(unittest.TestCase):
         self.library = os.path.join(self.root, 'library1')
         self.view_states: list[tuple[object, ...]] = []
         self.scans: list[set[str]] = []
-        self.plex = SimpleNamespace(fetchItem=self._item)
+        connect, self.folder_scans = _watching_plex()
+        self.plex = SimpleNamespace(fetchItem=self._item, library=cast(Any, connect()).library)
         for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE', 'OBJ_BY_SERIES',
                      'OBJ_BY_SERIES_EPISODES'):
             empty: dict[str, object] = {}
@@ -18978,12 +19029,17 @@ class TestRenameList(unittest.TestCase):
             self.mp.PLEX_Media._list_naming(revert=True, yes=True)
         self.assertEqual(self._tree(), [self.OLD])
 
-    def test_a_new_name_in_place_keeps_the_item_and_scans_nothing(self):
+    def test_a_new_name_in_place_keeps_the_item_and_scans_its_folder_alone(self):
         self._file(1, 'Show/s16/S16E15 - a.mkv', viewCount=3)
         new = 'Show/s16/S16E15 - b.mkv'
         applied, said = self._run(('Show/s16/S16E15 - a.mkv', new, ''), resolve=True)
         self.assertEqual((applied, self._tree(), self.scans), (1, [new], []), said)
+        folder = ('library1', os.path.join(self.library, 'Show/s16'))
+        self.assertEqual(self.folder_scans, [folder], said)
         self.assertEqual(self.mp.PLEX_Media.OBJ_BY_FILEPATH, {os.path.join(self.library, new): ['Episode:1']})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mp.PLEX_Media._list_naming(revert=True, yes=True)
+        self.assertEqual((self._tree(), self.folder_scans), (['Show/s16/S16E15 - a.mkv'], [folder, folder]))
 
     def test_a_new_number_in_the_same_folder_is_a_new_item(self):
         self._file(1, 'Show/s16/S16E15 - a.mkv', viewCount=3)
@@ -19377,6 +19433,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
         mp = self.mp
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.multiple(mp, PLEX_DB_REMOTE_HOST=None, load_disk_map_sidecar=mock.Mock(return_value={}),
+                                 ensure_plex_api=_watching_plex()[0],
                                  save_disk_map_sidecar=mock.Mock(), _write_resolve_log=mock.Mock(return_value=None),
                                  update_and_save_cache=mock.Mock(), build_media_cache_dict=mock.Mock()), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -19582,9 +19639,10 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
 
     def test_naming_resolve_moves_every_record_of_the_file(self):
         """One file in two libraries: renamed for one of its items, it has the
-        new name for the other one too."""
+        new name for the other one too, and Plex scans its folder in both."""
         from unittest import mock
         mp = self.mp
+        plex, scans = _watching_plex()
         old, new = '/m/library1/A/a.mkv', '/m/library1/A/A (2023).mkv'
         self._add('Movie:1', _make_movie(1, 'A', old, library='library1', year=2023), old)
         self._add('Movie:9', _make_movie(9, 'A', old, library='library9', year=2023), old)
@@ -19599,9 +19657,11 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
              mock.patch.object(mp, 'my_plex_file_operation', return_value=(False, None)), \
              mock.patch.object(mp, 'rename_file', return_value=(True, None)), \
              mock.patch.object(mp, 'files_beside', return_value=[]), \
+             mock.patch.object(mp, 'ensure_plex_api', plex), \
              contextlib.redirect_stdout(io.StringIO()):
             applied = mp.PLEX_Media._list_naming(scope=['Movie:1'], resolve=True, yes=True)
         self.assertEqual(applied, 1)
+        self.assertEqual(scans, [('library1', '/m/library1/A'), ('library9', '/m/library1/A')])
         self.assertEqual(self._index(), {new: ['Movie:1', 'Movie:9']})
         for key in ('Movie:1', 'Movie:9'):
             self.assertEqual(mp.PLEX_Media.OBJ_BY_ID[key]['file'], new)
@@ -19609,11 +19669,13 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
     def _naming_resolve(self, root: str, rules: dict[str, dict[str, str]]) -> tuple[int, str]:
         """`--naming --resolve --yes` with RULES on the real files of
         ROOT/library1: how many it renamed, or its exit status below 0, and
-        what it printed."""
+        what it printed; the folders Plex scanned are in self.folder_scans."""
         from unittest import mock
         mp = self.mp
         said = io.StringIO()
+        plex, self.folder_scans = _watching_plex()
         with mock.patch.object(mp, 'NAMING_RULES', rules), \
+             mock.patch.object(mp, 'ensure_plex_api', plex), \
              mock.patch.object(mp, 'CACHE', {'library_stats': {'locations': {
                  'library1': [os.path.join(root, 'library1')]}}}), \
              mock.patch.object(mp, 'PLEX_DB_REMOTE_HOST', None), \
@@ -19673,6 +19735,15 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 self.assertEqual(self._tree(os.path.join(root, 'library1')), [after])
                 self.assertEqual(self._index(), {os.path.join(root, 'library1', after): ['Movie:1']})
                 self.mp.PLEX_Media.OBJ_BY_FILEPATH.clear()
+
+    def test_plex_scans_a_folder_and_the_renamed_one_in_it_once(self):
+        """The film's own folder has another name by then: Plex scans the one above it, which holds both."""
+        with tempfile.TemporaryDirectory() as root:
+            self._movie(root, 1, 'Film', 'library1', 'old/a.mkv')
+            template = {'template': '{{TITLE}}'}
+            applied, said = self._naming_resolve(root, {'MOVIE_FILE': template, 'MOVIE_DIR': template})
+            self.assertEqual((applied, self._tree(os.path.join(root, 'library1'))), (2, ['Film/Film.mkv']), said)
+            self.assertEqual(self.folder_scans, [('library1', os.path.join(root, 'library1'))], said)
 
     def test_naming_resolve_leaves_the_name_another_one_has(self):
         """Another file or folder Plex does not list has the new name."""
@@ -20608,6 +20679,7 @@ class TestFilepathIndexReaders(unittest.TestCase):
         stack = contextlib.ExitStack()
         for name in ('save_disk_map_sidecar', 'update_and_save_cache', 'build_media_cache_dict', '_owe_scan'):
             stack.enter_context(mock.patch.object(self.mp, name))
+        stack.enter_context(mock.patch.object(self.mp, 'ensure_plex_api', _watching_plex()[0]))
         stack.enter_context(mock.patch.object(self.mp, '_write_resolve_log', return_value=None))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         return stack
@@ -22848,7 +22920,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
     def test_ctrl_c_in_naming_revert_finishes_the_item_then_saves_logs_and_exits_130(self):
         """Ctrl-C during the first of two reverts: that one completes, the
         second is not started, the cache and the sidecar are saved and the
-        log written, then exit 130."""
+        log written, Plex scans the folder of the one done, then exit 130."""
         from unittest import mock
         media = self.mp.PLEX_Media
         saved = (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH)
@@ -22859,6 +22931,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
         media.OBJ_BY_FILEPATH = {'/lib/new1.mkv': ['Movie:1'], '/lib/new2.mkv': ['Movie:2']}
         sidecar = {'/lib/new1.mkv': {'naming_original': 'old1.mkv'},
                    '/lib/new2.mkv': {'naming_original': 'old2.mkv'}}
+        plex, scans = _watching_plex()
         renamed: list[str] = []
 
         def _rename(path: str, *_a: object, **_k: object) -> 'tuple[bool, None]':
@@ -22872,9 +22945,11 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
              mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
              mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
-             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log:
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log, \
+             mock.patch.object(self.mp, 'ensure_plex_api', plex):
             code, out = self._run(lambda: media._naming_revert(sidecar, yes=True))
         self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(scans, [('lib1', '/lib')])
         self.assertEqual(len(renamed), 1, "the item after the Ctrl-C must not start")
         save_sidecar.assert_called_once()
         save_cache.assert_called_once()
@@ -22896,6 +22971,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
         media.OBJ_BY_FILEPATH = {'/lib/old1.mkv': ['Movie:1'], '/lib/old2.mkv': ['Movie:2']}
         renamed: list[str] = []
         sidecar: dict[str, Any] = {}
+        plex, scans = _watching_plex()
 
         def _rename(path: str, *_a: object, **_k: object) -> 'tuple[bool, None]':
             renamed.append(path)
@@ -22911,9 +22987,11 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
              mock.patch.object(self.mp, 'save_disk_map_sidecar') as save_sidecar, \
              mock.patch.object(self.mp, 'update_and_save_cache') as save_cache, \
              mock.patch.object(self.mp, 'build_media_cache_dict'), \
-             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log:
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None) as log, \
+             mock.patch.object(self.mp, 'ensure_plex_api', plex):
             code, out = self._run(lambda: media._list_naming(resolve=True, yes=True))
         self.assertEqual(code, 130, out[-900:])
+        self.assertEqual(scans, [('lib1', '/lib')])
         self.assertEqual(renamed, ['/lib/old1.mkv'], "the item after the Ctrl-C must not start")
         self.assertEqual(sidecar['/lib/Film.mkv']['naming_original'], 'old1.mkv')
         save_sidecar.assert_called_once()
