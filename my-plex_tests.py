@@ -25291,6 +25291,74 @@ class TestEveryMoveKeepsWhatIsThere(_RealFiles):
                 self.assertEqual(refreshed, ['library1', 'library2'], said)
                 self.assertIn('SUMMARY: 1 fixed, 0 skipped, 0 failed, 1 total', said)
 
+    def _a_film_straight_in_the_series_folder(self) -> dict[str, MediaRecord]:
+        records = self._a_film_filed_as_a_series(1)
+        shutil.rmtree(self._path('library1/Tagesschau/S01'))
+        name = 'library1/Tagesschau/Tagesschau.S01E01.mkv'
+        self._write(name, 'film 1')
+        records['Episode:2'] = _make_episode(
+            2, 'Tagesschau', self._path(name), 'Series:1', 'Tagesschau', 1, 1, library='library1')
+        return records
+
+    def test_the_clean_up_after_a_misplaced_film_leaves_what_is_not_the_series(self):
+        """The file straight in the series' folder: the folder above it is the
+        library's, and every loose film there went to the trash, as did a video
+        beside the moved one that Plex does not know."""
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_straight_in_the_series_folder()
+                self._write('library1/Unrelated.mkv', 'another film')
+                self._write('library1/Unrelated.nfo', 'its sidecar')
+                self._write('library1/Tagesschau/Not.in.Plex.mkv', 'unknown')
+                self._write('library1/Tagesschau/Not.in.Plex.srt', 'its text')
+                said, _plex, trashed, _refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(trashed, [], said)
+                self.assertEqual(self._tree(), {'library2/tagesschau.(2020)/Tagesschau.mkv': 'film 1',
+                                                'library1/Unrelated.mkv': 'another film',
+                                                'library1/Unrelated.nfo': 'its sidecar',
+                                                'library1/Tagesschau/Not.in.Plex.mkv': 'unknown',
+                                                'library1/Tagesschau/Not.in.Plex.srt': 'its text'}, said)
+                summary = said[said.index('SUMMARY: 1 fixed'):]
+                self.assertIn(self._path('library1/Tagesschau/Not.in.Plex.mkv'), summary)
+                self.assertIn('1 source dir(s) left in place', summary)
+                self.assertNotIn('TRASHED', summary)
+
+    def test_the_clean_up_after_a_misplaced_film_trashes_the_series_own_sidecars(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_straight_in_the_series_folder()
+                self._write('library1/Tagesschau/episodes.tsv', 'sidecar')
+                self._write('library1/loose.nfo', 'not of the series')
+                said, _plex, trashed, _refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(trashed, ['library1/Tagesschau/episodes.tsv'], said)
+                self.assertFalse(os.path.exists(self._path('library1/Tagesschau')), said)
+                self.assertTrue(os.path.exists(self._path('library1/loose.nfo')), said)
+
+    def test_the_clean_up_after_a_misplaced_film_sees_a_video_further_down(self):
+        """In a folder below, and of a kind the narrower list does not name."""
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_filed_as_a_series(1)
+                self._write('library1/Tagesschau/tvshow.nfo', 'about it')
+                self._write('library1/Tagesschau/Extras/Making.of.webm', 'extra')
+                said, _plex, trashed, _refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(trashed, ['library1/Tagesschau/S01/episodes.tsv'], said)
+                self.assertEqual(self._tree(), {'library2/tagesschau.(2020)/Tagesschau.mkv': 'film 1',
+                                                'library1/Tagesschau/tvshow.nfo': 'about it',
+                                                'library1/Tagesschau/Extras/Making.of.webm': 'extra'}, said)
+                self.assertIn(self._path('library1/Tagesschau/Extras/Making.of.webm'), said[said.index('SUMMARY'):])
+
+    def test_a_series_whose_folder_is_the_librarys_is_not_cleaned_up(self):
+        for host in self.HOSTS:
+            with self._on(host):
+                records = self._a_film_straight_in_the_series_folder()
+                records['Series:1']['file'] = self._path('library1')
+                self._write('library1/loose.nfo', 'not of the series')
+                self._write('library1/Tagesschau/episodes.tsv', 'sidecar')
+                said, _plex, trashed, _refreshed = self._resolve_misplaced(host, records, ['library2'])
+                self.assertEqual(trashed, ['library1/Tagesschau/episodes.tsv'], said)
+                self.assertTrue(os.path.exists(self._path('library1/loose.nfo')), said)
+
     def test_two_misplaced_files_that_would_get_one_name_are_both_kept(self):
         """Without its SxxEyy the second has the first one's name.  The first
         has moved by then, so Plex and the cache are told."""

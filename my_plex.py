@@ -6086,6 +6086,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --misplaced --resolve performs the disk-level transition:")
             print("    - [A] move the Series' files into a target Movie library,")
             print("          delete the empty Series shell in Plex, trigger scans.")
+            print("          Sidecars left in the series' own folder go to the trash.  A")
+            print("          folder with a video that was not moved stays as it is, and")
+            print("          the summary names that video.")
             print("    - [B] move the Movie's file into a target Series library under")
             print("          the right SxxEyy structure, delete the Movie shell, scan.")
             print()
@@ -18107,6 +18110,19 @@ def cmd_mismatched_resolve(scope: str | list[str] | None = None, auto: bool = Fa
         print(">>> Stopped early (q).")
 
 
+def _series_folders_of(moved_from: set[str], series_folder: str, library_folders: set[str]) -> list[str]:
+    """The folders that are the series' own among MOVED_FROM and those above
+    them, up to SERIES_FOLDER, innermost first.  Never a library's folder, nor
+    one outside every library."""
+    own: set[str] = set()
+    for folder in moved_from:
+        while series_folder and (folder == series_folder or folder.startswith(series_folder + '/')) \
+                and folder not in library_folders and _is_below(folder, library_folders):
+            own.add(folder)
+            folder = os.path.dirname(folder)
+    return sorted(own, key=lambda folder: (-folder.count('/'), folder))
+
+
 def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = False,
                           yes: bool = False) -> None:
     """v2.69: interactive Series→Movies disk transition for --misplaced items.
@@ -18129,7 +18145,7 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
     here — it needs per-file SxxEyy determination which is interactive and
     fits better into --renumber.  Series-of-Movies covers the user's case.
     """
-    import os, subprocess, shlex, datetime as _dt
+    import os, datetime as _dt
 
     # 1. Build the flagged set (capture _list_misplaced output silently).
     obj_keys: list[str] = []
@@ -18497,7 +18513,6 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
         remote_host = PLEX_DB_REMOTE_HOST
         _moves_done: list[tuple[str, str]] = []
         _move_failed = False
-        _source_dirs: set[str] = set()
         for ek, src, dest_dir, dest in plan:
             if not (_make_folder(dest_dir, remote_host)
                     and my_plex_file_operation('MOVE', src, remote_host, dest_path=dest, skip_alternatives=True)[0]):
@@ -18506,11 +18521,6 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 break
             print(f"    ✓ moved: {os.path.basename(src)}")
             _moves_done.append((src, dest))
-            # Track source dir + its parent (season + series) so we can
-            # clean up the now-empty wrappers (with their stale episodes.tsv).
-            _sdir = os.path.dirname(src)
-            _source_dirs.add(_sdir)
-            _source_dirs.add(os.path.dirname(_sdir))
         if _move_failed:
             log_payload['actions'].append({
                 'key': key, 'status': 'fail', 'reason': 'mv-failed',
@@ -18521,35 +18531,47 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 libs_to_scan.update((chosen_target, lib_name))
             continue
 
-        # Cleanup orphan source dirs.  TRASH (never `rm`) every leftover
-        # file; then `rmdir` (non-recursive, empty-only) the now-empty wrappers
-        # innermost first.  Series leaves behind episodes.tsv / .err
-        # sidecars from scrape; without this the next Plex scan
-        # re-detects an empty Series shell.
-        for _sd in sorted(_source_dirs, key=lambda p: -p.count('/')):
-            # List leftover sidecar files in this directory only (depth 1).
-            _esc_sd = shlex.quote(_sd)
-            _ls = subprocess.run([*_ssh_args(remote_host),
-                                  f"find {_esc_sd} -maxdepth 1 -type f 2>/dev/null"],
-                                 capture_output=True, text=True, timeout=30)
-            for _f in (_ls.stdout or '').splitlines():
-                _f = _f.strip()
-                if not _f:
-                    continue
+        # Clean up the series' own folders, innermost first: the sidecars left
+        # in them (episodes.tsv, .nfo, ...) go to the trash, then the empty
+        # folder goes.  A folder with a video at any depth stays whole: the
+        # sidecars there may be that video's.
+        _library_folders: set[str] = set()
+        for library in PLEX_Library.OBJ_DICT.values():
+            _locations: list[str] = getattr(library, 'locations', None) or []
+            _library_folders.update(root.rstrip('/') for root in _locations if root)
+        _moved_from = {os.path.dirname(src) for src, _dest in _moves_done}
+        _own_folders = _series_folders_of(_moved_from, wrapper, _library_folders)
+        _kept: list[dict[str, Any]] = [
+            {'dir': folder, 'reason': "not in the series' folder", 'videos': []}
+            for folder in sorted(_moved_from.difference(_own_folders, _library_folders))]
+        for _sd in _own_folders:
+            if any(entry['dir'].startswith(_sd + '/') for entry in _kept):
+                continue
+            _listed, _left = my_plex_file_operation('LIST_DIR', _sd, remote_host, skip_alternatives=True)
+            if not _listed:
+                _kept.append({'dir': _sd, 'reason': 'cannot be listed', 'videos': []})
+                continue
+            _videos = sorted(f for f in _left if os.path.splitext(f)[1].lower() in _VIDEO_EXT_SET)
+            if _videos:
+                _kept.append({'dir': _sd, 'reason': f'{len(_videos)} video(s) that were not to be moved',
+                              'videos': _videos})
+                continue
+            _stays = len([f for f in _left if os.path.dirname(f) != _sd])
+            for _f in sorted(f for f in _left if os.path.dirname(f) == _sd):
                 ok, trash_path = move_to_trash(_f, remote_host=remote_host)
                 if ok:
                     log_payload.setdefault('trashed_files', []).append({'src': _f, 'trash': trash_path})
                 else:
                     log_payload.setdefault('trash_failed', []).append(_f)
-            # Now the dir should be empty — rmdir it (no -r, so safe).
-            _rd = subprocess.run([*_ssh_args(remote_host),
-                                  f"rmdir {_esc_sd} 2>&1"],
-                                 capture_output=True, text=True, timeout=15)
-            if _rd.returncode == 0:
+                    _stays += 1
+            if _stays:
+                _kept.append({'dir': _sd, 'reason': f'{_stays} file(s) still in it', 'videos': []})
+            elif my_plex_file_operation('RMDIR', _sd, remote_host, skip_alternatives=True)[0]:
                 log_payload.setdefault('emptied_dirs', []).append(_sd)
             else:
-                # Non-empty (something else in there we shouldn't touch) — flag it.
-                log_payload.setdefault('dirs_not_empty', []).append({'dir': _sd, 'reason': (_rd.stderr or _rd.stdout).strip()})
+                _kept.append({'dir': _sd, 'reason': 'rmdir failed', 'videos': []})
+        if _kept:
+            log_payload.setdefault('dirs_kept', []).extend(_kept)
 
         # 7. Delete the Plex Series shell (files now gone — Plex would clean
         #    up on next scan anyway, but explicit delete makes the transition
@@ -18837,7 +18859,7 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
     _trashed = log_payload.get('trashed_files', [])
     _trash_fail = log_payload.get('trash_failed', [])
     _emptied = log_payload.get('emptied_dirs', [])
-    _not_empty = log_payload.get('dirs_not_empty', [])
+    _dirs_kept = log_payload.get('dirs_kept', [])
     if _trashed:
         print(f"\nTRASHED {len(_trashed)} orphan file(s) (in trash, recoverable):")
         for t in _trashed:
@@ -18851,10 +18873,12 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
         print(f"\nREMOVED {len(_emptied)} now-empty source dir(s) (rmdir — safe, was empty):")
         for d in _emptied:
             print(f"  ↳ {d}")
-    if _not_empty:
-        print(f"\n⚠ {len(_not_empty)} source dir(s) were NOT empty — left in place for review:")
-        for entry in _not_empty:
+    if _dirs_kept:
+        print(f"\n⚠ {len(_dirs_kept)} source dir(s) left in place for review:")
+        for entry in _dirs_kept:
             print(f"  ⚠ {entry['dir']}    ({entry['reason']})")
+            for video in entry['videos']:
+                print(f"      ↳ {video}")
     if fixed:
         print(">>> Done.  Cache refreshed in-process — no separate --update-cache needed.")
     if stop is not None:
