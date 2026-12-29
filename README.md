@@ -1005,6 +1005,10 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2026-12-29 10:57  #FROM:the codec names in the Plex library, as `--update-cache` read them
+
+- H.265 video is `hevc` (1855 films and episodes), H.264 is `h264` (11,511): never `h265` or `avc`. `codec:` takes those names too and looks for Plex's.
+
 ### 2026-12-27 12:00  #FROM:https://developer.plex.tv/pms/ (API 1.2.5, "Supported in PMS >= 1.43.6")
 
 - What is playing now can be asked: `GET /status/sessions`; `/:/eventsource/notifications` and `/:/websocket/notifications` stream the server's events.

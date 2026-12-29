@@ -32950,7 +32950,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         # --- Codec ---
         if field == 'codec':
-            alias = {'hevc': 'h265', 'h.265': 'h265', 'avc': 'h264', 'h.264': 'h264'}
+            # Normalize to the names Plex writes, which the cache holds: hevc, h264
+            alias = {'h265': 'hevc', 'h.265': 'hevc', 'avc': 'h264', 'h.264': 'h264'}
             needle = alias.get(val.lower(), val.lower())
             label = f"codec:{val}"
             def _codec_fn(obj: dict[str, Any], fi: dict[str, Any], _n: str = needle) -> bool:

@@ -1305,6 +1305,44 @@ class TestLabelsInFileNames(unittest.TestCase):
         self.assertIn('No labels found in media library.', self._run('--list-labels', labelled=False))
 
 
+class TestCodecNames(unittest.TestCase):
+    """`my-plex --offline --list codec:hevc` and `codec:h265` said 'No items
+    match the filter.' while the cache held 1854 hevc files (2026-12-27): the
+    filter looked for h265, a name Plex never writes.
+
+    The fixture's movies get the codec names Plex writes, one each."""
+
+    PLEX_NAMES = {'Movie:1': 'hevc', 'Movie:2': 'h264', 'Movie:3': 'av1', 'Movie:4': 'mpeg4'}
+    # every name a user may type -> the one Plex writes
+    TYPED = {'hevc': 'hevc', 'h265': 'hevc', 'h.265': 'hevc', 'HEVC': 'hevc', 'H.265': 'hevc',
+             'h264': 'h264', 'avc': 'h264', 'h.264': 'h264', 'av1': 'av1', 'mpeg4': 'mpeg4'}
+
+    def test_each_name_lists_the_files_of_its_codec_alone(self):
+        d = tempfile.mkdtemp(prefix='my-plex-codec-')
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = _fixture_library(d)
+        path = os.path.join(d, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache: dict[str, Any] = pickle.load(f)
+        for key, codec in self.PLEX_NAMES.items():
+            cache['obj_by_id'][key]['video_codec'] = codec
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+        for typed, plex_name in self.TYPED.items():
+            with self.subTest(codec=typed):
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '--offline', '--list', f'codec:{typed}'],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual({key for key in self.PLEX_NAMES if key in r.stdout},
+                                 {key for key, name in self.PLEX_NAMES.items() if name == plex_name}, r.stdout)
+
+    def test_every_name_the_completion_offers_is_tried_above(self):
+        with open(TOOL_SOURCE) as f:
+            offered = re.search(r"-P 'codec:' -- (.+)", f.read())
+        assert offered is not None, "the completion offers no codec names"
+        self.assertEqual(set(offered.group(1).split()) - set(self.TYPED), set())
+
+
 class TestDuplicatesScope(unittest.TestCase):
     """`my-plex Episode:31626 --duplicates` printed all 1449 lines of the
     unscoped search, and its --resolve walked Episode:123922 first (2026-12-14):
@@ -31848,7 +31886,7 @@ _UNITTEST_SCOPES = {
                    TestMediaApiActionConsolidation, TestListMethodSplit,
                    TestExecuteTrashAndMoveSplit, TestListMethodsGuardMissingKeys],
     'filter':     [TestFilter, TestFilterHidesColumn, TestDefaultScope, TestGlobalListScope,
-                   TestLabelsInFileNames],
+                   TestLabelsInFileNames, TestCodecNames],
     'misc':       [TestResolveLogIsNeverOverwritten, TestListLabel, TestLabelTargetIsMedia, TestListPrinters, TestBadStructureResolve, TestLegacyInlineBlock, TestTopLevelHandlers, TestCtrlCInAWritingCommand,TestInitLoopRobustness, TestBrokenHeaderOrder, TestProblems, TestReencode, TestOndiskLabels,
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
