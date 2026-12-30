@@ -472,6 +472,8 @@ _my-plex() {
             'offline:Offline mode and access requirements'
             'plex2disk:Sync Plex metadata to disk'
             'plex-disk-sync:Bidirectional Plex/disk sync'
+            'plex-restore:Bring back what --plex-save wrote'
+            "plex-save:Save to disk what only Plex's database knows"
             'problems:Problem detection overview'
             'reencode:What needs re-encoding: detection and labeling'
             'rename:Episode file renaming'
@@ -614,7 +616,9 @@ _my-plex() {
         '--remux[Stream-copy outdated-container files (e.g. .avi) to .mkv with audio language metadata. Default: PREVIEW. Use --yes to execute.]'
         '(--mv-to --move-to)'{--mv-to,--move-to}'[Move media files (Movies/Episodes) to another Plex library. Usage: --mv-to DEST_LIB \[SCOPE...\] — first arg is destination, rest is universal scope. Default: PREVIEW. Use --yes to execute. Use --force to replace duplicates.]'
         '(--unrecognized --alien)'{--unrecognized,--alien}'[List top-level entries in each library rootpath that Plex DB does NOT index (no matching media_part). Optional LIB scope. Synonyms.]'
-        '(--plex-disk-sync --sync)'{--plex-disk-sync,--sync}'[Bidirectional sync (disk2plex then plex2disk)]'
+        '(--plex-disk-sync --sync)'{--plex-disk-sync,--sync}'[Bidirectional sync (disk2plex, plex2disk, then --plex-save)]'
+        "--plex-save[Save to disk what only Plex's database knows]"
+        '--plex-restore[Bring what --plex-save wrote into the Plex database, or into the copy named]:DATABASE:_files'
         '--strip[With --plex2disk: strip tracked markers from disk (manual marks preserved)]'
         '--cleanup[Safe housekeeping pipeline (default): --junk --resolve + --orphaned --resolve. Optional SCOPE. Honours --try, --yes, --force. Define your own pipelines (incl. --clean) via PIPELINES dict in CONF.]'
         '--replace[With --plex2disk: re-canonicalise existing markers]'
@@ -719,6 +723,7 @@ if not _AS_ROOT:
 
 from abc import ABC, abstractmethod
 import argparse
+from collections import Counter
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 import contextlib
@@ -742,6 +747,7 @@ import signal
 import socket
 import stat
 import statistics
+import tarfile
 import tempfile
 import time
 
@@ -753,6 +759,8 @@ from functools import reduce
 from pprint import pformat
 import threading
 import unicodedata
+import urllib.parse
+import zipfile
 
 # ---------------------------------------------------------------------------
 # The cache's records, as the cache builders write them: one MediaRecord per
@@ -1516,6 +1524,10 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     # local user's own home, so one site value serves every user.  Site
     # config only; '' = no IdentityFile, ssh offers the user's default keys.
     'PLEX_DB_REMOTE_IDENTITY': '',
+    # The folder on the server that --plex-save (every --sync ends with it)
+    # writes what only Plex's database knows to.  '' = the folder that holds
+    # every library's.
+    'PLEX_SAVE_DIR': '',
 
     # Path to my-little-snitch.  --install, as root, writes this tool's
     # firewall rules through it; absent (the normal case outside the
@@ -2349,6 +2361,16 @@ EXAMPLE_CONF = f"""# my-plex configuration file
 #
 # Example:
 # PLEX_DB_REMOTE_IDENTITY = '~/.ssh/keys/plex-server,id_ed25519'
+
+# PLEX_SAVE_DIR: the folder on the Plex server that holds what only Plex's
+# database knows -- where each account stands, playlists, collections, ... --
+# in a few files named ,plex.*: every --sync ends by writing them, --plex-save
+# does only that, --plex-restore brings them back (--help plex-save).
+# The default is empty (the folder that holds every library's folders); the
+# value is an example.
+#
+# Example:
+# PLEX_SAVE_DIR = '/srv/media'
 
 # LITTLE_SNITCH_CLI: path to my-little-snitch.  `my-plex --install`, run as
 # root, writes through it two firewall rules per remote my-plex connects to
@@ -3766,6 +3788,7 @@ PLEX_DB_PATH = CONFIG_DEFAULTS['PLEX_DB_PATH']
 PLEX_DB_REMOTE_HOST = CONFIG_DEFAULTS['PLEX_DB_REMOTE_HOST']
 PLEX_DB_REMOTE = CONFIG_DEFAULTS['PLEX_DB_REMOTE']
 PLEX_DB_REMOTE_IDENTITY = CONFIG_DEFAULTS['PLEX_DB_REMOTE_IDENTITY']
+PLEX_SAVE_DIR = CONFIG_DEFAULTS['PLEX_SAVE_DIR']
 LITTLE_SNITCH_CLI = CONFIG_DEFAULTS['LITTLE_SNITCH_CLI']
 RUN_AS_USER = CONFIG_DEFAULTS['RUN_AS_USER']
 PLEX_API_REMOTE = CONFIG_DEFAULTS['PLEX_API_REMOTE']
@@ -4139,7 +4162,9 @@ MEDIA MANAGEMENT:
   --sort-new [SCOPE]       Sort unsorted recordings (shortcut for --unsorted --fix)
   --plex2disk [SCOPE]      Sync Plex metadata → disk markers
   --disk2plex [SCOPE]      Sync disk markers → Plex metadata
-  --plex-disk-sync [SCOPE] Bidirectional sync (disk2plex then plex2disk)
+  --plex-disk-sync [SCOPE] Bidirectional sync (disk2plex, plex2disk, then --plex-save)
+  --plex-save              Save to disk what only Plex's database knows
+  --plex-restore [DB]      Bring what --plex-save wrote back into Plex's database
 
 -H, --help COMMAND/OPTION        Full documentation with examples for any command or option
 """
@@ -4402,7 +4427,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  --rename [SCOPE]         Rename episode files according to pattern")
             print("  --plex2disk [SCOPE]      Sync Plex metadata → disk markers")
             print("  --disk2plex [SCOPE]      Sync disk markers → Plex metadata")
-            print("  --plex-disk-sync [SCOPE] Bidirectional sync")
+            print("  --plex-disk-sync [SCOPE] Bidirectional sync, then --plex-save")
+            print("  --plex-save              Save to disk what only Plex's database knows")
+            print("  --plex-restore [DB]      Bring what --plex-save wrote back into Plex's database")
             print()
             print("For detailed help on any command:")
             print("  my-plex --help <command>       e.g.  my-plex --help renumber")
@@ -6894,9 +6921,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       my-plex --plex-disk-sync <SCOPE> [--dry-run]      # One library/item")
             print("       my-plex --sync [--dry-run]                        # Alias")
             print()
-            print("  Runs both directions in sequence:")
+            print("  Runs in sequence:")
             print("    Phase 1: --disk2plex  Push manual disk changes to Plex")
             print("    Phase 2: --plex2disk  Write unified state back to disk")
+            print("    Phase 3: --plex-save  Save what only Plex's database knows, always of")
+            print("                          every library, and even when phase 1 or 2 failed")
             print()
             print("  This ensures manual marker edits on disk are picked up by Plex first,")
             print("  then the now-unified state is written back to all files and directories.")
@@ -6916,7 +6945,41 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  NOTE: --force cannot be used with --sync. --force is destructive and")
             print("  requires an explicit direction. Use --plex2disk --force or --disk2plex --force.")
             print()
-            print("  See --help plex2disk and --help disk2plex for configuration details.")
+            print("  See --help plex2disk and --help disk2plex for configuration details,")
+            print("  --help plex-save for what phase 3 writes.")
+            print()
+            print("=" * 76)
+            sys.exit(0)
+
+        case 'plex-save' | 'plex_save' | 'plex-restore' | 'plex_restore':
+            print()
+            print("=" * 76)
+            print("SAVE AND RESTORE WHAT ONLY PLEX'S DATABASE KNOWS HELP")
+            print("=" * 76)
+            print()
+            print("Usage: my-plex --plex-save [--dry-run]                # Write the files")
+            print("       my-plex --plex-restore [--dry-run]             # On the Plex server")
+            print("       my-plex --plex-restore DATABASE [--dry-run]    # Into a copy of it")
+            print()
+            print("  --plex-save writes six files into PLEX_SAVE_DIR on the Plex server (by")
+            print("  default the folder that holds every library's); every --sync ends with it:")
+            for name, what, _lists in _PLEX_SAVE_FILES:
+                print(f"    {name:<22} {what}")
+            print(f"    {_PLEX_SAVE_ARCHIVE:<22} the images uploaded, the subtitles downloaded")
+            print()
+            print("  Every entry names its film, episode or track by its file's path and by")
+            print("  Plex's guid, so it is found again in a new database.  The files are")
+            print("  replaced all together or not at all, and never by a save that holds much")
+            print("  less than they do: ERROR 00190 names what went missing.")
+            print()
+            print("  --plex-restore brings them into Plex's database:")
+            print("    1. Plex has the libraries, with their names and folders, and scanned them")
+            print("    2. quit Plex Media Server")
+            print("    3. my-plex --plex-restore --dry-run, then without --dry-run")
+            print("    4. start Plex Media Server, then my-plex --update-cache")
+            print("  It runs on the Plex server only, and copies the database first.  What the")
+            print("  database has already stays, so a second run changes nothing.  It names what")
+            print("  it could not bring back.")
             print()
             print("=" * 76)
             sys.exit(0)
@@ -7756,6 +7819,7 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  PLEX_DB_REMOTE_HOST          SSH host for Plex server")
             print("  PLEX_DB_PATH                 Plex database path on the server (site config;")
             print("                               no default: a command reading the DB needs it)")
+            print("  PLEX_SAVE_DIR                Where --plex-save writes, on the server")
             print("  ALTERNATIVE_ROOTPATHS        Local mount points for server paths")
             print("  TVDB_API_KEY / TMDB_API_KEY  API keys for --missing episode data")
             print("  REENCODE_THRESHOLD_MBPS      Bitrate threshold for --reencode")
@@ -11483,6 +11547,17 @@ def _ssh_args(host: str, multiplex: bool = True) -> list[str]:
     quote, a $ or a backtick reaches the command unchanged.  A word that must
     expand stays outside the quoting ('"$HOME"/' + shlex.quote(rest))."""
     return ['ssh', *_ssh_opts(multiplex=multiplex), host]
+
+
+@contextlib.contextmanager
+def _stdin_of(content: str | bytes) -> Generator[IO[bytes], None, None]:
+    """CONTENT as the stdin= of a command, in place of subprocess's input=.  A
+    file, not a pipe: main() lets a broken pipe end my-plex without a word, so a
+    command that ends before it has read all its input would take my-plex with it."""
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(content.encode('utf-8') if isinstance(content, str) else content)
+        stdin.seek(0)
+        yield stdin
 
 
 def _resolve_tool_path(tool_name: str, category: Literal['LOCAL', 'SERVER']) -> tuple[str | None, str]:
@@ -16152,7 +16227,8 @@ def _bad_structure_probe(label: str, what: str, script: str, remote_host: str | 
     the Movie was AUTO-RESOLVABLE."""
     argv = [*_ssh_args(remote_host), 'sh', '-s'] if remote_host else ['sh', '-s']
     try:
-        proc = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
+        with _stdin_of(script) as stdin:
+            proc = subprocess.run(argv, stdin=stdin, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"  > WARNING: {label} NOT CHECKED: {what} could not run ({e!r}) -- skipped.", file=sys.stderr)
         return None
@@ -16904,7 +16980,8 @@ def _bad_structure_wrap_batch(wraps: list[_BareMovieWrap]) -> list[_WrapResult]:
             + (f"else echo 'FAIL|{i}|the wrapper of its other version was not made'\n" if maker != i else '')
             + "fi")
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=_MOVE_SHELL + "\n".join(blocks) + "\n", capture_output=True, text=True, start_new_session=True)
+    with _stdin_of(_MOVE_SHELL + "\n".join(blocks) + "\n") as stdin:
+        proc = _sp.run(argv, stdin=stdin, capture_output=True, text=True, start_new_session=True)
     moved: set[int] = set()
     moved_siblings: dict[int, list[str]] = {}
     failed: dict[int, str] = {}
@@ -16952,7 +17029,8 @@ def _bad_structure_flatten_batch(moves: list[tuple[str, str]]) -> dict[int, tupl
         blocks.append(_bad_structure_flatten_block(i, src_q, dst_q))
     script = _BAD_STRUCTURE_MERGE_SH + "\n" + "\n".join(blocks)
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
+    with _stdin_of(script) as stdin:
+        proc = _sp.run(argv, stdin=stdin, capture_output=True, text=True, start_new_session=True)
     for line in (proc.stdout or '').splitlines():
         line = line.strip()
         if not line:
@@ -17030,7 +17108,8 @@ def _bad_structure_relocate_season_batch(moves: list[tuple[str, str, list[str]]]
         )
     script = _BAD_STRUCTURE_MERGE_SH + "\n" + "\n".join(blocks)
     argv = _ssh_args(PLEX_DB_REMOTE_HOST) + ['bash', '-s']
-    proc = _sp.run(argv, input=script, capture_output=True, text=True, start_new_session=True)
+    with _stdin_of(script) as stdin:
+        proc = _sp.run(argv, stdin=stdin, capture_output=True, text=True, start_new_session=True)
     for line in (proc.stdout or '').splitlines():
         line = line.strip()
         if not line: continue
@@ -24198,7 +24277,8 @@ for line in sys.stdin:
 
         proc: Any = None
         try:
-            proc = sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            with _stdin_of(filepaths_input) as stdin:
+                proc = sp.Popen(cmd, stdin=stdin, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
 
             # Stream stderr (progress) in a background thread, but also capture it
             stderr_lines: list[str] = []
@@ -24211,11 +24291,8 @@ for line in sys.stdin:
             t = threading.Thread(target=relay_stderr, daemon=True)
             t.start()
 
-            # Write stdin and read stdout separately (not communicate())
-            # communicate() races with relay_stderr for the stderr pipe
-            assert proc.stdin is not None and proc.stdout is not None  # stdin=PIPE/stdout=PIPE guarantees these
-            proc.stdin.write(filepaths_input)
-            proc.stdin.close()
+            # Not communicate(): it races with relay_stderr for the stderr pipe
+            assert proc.stdout is not None  # stdout=PIPE guarantees it
             stdout_data = proc.stdout.read()
             proc.wait(timeout=max(60, partition_size * 2))
             t.join(timeout=5)
@@ -36505,8 +36582,9 @@ def _run_sh(script: str, *args: str, host: str, data: bytes = b'',
     Returns (what it printed, why it failed: '' when it did not)."""
     command = ['/bin/sh', '-c', script, 'sh', *args]
     try:
-        result = subprocess.run([*_ssh_args(host), shlex.join(command)] if host else command,
-                                input=data, capture_output=True, timeout=timeout)
+        with _stdin_of(data) as stdin:
+            result = subprocess.run([*_ssh_args(host), shlex.join(command)] if host else command,
+                                    stdin=stdin, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
         return b'', str(e)
     failure = '' if result.returncode == 0 else (
@@ -36673,10 +36751,11 @@ def write_episodes_err(series_dir: str, error_type: str, source: str, message: s
     escaped_dir = shlex.quote(server_dir)
     escaped_err = shlex.quote(server_err)
 
-    result = subprocess.run(
-        [*_ssh_args(PLEX_DB_REMOTE_HOST), f'mkdir -p {escaped_dir} && cat > {escaped_err}'],
-        input=content, capture_output=True, text=True, timeout=10
-    )
+    with _stdin_of(content) as stdin:
+        result = subprocess.run(
+            [*_ssh_args(PLEX_DB_REMOTE_HOST), f'mkdir -p {escaped_dir} && cat > {escaped_err}'],
+            stdin=stdin, capture_output=True, text=True, timeout=10
+        )
     if result.returncode == 0:
         return True
 
@@ -41394,6 +41473,1363 @@ def _update_cache_filepath(obj: ScopeRecord, old_path: str, new_path: str) -> No
             if file_info.get('filepath') == old_path:
                 file_info['filepath'] = new_path
 
+
+# ── What only Plex's database knows: --plex-save, --plex-restore ─────────────
+#
+# A save reads the whole of it in one snapshot and writes a handful of files
+# beside the libraries; a restore brings them back into another database.  An
+# entry names its film by its path and Plex's guid, because every number of the
+# database (`id`) is another one in the next database.  The numbers a saved
+# `row` still holds only link the files of one save to each other.
+if TYPE_CHECKING:
+    PlexValue: TypeAlias = str | int | float | None
+    PlexRow: TypeAlias = dict[str, PlexValue]
+
+
+class SavedItem(TypedDict, total=False):
+    """A film, series, season, episode, artist, album or track as another
+    database can find it again.  PATHS: its files; of a series, a season and an
+    artist the series' or artist's folder; of an album its tracks' folders."""
+    type: str
+    title: str
+    series: str
+    artist: str
+    album: str
+    season: int
+    number: int
+    guid: str
+    paths: list[str]
+
+
+class SavedImage(TypedDict):
+    """An uploaded poster or artwork: ROW's COLUMN names it by URL, FILE is its
+    name in the archive."""
+    column: str
+    url: str
+    file: str
+
+
+@dataclass
+class SavedEntry:
+    """One line of a saved list.  ROW is the database's row, without its empty
+    columns; the rest is for a reader and for finding the film again.  A file
+    leaves out what is empty."""
+    account: str = ''
+    title: str = ''
+    position: str = ''
+    last_watched: str = ''
+    playlist: str = ''
+    collection: str = ''
+    label: str = ''
+    library: str = ''
+    roots: list[str] = field(default_factory=list[str])
+    table: str = ''
+    file: str = ''
+    added_at: int = 0
+    item: SavedItem = field(default_factory=lambda: SavedItem())
+    row: PlexRow = field(default_factory=dict[str, 'PlexValue'])
+    tag: PlexRow = field(default_factory=dict[str, 'PlexValue'])
+    audio: PlexRow = field(default_factory=dict[str, 'PlexValue'])
+    subtitle: PlexRow = field(default_factory=dict[str, 'PlexValue'])
+    stream: PlexRow = field(default_factory=dict[str, 'PlexValue'])
+    accounts: list[int] = field(default_factory=list[int])
+    images: list[SavedImage] = field(default_factory=list[SavedImage])
+
+
+# The saved files: name, what it holds, its lists.
+_PLEX_SAVE_FILES: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
+    (',plex.watched.json', 'per account: what is begun and where it stands, the next episode of each series,'
+     ' what was watched and rated', ('begun', 'next', 'watched')),
+    (',plex.history.json', 'every single view', ('views',)),
+    (',plex.lists.json', 'playlists in their order, collections, labels',
+     ('playlists', 'playlist_entries', 'collections', 'collection_members', 'labels')),
+    (',plex.libraries.json', "the libraries' settings, the accounts, the devices",
+     ('libraries', 'accounts', 'devices', 'other')),
+    (',plex.items.json', 'what was changed by hand, the subtitles chosen and downloaded, and every item with'
+     ' its guid (what Plex matched it to) and when it was added',
+     ('edited', 'images', 'stream_choices', 'stream_settings', 'downloaded_subtitles', 'items')),
+)
+_PLEX_SAVE_ARCHIVE: Final = ',plex.images.zip'       # the images and the downloaded subtitles
+_PLEX_SAVE_NAMES: Final = (*(name for name, _, _ in _PLEX_SAVE_FILES), _PLEX_SAVE_ARCHIVE)
+
+_PLEX_ITEM_TYPES: Final = {1: 'Movie', 2: 'Series', 3: 'Season', 4: 'Episode', 8: 'Artist', 9: 'Album', 10: 'Track'}
+_PLEX_PLAYLIST: Final = 15
+_PLEX_COLLECTION: Final = 18
+_COLLECTION_TAG: Final = 2
+_LABEL_TAG: Final = 11
+_COLLECTION_LOCK: Final = 16          # the lockedFields number of an item's collections
+
+# Tables that are empty in every database seen so far: saved whole when they are
+# not, never restored.
+_PLEX_OTHER_TABLES: Final = ('view_settings', 'media_item_settings', 'library_section_permissions',
+                             'metadata_item_setting_markers')
+
+# A guid made of the database's own number: in the next database it is another film's.
+_NUMBERED_GUID: Final = re.compile(
+    r'^(?:local|(?:com\.plexapp|tv\.plex)\.agents\.(?:none|localmedia))://\d+(?:[/?]|$)')
+
+# The folder under Plex's Metadata/ that holds the images of a type.
+_PLEX_BUNDLE_FOLDERS: Final = {1: 'Movies', 2: 'TV Shows', 8: 'Artists', 9: 'Albums',
+                               _PLEX_PLAYLIST: 'Playlists', _PLEX_COLLECTION: 'Collections'}
+
+# The columns a locked field of an item keeps; genres and people lie in tags.
+_PLEX_EDITED_COLUMNS: Final = ('title', 'title_sort', 'original_title', 'edition_title', 'studio', 'tagline', 'summary',
+                               'content_rating', 'content_rating_age', 'originally_available_at', 'year')
+
+# Of a film's settings: what changes together, and the time that says which is newer.
+_PLEX_SETTING_GROUPS: Final = (('last_viewed_at', 'view_offset'), ('last_rated_at', 'rating'),
+                               ('last_skipped_at', 'skip_count'))
+
+
+def _as_int(value: PlexValue) -> int:
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
+def _as_str(value: PlexValue) -> str:
+    return value if isinstance(value, str) else ''
+
+
+def _plex_index(row: PlexRow) -> int | None:
+    """A season's or an episode's number; None when it has none (Plex writes -1)."""
+    value = row.get('index')
+    return int(value) if isinstance(value, (int, float)) and value >= 0 else None
+
+
+def _plex_fields(text: PlexValue) -> dict[str, str]:
+    """The settings in an `extra_data` or `user_fields` column that holds JSON."""
+    if not isinstance(text, str) or not text.startswith('{'):
+        return {}
+    fields = cast('dict[str, object]', json.loads(text))
+    return {key: str(value) for key, value in fields.items() if key != 'url'}
+
+
+def _plex_fields_text(fields: Mapping[str, str]) -> str:
+    """FIELDS as Plex writes them: JSON whose `url` repeats the others."""
+    def quoted(text: str) -> str:
+        return urllib.parse.quote(text, safe='-_~').replace('.', '%2E')
+    url = '&'.join(f'{quoted(key)}={quoted(value)}' for key, value in fields.items())
+    return json.dumps({**fields, 'url': url}, ensure_ascii=False, separators=(',', ':'))
+
+
+@dataclass(frozen=True)
+class PlexContent:
+    """What only one Plex database knows, read in one snapshot: its rows by kind
+    (_plex_kinds; empty columns left out), and the columns of its tables."""
+    rows: dict[str, list[PlexRow]]
+    columns: dict[str, list[str]]
+
+    @functools.cached_property
+    def items(self) -> dict[int, PlexRow]:
+        """The items of the libraries, by their number."""
+        return {_as_int(row['id']): row for row in self.rows['items']}
+
+    @functools.cached_property
+    def by_guid(self) -> dict[str, list[PlexRow]]:
+        found: dict[str, list[PlexRow]] = {}
+        for row in self.rows['items']:
+            found.setdefault(_as_str(row.get('guid')), []).append(row)
+        return found
+
+    @functools.cached_property
+    def paths(self) -> dict[int, list[str]]:
+        """Each item's paths, as SavedItem says."""
+        roots: dict[int, list[str]] = {}
+        for root in self.rows['roots']:
+            roots.setdefault(_as_int(root.get('library_section_id')), []).append(
+                _as_str(root.get('root_path')).rstrip('/') + '/')
+        found: dict[int, dict[str, None]] = {}
+        for part in self.rows['parts']:
+            file, item = _as_str(part.get('file')), self.items.get(_as_int(part.get('item')))
+            if item is None:
+                continue
+            found.setdefault(_as_int(item['id']), {})[file] = None
+            root = next((r for r in roots.get(_as_int(item.get('library_section_id')), []) if file.startswith(r)), '')
+            top = root + file[len(root):].split('/')[0] if root else os.path.dirname(file)
+            parent = self.items.get(_as_int(item.get('parent_id')))
+            if parent is not None:
+                album = parent.get('metadata_type') == 9
+                found.setdefault(_as_int(parent['id']), {})[os.path.dirname(file) if album else top] = None
+                found.setdefault(_as_int(parent.get('parent_id')), {})[top] = None
+        return {number: sorted(paths) for number, paths in found.items()}
+
+    @functools.cached_property
+    def by_path(self) -> dict[tuple[str, str], list[PlexRow]]:
+        """The items of a type at a path."""
+        found: dict[tuple[str, str], list[PlexRow]] = {}
+        for number, paths in self.paths.items():
+            row = self.items.get(number)
+            if row is None:
+                continue
+            for path in paths:
+                found.setdefault((_plex_item_type(row), path), []).append(row)
+        return found
+
+    @functools.cached_property
+    def parts(self) -> dict[int, PlexRow]:
+        return {_as_int(part['id']): part for part in self.rows['parts']}
+
+    @functools.cached_property
+    def parts_by_file(self) -> dict[str, list[PlexRow]]:
+        found: dict[str, list[PlexRow]] = {}
+        for part in self.rows['parts']:
+            found.setdefault(_as_str(part.get('file')), []).append(part)
+        return found
+
+    def above(self, row: PlexRow) -> PlexRow:
+        """The season of an episode, the series of a season; {} above the top."""
+        return self.items.get(_as_int(row.get('parent_id')), {})
+
+    def saved_item(self, rows: Sequence[PlexRow]) -> SavedItem:
+        """The item ROWS[0] as another database can find it, with the paths of all
+        ROWS: the items that share its guid."""
+        row = rows[0]
+        kind, above = _plex_item_type(row), self.above(row)
+        item: SavedItem = {'type': kind, 'title': _as_str(row.get('title'))}
+        index, above_index = _plex_index(row), _plex_index(above)
+        if kind == 'Season':
+            item['series'] = _as_str(above.get('title'))
+            if index is not None:
+                item['season'] = index
+        elif index is not None and kind in ('Episode', 'Track'):
+            item['number'] = index
+        if kind == 'Episode':
+            item['series'] = _as_str(self.above(above).get('title'))
+            if above_index is not None:
+                item['season'] = above_index
+        elif kind == 'Track':
+            item['artist'], item['album'] = _as_str(self.above(above).get('title')), _as_str(above.get('title'))
+        elif kind == 'Album':
+            item['artist'] = _as_str(above.get('title'))
+        item['guid'] = _as_str(row.get('guid'))
+        item['paths'] = sorted({path for each in rows for path in self.paths.get(_as_int(each['id']), [])})
+        return item
+
+    def find(self, item: SavedItem) -> list[PlexRow]:
+        """The items that ITEM names here: those with its guid, unless that is made
+        of the other database's number; without one, those at its paths.  Several
+        are narrowed by path, by season and number, then by title."""
+        kind, guid = item.get('type', ''), item.get('guid', '')
+        at_path = {_as_int(row['id']): row
+                   for path in item.get('paths', []) for row in self.by_path.get((kind, path), [])}
+        if kind == 'Season':        # each season of a series has the series' folder
+            at_path = {number: row for number, row in at_path.items() if _plex_index(row) == item.get('season')}
+        hits = [] if _NUMBERED_GUID.match(guid) else [
+            row for row in self.by_guid.get(guid, []) if _plex_item_type(row) == kind]
+        if not hits:
+            hits = list(at_path.values())
+        elif len(hits) > 1:
+            hits = [row for row in hits if _as_int(row['id']) in at_path] or hits
+        if len(hits) > 1:
+            place = (item.get('season'), item.get('number'))
+            hits = [row for row in hits if (_plex_index(self.above(row)) if kind == 'Episode' else item.get('season'),
+                                            _plex_index(row)) == place] or hits
+        if len(hits) > 1:
+            hits = [row for row in hits if row.get('title') == item.get('title')] or hits
+        return hits
+
+
+def _plex_item_type(row: PlexRow) -> str:
+    number = _as_int(row.get('metadata_type'))
+    return _PLEX_ITEM_TYPES.get(number, f'type {number}')
+
+
+def _plex_kinds(columns: Mapping[str, Sequence[str]], restore: bool) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """What is read of a database: (kind, table, which rows, its columns; () =
+    every column).  RESTORE: as the target of a restore, which compares every
+    column of an item and may find a saved choice in any stream."""
+    uploads = ''.join(f" OR t.{column} LIKE 'upload://%'" for column in columns['metadata_items']
+                      if column.startswith('user_') and column.endswith('_url'))
+    in_library = f't.library_section_id IS NOT NULL AND t.metadata_type NOT IN (12, {_PLEX_COLLECTION})'
+    lists = f'SELECT id FROM metadata_items WHERE metadata_type IN ({_PLEX_PLAYLIST}, {_PLEX_COLLECTION})'
+    tags = f'tag_type IN ({_COLLECTION_TAG}, {_LABEL_TAG})'
+    streams = 't.stream_type_id IN (2, 3)' if restore else (
+        "t.url LIKE 'blob://%' OR t.id IN (SELECT media_stream_id FROM media_stream_settings"
+        ' UNION SELECT selected_audio_stream_id FROM media_part_settings'
+        ' UNION SELECT selected_subtitle_stream_id FROM media_part_settings)')
+    kinds: list[tuple[str, str, str, tuple[str, ...]]] = [
+        ('libraries', 'library_sections', '1', ()),
+        ('roots', 'section_locations', '1', ()),
+        ('accounts', 'accounts', '1', ()),
+        ('devices', 'devices', '1', ()),
+        ('items', 'metadata_items', in_library,
+         () if restore else ('id', 'library_section_id', 'parent_id', 'metadata_type', 'guid', 'title', 'index',
+                             'hash', 'duration', 'added_at')),
+        ('parts', 'media_parts', "t.file <> ''", ('id', 'media_item_id', 'file')),
+        ('settings', 'metadata_item_settings', '1', ()),
+        ('views', 'metadata_item_views', '1', ()),
+        ('playlists', 'metadata_items', f't.metadata_type = {_PLEX_PLAYLIST}', ()),
+        ('list_accounts', 'metadata_item_accounts', f't.metadata_item_id IN ({lists})', ()),
+        ('list_entries', 'play_queue_generators', f't.playlist_id IN ({lists})', ()),
+        ('collections', 'metadata_items', f't.metadata_type = {_PLEX_COLLECTION}', ()),
+        ('edited', 'metadata_items', f"{in_library} AND (t.user_fields LIKE '%lockedFields=%'"
+         f" OR t.extra_data LIKE '%\"pr:%'{uploads})", ()),
+        ('tags', 'tags', f't.{tags}', ()),
+        ('taggings', 'taggings', f't.tag_id IN (SELECT id FROM tags WHERE {tags})', ()),
+        ('part_settings', 'media_part_settings', '1', ()),
+        ('streams', 'media_streams', streams, ()),
+        ('stream_settings', 'media_stream_settings', '1', ()),
+        ('subtitles', 'blobs.blobs', "t.linked_type = 'media_stream' AND t.blob_type = 3",
+         ('linked_id', 'blob_type', 'created_at', 'blob')),
+    ]
+    return kinds + [(table, table, '1', ()) for table in _PLEX_OTHER_TABLES if table in columns]
+
+
+def _plex_blobs_path(database: str) -> str:
+    """The database beside DATABASE that holds the downloaded subtitles."""
+    folder, name = os.path.split(database)
+    return os.path.join(folder, name.replace('library.db', 'library.blobs.db', 1))
+
+
+def _attach_blobs(database: str) -> str:
+    """SQL.  mode=rw: a missing file is an error, not a new empty database."""
+    path = urllib.parse.quote(_plex_blobs_path(database)).replace("'", '%27')
+    return f"ATTACH 'file:{path}?mode=rw' AS blobs;"
+
+
+def _query_plex_lines(query: str) -> list[str]:
+    """What QUERY prints, by line; ends the run when it failed, whose ERROR
+    query_plex_database has printed.  A line ends at a newline alone: a title may
+    hold a U+2028, which splitlines() would cut at."""
+    text = cast('str | None', query_plex_database(query, mode='raw'))
+    if text is None:
+        sys.exit(1)
+    return [line for line in text.split('\n') if line]
+
+
+def _read_plex_content(restore: bool = False) -> PlexContent:
+    """The configured database's content (RESTORE: _plex_kinds); ends the run with
+    an ERROR when any of it could not be read."""
+    tables = {table for _, table, _, _ in _plex_kinds({'metadata_items': ()}, restore)} | set(_PLEX_OTHER_TABLES)
+    names = ', '.join(f"'{table}'" for table in sorted(tables))
+    columns: dict[str, list[str]] = {}
+    for line in _query_plex_lines('SELECT json_array(m.name, p.name) FROM sqlite_master m, pragma_table_info(m.name) p'
+                                  f" WHERE m.type = 'table' AND m.name IN ({names})"):
+        table, column = cast('list[str]', json.loads(line))
+        columns.setdefault(table, []).append(column)
+    missing = tables - set(columns) - set(_PLEX_OTHER_TABLES) - {'blobs.blobs'}
+    if missing:
+        err("00184", f"this is no Plex database my-plex knows: it has no table {', '.join(sorted(missing))}")
+    database = plex_db_path()
+    local = os.path.expanduser(database)
+    statements = [_attach_blobs(local if os.path.exists(local) else database), 'BEGIN;']
+    for kind, table, where, only in _plex_kinds(columns, restore):
+        pairs = [f"'{column}', " + ('hex(t.blob)' if column == 'blob' else f't."{column}"')
+                 for column in only or columns[table]]
+        if kind == 'parts':
+            pairs.append("'item', (SELECT m.metadata_item_id FROM media_items m WHERE m.id = t.media_item_id)")
+        statements.append(f"SELECT json_array('{kind}', json_object({', '.join(pairs)})) FROM {table} t"
+                          f' WHERE {where} ORDER BY t.rowid;')
+    statements += ["SELECT json_array('end', json_object());", 'COMMIT;']
+    rows: dict[str, list[PlexRow]] = {kind: [] for kind, _, _, _ in _plex_kinds(columns, restore)}
+    ended = False
+    for line in _query_plex_lines('\n'.join(statements)):
+        kind, row = cast('tuple[str, PlexRow]', json.loads(line))
+        if kind == 'end':
+            ended = True
+        else:
+            rows[kind].append({column: value for column, value in row.items() if value is not None})
+    if not ended:
+        err("00185", 'the Plex database was not read to its end')
+    return PlexContent(rows, columns)
+
+
+def _saved_title(item: SavedItem) -> str:
+    """ITEM in one line: `Tagesschau S01E02 Its Title`."""
+    season, number = item.get('season'), item.get('number')
+    where = item.get('series') or item.get('artist') or ''
+    place = (f'S{season:02d}' if season is not None else '') + (
+        f'E{number:02d}' if number is not None and item.get('type') == 'Episode' else '')
+    title = '' if item.get('type') == 'Season' and place else item.get('title', '')
+    return ' '.join(part for part in (where, place, title) if part)
+
+
+def _plex_time(stamp: PlexValue) -> str:
+    return datetime.fromtimestamp(_as_int(stamp)).strftime('%Y-%m-%d %H:%M') if stamp else ''
+
+
+def _plex_position(offset: int, duration: int) -> str:
+    """OFFSET of DURATION, both in ms: `1:08:44 of 1:42:00 (67%)`."""
+    def clock(ms: int) -> str:
+        return f'{ms // 3600000}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}'
+    return clock(offset) + (f' of {clock(duration)} ({round(100 * offset / duration)}%)' if duration else '')
+
+
+def _plex_image_path(db: PlexContent, row: PlexRow, url: str) -> str:
+    """Where the image at URL (upload://...) of ROW lies, below the folder that
+    holds Metadata/.  A season's and an episode's lie in the series' bundle."""
+    owner = row
+    while _as_int(owner.get('metadata_type')) not in _PLEX_BUNDLE_FOLDERS and db.above(owner):
+        owner = db.above(owner)
+    folder = _PLEX_BUNDLE_FOLDERS.get(_as_int(owner.get('metadata_type')), 'Movies')
+    digest = _as_str(owner.get('hash'))
+    return f"Metadata/{folder}/{digest[:1]}/{digest[1:]}.bundle/Uploads/{url.removeprefix('upload://')}"
+
+
+def _next_episodes(db: PlexContent, accounts: Mapping[int, str]) -> list[SavedEntry]:
+    """Per account and series: the episode one is at, the last watched series
+    first.  That is the last watched episode while it is begun, else the first
+    unwatched one after it; no entry when none follows.  Specials (S00) are
+    nobody's next episode."""
+    episodes: dict[int, list[tuple[int, int, PlexRow]]] = {}
+    for row in db.rows['items']:
+        season, number = _plex_index(db.above(row)), _plex_index(row)
+        if row.get('metadata_type') == 4 and season and number is not None:
+            episodes.setdefault(_as_int(db.above(row).get('parent_id')), []).append((season, number, row))
+    settings = {(_as_int(row.get('account_id')), _as_str(row.get('guid'))): row for row in db.rows['settings']}
+    found: list[tuple[int, SavedEntry]] = []
+    for listed in episodes.values():
+        listed.sort(key=lambda episode: episode[:2])
+        for account, name in accounts.items():
+            seen = [settings.get((account, _as_str(row.get('guid'))), {}) for _, _, row in listed]
+            last = max(range(len(seen)), key=lambda n: _as_int(seen[n].get('last_viewed_at')))
+            when = _as_int(seen[last].get('last_viewed_at'))
+            if not when:
+                continue
+            at = last if seen[last].get('view_offset') else next(
+                (n for n in range(last + 1, len(seen)) if not seen[n].get('view_count')), None)
+            if at is not None:
+                item = db.saved_item([listed[at][2]])
+                found.append((when, SavedEntry(account=name, title=_saved_title(item),
+                                               last_watched=_plex_time(when), item=item)))
+    return [entry for _, entry in sorted(found, key=lambda pair: -pair[0])]
+
+
+def _plex_saved_lists(db: PlexContent) -> dict[str, list[SavedEntry]]:
+    """DB's content as the lists of _PLEX_SAVE_FILES."""
+    accounts = {_as_int(row['id']): _as_str(row.get('name')) for row in db.rows['accounts']}
+    libraries = {_as_int(row['id']): _as_str(row.get('name')) for row in db.rows['libraries']}
+    saved: dict[str, list[SavedEntry]] = {name: [] for _, _, lists in _PLEX_SAVE_FILES for name in lists}
+    seen_as: dict[str, SavedItem] = {}      # what a view says of a film no library has any more
+    for row in db.rows['views']:
+        kind = _PLEX_ITEM_TYPES.get(_as_int(row.get('metadata_type')), '')
+        title: SavedItem = {'type': kind, 'title': _as_str(row.get('title'))}
+        if kind == 'Episode':
+            title['series'] = _as_str(row.get('grandparent_title'))
+            title['season'], title['number'] = _as_int(row.get('parent_index')), _as_int(row.get('index'))
+        elif kind == 'Track':
+            title['artist'] = _as_str(row.get('grandparent_title'))
+        seen_as[_as_str(row.get('guid'))] = title
+
+    @functools.cache
+    def by_guid(guid: str) -> SavedItem | None:
+        hits = db.by_guid.get(guid)
+        return db.saved_item(hits) if hits else None
+
+    def of_film(row: PlexRow) -> SavedEntry:
+        """The entry of a settings or views row: the film its guid names."""
+        guid = _as_str(row.get('guid'))
+        item = by_guid(guid)
+        return SavedEntry(account=accounts.get(_as_int(row.get('account_id')), ''),
+                          title=_saved_title(item or seen_as.get(guid, {})), item=item or {}, row=row)
+
+    def images(row: PlexRow) -> list[SavedImage]:
+        found: list[SavedImage] = []
+        for column, value in row.items():
+            if column.startswith('user_') and isinstance(value, str) and value.startswith('upload://'):
+                path = _plex_image_path(db, db.items.get(_as_int(row['id']), row), value)
+                found.append({'column': column, 'url': value, 'file': path})
+                saved['images'].append(SavedEntry(title=_as_str(row.get('title')), file=path))
+        return found
+
+    for row in sorted(db.rows['settings'], key=lambda row: -_as_int(row.get('last_viewed_at'))):
+        entry, offset = of_film(row), _as_int(row.get('view_offset'))
+        entry.last_watched = _plex_time(row.get('last_viewed_at'))
+        if offset:
+            films = db.by_guid.get(_as_str(row.get('guid')), [{}])
+            entry.position = _plex_position(offset, _as_int(films[0].get('duration')))
+        saved['begun' if offset else 'watched'].append(entry)
+    saved['next'] = _next_episodes(db, accounts)
+    for row in db.rows['views']:
+        entry = of_film(row)
+        entry.last_watched = _plex_time(row.get('viewed_at'))
+        saved['views'].append(entry)
+
+    for row in db.rows['playlists']:
+        owners = [_as_int(link.get('account_id')) for link in db.rows['list_accounts']
+                  if link.get('metadata_item_id') == row['id']]
+        saved['playlists'].append(SavedEntry(playlist=_as_str(row.get('title')), accounts=owners, images=images(row),
+                                             row=row))
+    lists = {_as_int(row['id']): _as_str(row.get('title')) for row in (*db.rows['playlists'], *db.rows['collections'])}
+    for row in sorted(db.rows['list_entries'],
+                      key=lambda row: (_as_int(row.get('playlist_id')), float(row.get('order') or 0))):
+        item_row = db.items.get(_as_int(row.get('metadata_item_id')))
+        saved['playlist_entries'].append(SavedEntry(
+            playlist=lists[_as_int(row.get('playlist_id'))], item=db.saved_item([item_row]) if item_row else {}, row=row))
+
+    tags = {_as_int(row['id']): row for row in db.rows['tags']}
+    collections: dict[tuple[int, int], PlexRow] = {}     # by tag and library: libraries share a title's tag
+    for row in db.rows['collections']:
+        library, tag = _as_int(row.get('library_section_id')), _as_int(row.get('index'))
+        collections[tag, library] = row
+        saved['collections'].append(SavedEntry(collection=_as_str(row.get('title')), library=libraries.get(library, ''),
+                                               images=images(row), tag=tags.get(tag, {}), row=row))
+    for row in db.rows['taggings']:
+        item_row, tag = db.items.get(_as_int(row.get('metadata_item_id'))), tags[_as_int(row.get('tag_id'))]
+        if item_row is None:
+            continue
+        item, text = db.saved_item([item_row]), _as_str(tag.get('tag'))
+        if tag.get('tag_type') == _LABEL_TAG:
+            saved['labels'].append(SavedEntry(label=text, item=item, tag=tag, row=row))
+        else:
+            library = _as_int(item_row.get('library_section_id'))
+            saved['collection_members'].append(SavedEntry(
+                collection=text, library=libraries.get(library, ''), item=item, tag=tag, row=row))
+
+    for row in db.rows['libraries']:
+        roots = [_as_str(root.get('root_path')) for root in db.rows['roots']
+                 if root.get('library_section_id') == row['id']]
+        saved['libraries'].append(SavedEntry(library=_as_str(row.get('name')), roots=roots, row=row))
+    saved['accounts'] = [SavedEntry(account=_as_str(row.get('name')), row=row) for row in db.rows['accounts']]
+    saved['devices'] = [SavedEntry(title=_as_str(row.get('name')), row=row) for row in db.rows['devices']]
+    saved['other'] = [SavedEntry(table=table, row=row) for table in _PLEX_OTHER_TABLES for row in db.rows.get(table, [])]
+
+    for row in db.rows['edited']:
+        item = db.saved_item([row])
+        saved['edited'].append(SavedEntry(title=_saved_title(item), item=item, images=images(row), row=row))
+    streams = {_as_int(row['id']): row for row in db.rows['streams']}
+
+    def of_part(part_id: PlexValue, row: PlexRow) -> SavedEntry:
+        """The entry of ROW, which belongs to a file."""
+        part = db.parts.get(_as_int(part_id), {})
+        owner = db.items.get(_as_int(part.get('item')))
+        return SavedEntry(account=accounts.get(_as_int(row.get('account_id')), ''), file=_as_str(part.get('file')),
+                          item=db.saved_item([owner]) if owner else {}, row=row)
+
+    for row in db.rows['part_settings']:
+        entry = of_part(row.get('media_part_id'), row)
+        entry.audio = streams.get(_as_int(row.get('selected_audio_stream_id')), {})
+        entry.subtitle = streams.get(_as_int(row.get('selected_subtitle_stream_id')), {})
+        saved['stream_choices'].append(entry)
+    for row in db.rows['stream_settings']:
+        stream = streams.get(_as_int(row.get('media_stream_id')), {})
+        entry = of_part(stream.get('media_part_id'), row)
+        entry.stream = stream
+        saved['stream_settings'].append(entry)
+    for blob in db.rows['subtitles']:
+        stream = streams.get(_as_int(blob.get('linked_id')))
+        if stream is not None:
+            entry = of_part(stream.get('media_part_id'),
+                            {column: value for column, value in blob.items() if column != 'blob'})
+            entry.stream = stream
+            saved['downloaded_subtitles'].append(entry)
+    saved['items'] = [SavedEntry(item=db.saved_item([row]), added_at=_as_int(row.get('added_at')))
+                      for row in db.rows['items']]
+    return saved
+
+
+def _plex_saved_text(name: str, lists: Mapping[str, Sequence[SavedEntry]], stamp: str) -> str:
+    """The saved file NAME: JSON, one entry per line, its counts in a line of
+    their own."""
+    _, holds, names = next(entry for entry in _PLEX_SAVE_FILES if entry[0] == name)
+
+    def line(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False)
+    about = f'{holds}. Written by my-plex --sync; brought back by my-plex --plex-restore.'
+    text = [f'{{\n"about": {line(about)},\n"saved": {line(stamp)},\n'
+            f'"counts": {line({each: len(lists[each]) for each in names})}']
+    text += [f'"{each}": [' + ','.join(
+        '\n' + line({key: value for key, value in vars(entry).items() if value}) for entry in lists[each]) + '\n]'
+        for each in names]
+    return ',\n'.join(text) + '\n}\n'
+
+
+# The counts of the files a save is about to replace: $1 the folder, then the
+# names.  Prints `<name> TAB <the counts line, '' when it has none>` per file there.
+_PLEX_SAVE_COUNTS_SH: Final = '''
+cd "$1" || exit
+shift
+for name do
+    [ -e "$name" ] || continue
+    counts=$(grep -m 1 '^"counts": ' "$name")
+    rc=$?
+    [ "$rc" -le 1 ] || exit "$rc"
+    printf '%s\\t%s\\n' "$name" "$counts"
+done
+'''
+
+# $1 the folder, then `<bytes> <name>` per file; all of them as one tar on stdin.
+# Nothing is replaced before every file has arrived whole.
+_PLEX_SAVE_WRITE_SH: Final = '''
+cd "$1" || exit
+shift
+new=,plex.new.$$
+trap 'rm -rf "$new"' EXIT
+trap 'exit 1' HUP INT TERM
+find . -maxdepth 1 -name ',plex.new.*' -mmin +60 -exec rm -rf {} +
+mkdir "$new" && tar -xf - -C "$new" || exit
+for file do
+    [ "$(wc -c < "$new/${file#* }")" -eq "${file%% *}" ] || { echo "incomplete: ${file#* }" >&2; exit 1; }
+done
+for file do
+    mv -f "$new/${file#* }" . || exit
+done
+'''
+
+# The files below the folder $1 that exist, as a tar.
+_PLEX_IMAGES_SH: Final = '''
+cd "$1" || exit
+shift
+for file do
+    shift
+    [ ! -f "$file" ] || set -- "$@" "$file"
+done
+[ "$#" -eq 0 ] || COPYFILE_DISABLE=1 exec tar -cf - "$@"
+'''
+
+
+def _plex_data_folder(database: str) -> str:
+    """The folder that holds Metadata/ and the database's Plug-in Support/Databases/."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(database)))
+
+
+def _plex_save_folder(db: PlexContent) -> str:
+    """Where the files lie, on the server: PLEX_SAVE_DIR, else the one folder that
+    holds every film and series library."""
+    if PLEX_SAVE_DIR:
+        return PLEX_SAVE_DIR.rstrip('/')
+    video = {_as_int(row['id']) for row in db.rows['libraries'] if row.get('section_type') in (1, 2)}
+    folders = sorted({os.path.dirname(_as_str(root.get('root_path')).rstrip('/')) for root in db.rows['roots']
+                      if _as_int(root.get('library_section_id')) in video})
+    if len(folders) != 1:
+        found = f"the libraries lie in {len(folders)} folders ({', '.join(folders)})" if folders else (
+            'Plex has no film or series library')
+        err("00186", f"where to save what only Plex's database knows? {found}\n"
+                     "--> set PLEX_SAVE_DIR to one folder on the server (see --help config)")
+    return folders[0]
+
+
+def _plex_save_losses(old: Mapping[str, int], new: Mapping[str, int]) -> list[str]:
+    """What the new lists hold much less of than the old: none left, or under half
+    of 20 and more.  A film moves between `begun` and `watched`, so those two
+    count as one; `next` follows from them."""
+    def grouped(counts: Mapping[str, int]) -> dict[str, int]:
+        groups = {name: count for name, count in counts.items() if name not in ('begun', 'next', 'watched')}
+        return {'begun and watched': counts.get('begun', 0) + counts.get('watched', 0), **groups}
+    now = grouped(new)
+    return [f"{name.replace('_', ' ')}: {now.get(name, 0)}, saved before: {count}"
+            for name, count in grouped(old).items()
+            if (count and not now.get(name, 0)) or (count >= 20 and now.get(name, 0) * 2 < count)]
+
+
+def _plex_archive(db: PlexContent, saved: Mapping[str, Sequence[SavedEntry]], stamp: str,
+                  host: str) -> tuple[bytes, list[str]]:
+    """The archive of the uploaded images and the downloaded subtitles, and the
+    images Plex names but does not have."""
+    wanted = sorted({entry.file for entry in saved['images']})
+    database = plex_db_path() if host else os.path.expanduser(plex_db_path())
+    images, failure = _run_sh(_PLEX_IMAGES_SH, _plex_data_folder(database), *wanted, host=host)
+    if failure:
+        err("00187", f"the images uploaded to Plex could not be read: {failure}")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as archive:
+        if images:
+            with tarfile.open(fileobj=io.BytesIO(images)) as tar:
+                for member in tar.getmembers():
+                    content = tar.extractfile(member)
+                    if content is not None and member.name in wanted:
+                        archive.writestr(f'images/{member.name}', content.read())
+        for blob in db.rows['subtitles']:
+            archive.writestr(f"subtitles/{_as_int(blob.get('linked_id'))}.gz", bytes.fromhex(_as_str(blob.get('blob'))))
+        archive.comment = stamp.encode()
+        there = set(archive.namelist())
+    return out.getvalue(), [name for name in wanted if f'images/{name}' not in there]
+
+
+def cmd_plex_save(dry_run: bool = False) -> None:
+    """--plex-save, and the last phase of --sync: save what only Plex's database
+    knows as files beside the libraries, on the server.  All files are replaced
+    together or none is; ends the run with an ERROR when they could not be."""
+    db = _read_plex_content()
+    host = '' if _plex_db_here() else PLEX_DB_REMOTE_HOST
+    folder, saved = _plex_save_folder(db), _plex_saved_lists(db)
+    counts = {name: len(entries) for name, entries in saved.items()}
+    where = f"{folder}{f' on {host}' if host else ''}"
+
+    listed, failure = _run_sh(_PLEX_SAVE_COUNTS_SH, folder, *(name for name, _, _ in _PLEX_SAVE_FILES), host=host)
+    if failure:
+        err("00188", f"the files of the last save in {where} could not be read: {failure}")
+    old: dict[str, int] = {}
+    for line in listed.decode('utf-8', 'replace').splitlines():
+        name, _, text = line.partition('\t')
+        try:
+            old.update(cast('dict[str, int]', json.loads(text.removeprefix('"counts": ').rstrip(','))))
+        except ValueError:
+            err("00189", f"{os.path.join(folder, name)} is no file of --plex-save: left as it is, nothing saved\n"
+                         "--> move it away, then run this again")
+    losses = _plex_save_losses(old, counts)
+    if losses:
+        err("00190", '\n'.join([
+            f"Plex's database holds much less than the last save in {where}: the files stay as they are",
+            *(f'    {loss}' for loss in losses),
+            "--> is the database damaged or new?  Bring the saved state back: my-plex --plex-restore",
+            f"--> is less right?  Move the old files to the Trash, then save again: trash {folder}/,plex.*"]))
+
+    stamp = datetime.now().isoformat(timespec='seconds')
+    archive, missing = _plex_archive(db, saved, stamp, host)
+    for name in missing:
+        print(f"WARNING: Plex names an uploaded image it does not have: {name}", file=sys.stderr)
+    files = {name: _plex_saved_text(name, saved, stamp).encode('utf-8') for name, _, _ in _PLEX_SAVE_FILES}
+    files[_PLEX_SAVE_ARCHIVE] = archive
+    if not dry_run:
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w') as tar:
+            for name, content in files.items():
+                member = tarfile.TarInfo(name)
+                member.size, member.mode, member.mtime = len(content), 0o600, int(time.time())
+                tar.addfile(member, io.BytesIO(content))
+        failure = _run_sh(_PLEX_SAVE_WRITE_SH, folder, *(f'{len(content)} {name}' for name, content in files.items()),
+                          host=host, data=out.getvalue())[1]
+        if failure:
+            err("00191", f"what only Plex's database knows could not be saved in {where}: {failure}")
+    for name, _, lists in _PLEX_SAVE_FILES:
+        held = ', '.join(f"{counts[each]} {each.replace('_', ' ')}" for each in lists if counts[each])
+        print(f"{'WOULD SAVE' if dry_run else 'SAVED'} {name}: {held}")
+    held = ', '.join(f'{count} {kind}' for kind, count in (('images', counts['images'] - len(missing)),
+                                                           ('subtitles', len(db.rows['subtitles']))) if count)
+    print(f"{'WOULD SAVE' if dry_run else 'SAVED'} {_PLEX_SAVE_ARCHIVE}: {held}")
+    size = sum(len(content) for content in files.values())
+    print(f"> {len(files)} files, {size / 1e6:.1f} MB, in {where}")
+
+
+def _sync_with_plex(target: ScopeTarget, dry_run: bool, yes: bool = False) -> NoReturn:
+    """--sync: the disk's markers to Plex, Plex's names to the disk, then what only
+    Plex's database knows into files -- of the whole server, whatever TARGET is,
+    and also when a phase before it failed."""
+    status: str | int | None = 0
+    try:
+        print("=== Phase 1: Syncing disk markers → Plex ===")
+        cmd_disk2plex(target, dry_run=dry_run, yes=yes)
+        print()
+        print("=== Phase 2: Syncing Plex metadata → disk ===")
+        cmd_plex2disk(target, dry_run=dry_run)
+    except SystemExit as ended:
+        status = ended.code
+    print()
+    print("=== Phase 3: Saving what only Plex's database knows ===")
+    if OFFLINE or not PLEX_DB_PATH:
+        print(f"> not saved: {'offline mode' if OFFLINE else 'no PLEX_DB_PATH'}")
+    else:
+        cmd_plex_save(dry_run=dry_run)
+    sys.exit(status)
+
+
+@dataclass(frozen=True)
+class SqlExpr:
+    """SQL text in the place of a value: the number of a row the same restore
+    inserts, which only the database will know."""
+    text: str
+
+
+def _sql(value: PlexValue | SqlExpr) -> str:
+    if isinstance(value, SqlExpr):
+        return value.text
+    if value is None:
+        return 'NULL'
+    if isinstance(value, str):
+        if '\0' in value:       # ends a literal
+            return f"CAST(X'{value.encode('utf-8').hex()}' AS TEXT)"
+        return "'" + value.replace("'", "''") + "'"
+    return repr(value)
+
+
+@dataclass(frozen=True)
+class PlexSave:
+    """What --plex-save wrote: the lists, the archive's files by name, and when."""
+    lists: dict[str, list[SavedEntry]]
+    archive: dict[str, bytes]
+    stamp: str
+
+
+def _read_plex_save(folder: str) -> PlexSave:
+    """The save in FOLDER; an ERROR unless all its files are there, whole and of one
+    save."""
+    saved: dict[str, list[SavedEntry]] = {}
+    stamps: dict[str, str] = {}
+    for name, _, lists in _PLEX_SAVE_FILES:
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding='utf-8') as f:
+                held = cast('dict[str, Any]', json.load(f))     # Any: JSON, checked below
+            stamps[name] = str(held['saved'])
+            for each in lists:
+                entries = [SavedEntry(**entry) for entry in held[each]]
+                if len(entries) != held['counts'][each]:
+                    raise ValueError(f"{len(entries)} {each}, its counts say {held['counts'][each]}")
+                saved[each] = entries
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            err("00192", f"{path} cannot be restored: {e}")
+    path = os.path.join(folder, _PLEX_SAVE_ARCHIVE)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+            stamps[_PLEX_SAVE_ARCHIVE] = archive.comment.decode()
+    except (OSError, zipfile.BadZipFile) as e:
+        err("00193", f"{path} cannot be restored: {e}")
+    if len(set(stamps.values())) != 1:
+        err("00194", '\n'.join([f'the files in {folder} are not of one save:',
+                                *(f'    {name}: {stamp}' for name, stamp in stamps.items())]))
+    return PlexSave(saved, files, stamps[_PLEX_SAVE_ARCHIVE])
+
+
+def _merged_fields(there: PlexValue, saved: Mapping[str, str], saved_wins: bool) -> PlexValue:
+    """THERE, a column of settings in JSON, with SAVED's added; as it is when they
+    add nothing, or when it is something else than JSON."""
+    fields = _plex_fields(there)
+    if there and not fields and there != '{}':
+        return there
+    merged = {**fields, **saved} if saved_wins else {**saved, **fields}
+    return there if merged == fields else _plex_fields_text(merged)
+
+
+def _merged_plex_settings(there: PlexRow, saved: PlexRow) -> PlexRow:
+    """A film's settings from both: each group from the one that changed last, and
+    the higher count of views, so that no watched mark is lost."""
+    merged = dict(there)
+    for stamp, value in _PLEX_SETTING_GROUPS:
+        if _as_int(saved.get(stamp)) > _as_int(there.get(stamp)) or not (there.get(stamp) or there.get(value)):
+            merged[stamp], merged[value] = saved.get(stamp), saved.get(value)
+    merged['view_count'] = max(_as_int(there.get('view_count')), _as_int(saved.get('view_count')))
+    merged['extra_data'] = _merged_fields(there.get('extra_data'), _plex_fields(saved.get('extra_data')),
+                                          saved_wins=False)
+    for column in ('created_at', 'updated_at'):
+        merged.setdefault(column, saved.get(column))
+    return merged
+
+
+def _plex_locks(user_fields: PlexValue) -> set[int]:
+    """The numbers of the fields a hand locked in an item: `lockedFields=1|2`."""
+    held = re.match(r'lockedFields=([\d|]*)', _as_str(user_fields))
+    return {int(number) for number in held[1].split('|') if number} if held else set()
+
+
+def _plex_stream_key(stream: PlexRow) -> tuple[PlexValue, ...]:
+    """What a stream is in any database: a sidecar its file, a downloaded subtitle
+    its language and title, any other its place, codec and language."""
+    url = _as_str(stream.get('url'))
+    if url.startswith('blob://'):
+        return 'downloaded', stream.get('language'), _plex_fields(stream.get('extra_data')).get('ma:title')
+    return ('sidecar', url) if url else (
+        stream.get('stream_type_id'), stream.get('index'), stream.get('codec'), stream.get('language'))
+
+
+class _PlexRestore:
+    """The SQL that brings SAVED into DB, a database of its own numbers: only what
+    is missing there, so a second restore finds nothing to do."""
+
+    def __init__(self, save: PlexSave, db: PlexContent) -> None:
+        self.saved, self.archive, self.db = save.lists, save.archive, db
+        self.statements: list[str] = []
+        self.images: dict[str, str] = {}            # name in the archive -> path below the data folder
+        self.left: list[str] = []                   # what is not brought back, and why
+        self.counts: dict[str, list[int]] = {}      # per kind: brought back, already there, not
+        self._tags: dict[tuple[int, str], int | SqlExpr] = {
+            self._tag_key(row): _as_int(row['id']) for row in reversed(db.rows['tags'])}
+        self.libraries: dict[int, int] = {}         # saved number -> the number here
+        self._libraries()
+        self._accounts()
+        self.devices = self._devices()
+        self._settings()
+        self._views()
+        self._playlists()
+        self._collections()
+        self._labels()
+        self._edited()
+        self._items()
+        self._streams()
+
+    # -- the pieces every kind uses
+
+    def _insert(self, table: str, row: Mapping[str, PlexValue | SqlExpr], keep_id: bool = False) -> None:
+        """ROW into TABLE, under a new number and without the columns this Plex does
+        not have; `changed_at` counts this database's own changes."""
+        new = {column: value for column, value in row.items()
+               if column in self.db.columns[table] and value is not None
+               and (keep_id or column != 'id') and column not in ('changed_at', 'resources_changed_at')}
+        names = ', '.join(f'"{column}"' for column in new)
+        self.statements.append(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join(map(_sql, new.values()))});')
+
+    def _update(self, table: str, row: PlexRow, new: Mapping[str, PlexValue]) -> bool:
+        """The columns of ROW that NEW changes; whether there are any."""
+        changed = {column: value for column, value in new.items()
+                   if column in self.db.columns[table] and (value or None) != (row.get(column) or None)}
+        if changed:
+            values = ', '.join(f'"{column}" = {_sql(value)}' for column, value in changed.items())
+            self.statements.append(f'UPDATE "{table}" SET {values} WHERE id = {_as_int(row["id"])};')
+        return bool(changed)
+
+    def _count(self, kind: str, new: bool) -> None:
+        self.counts.setdefault(kind, [0, 0, 0])[0 if new else 1] += 1
+
+    def _leave(self, kind: str, what: str, why: str) -> None:
+        self.counts.setdefault(kind, [0, 0, 0])[2] += 1
+        self.left.append(f'{kind}: {what}: {why}')
+
+    def _item(self, kind: str, entry: SavedEntry, what: str) -> PlexRow | None:
+        """The one item ENTRY names here; None, and named as left out, without one."""
+        item = entry.item
+        hits = self.db.find(item) if item else []
+        if hits and len({row.get('guid') for row in hits}) == 1:
+            return hits[0]
+        name = _saved_title(item) if item else entry.title
+        why = 'was in no library when it was saved' if not item else (
+            f'{len(hits)} here fit it' if hits else 'is in no library here')
+        self._leave(kind, ' / '.join(part for part in (what, name) if part), why)
+        return None
+
+    @staticmethod
+    def _tag_key(row: PlexRow) -> tuple[int, str]:
+        """Plex compares tags without case, of ASCII letters alone."""
+        return _as_int(row.get('tag_type')), _as_str(row.get('tag')).encode().lower().decode()
+
+    def _tag(self, row: PlexRow) -> int | SqlExpr:
+        """The number of the tag ROW here, which is made when there is none."""
+        key = self._tag_key(row)
+        if key not in self._tags:
+            self._insert('tags', row)
+            self._tags[key] = SqlExpr(f'(SELECT id FROM tags WHERE tag_type = {key[0]}'
+                                      f' AND tag = {_sql(row.get("tag"))} LIMIT 1)')
+        return self._tags[key]
+
+    @functools.cached_property
+    def _tagged(self) -> set[tuple[int, int | SqlExpr]]:
+        return {(_as_int(row.get('metadata_item_id')), _as_int(row.get('tag_id'))) for row in self.db.rows['taggings']}
+
+    def _tag_item(self, item: PlexRow, tag: int | SqlExpr, saved_row: PlexRow) -> bool:
+        """Whether ITEM did not have TAG yet."""
+        number = _as_int(item['id'])
+        if (number, tag) in self._tagged:
+            return False
+        self._tagged.add((number, tag))
+        self._insert('taggings', {**saved_row, 'metadata_item_id': number, 'tag_id': tag})
+        return True
+
+    def _put_images(self, entry: SavedEntry, item: PlexRow) -> dict[str, PlexValue]:
+        """The columns that name ENTRY's uploaded images for ITEM, whose files are
+        copied; an image uploaded here since stays."""
+        new: dict[str, PlexValue] = {}
+        for image in entry.images:
+            column, url, file = image['column'], image['url'], f"images/{image['file']}"
+            if file not in self.archive:
+                self._leave('images', file, 'Plex no longer had it when it was saved')
+            elif item.get(column) == url or not _as_str(item.get(column)).startswith('upload://'):
+                new[column] = url
+                self.images[file] = _plex_image_path(self.db, item, url)
+        return new
+
+    # -- the kinds
+
+    def _libraries(self) -> None:
+        for entry in self.saved['libraries']:
+            row, name = entry.row, entry.library
+            fitting = [here for here in self.db.rows['libraries'] if here.get('section_type') == row.get('section_type')]
+            roots = set(entry.roots)
+            hits = [here for here in fitting if here.get('name') == name] or [
+                here for here in fitting if roots & {root.get('root_path') for root in self.db.rows['roots']
+                                                     if root.get('library_section_id') == here['id']}]
+            if len(hits) != 1:
+                self._leave('libraries', f"{name} ({', '.join(entry.roots)})",
+                            f'{len(hits)} here fit it' if hits else 'make it in Plex first, then restore again')
+                continue
+            self.libraries[_as_int(row['id'])] = _as_int(hits[0]['id'])
+            chosen = {key: value for key, value in _plex_fields(row.get('user_fields')).items() if key.startswith('pr:')}
+            self._count('libraries', self._update('library_sections', hits[0], {
+                'user_fields': _merged_fields(hits[0].get('user_fields'), chosen, saved_wins=True)}))
+
+    def _accounts(self) -> None:
+        here = {_as_int(row['id']): row for row in self.db.rows['accounts']}
+        for entry in self.saved['accounts']:
+            row = entry.row
+            there = here.get(_as_int(row['id']))
+            if there is None:
+                self._insert('accounts', row, keep_id=True)
+                self._count('accounts', True)
+            else:
+                chosen = ('default_audio_language', 'default_subtitle_language', 'auto_select_subtitle',
+                          'auto_select_audio')
+                self._count('accounts', self._update('accounts', there, {
+                    column: row[column] for column in chosen if column in row}))
+
+    def _devices(self) -> dict[int, int | SqlExpr]:
+        """The saved devices' numbers here; those a saved view names are made."""
+        used = {_as_int(entry.row.get('device_id')) for entry in self.saved['views']}
+        here = {(row.get('identifier'), row.get('name')): _as_int(row['id']) for row in reversed(self.db.rows['devices'])}
+        found: dict[int, int | SqlExpr] = {}
+        for entry in self.saved['devices']:
+            row = entry.row
+            number, key = _as_int(row['id']), (row.get('identifier'), row.get('name'))
+            if key in here:
+                found[number] = here[key]
+            elif number in used:
+                self._insert('devices', row)
+                found[number] = SqlExpr(f'(SELECT id FROM devices WHERE identifier IS {_sql(key[0])}'
+                                        f' AND name IS {_sql(key[1])} LIMIT 1)')
+        return found
+
+    def _guid(self, kind: str, entry: SavedEntry) -> str | None:
+        """The guid that ENTRY's settings or view go to here.  A film no library has
+        keeps its own, for the day it comes back -- unless that is a number of the
+        old database, which is another film's here."""
+        guid, item = _as_str(entry.row.get('guid')), entry.item
+        hits = {_as_str(row.get('guid')) for row in self.db.find(item)} if item else set[str]()
+        if len(hits) == 1:
+            return hits.pop()
+        if hits or _NUMBERED_GUID.match(guid):
+            self._leave(kind, f"{entry.account} / {entry.title or guid}",
+                        f'{len(hits)} here fit it' if hits else 'is in no library here')
+            return None
+        return guid
+
+    def _settings(self) -> None:
+        there = {(_as_int(row.get('account_id')), _as_str(row.get('guid'))): row for row in self.db.rows['settings']}
+        merged: dict[tuple[int, str], PlexRow] = {}
+        for name in ('begun', 'watched'):
+            for entry in self.saved[name]:
+                guid, row = self._guid(name, entry), entry.row
+                if guid is None:
+                    continue
+                key = _as_int(row.get('account_id')), guid
+                before = merged.get(key, there.get(key, {}))
+                after = _merged_plex_settings(before, row)
+                merged[key] = {**after, 'account_id': key[0], 'guid': guid}
+                self._count(name, any((after.get(column) or None) != (before.get(column) or None) for column in after))
+        for key, row in merged.items():
+            if key in there:
+                self._update('metadata_item_settings', there[key], row)
+            else:
+                self._insert('metadata_item_settings', row)
+
+    def _views(self) -> None:
+        def key(row: PlexRow, guid: str) -> tuple[PlexValue, ...]:
+            return row.get('account_id'), guid, row.get('viewed_at')
+        there = Counter(key(row, _as_str(row.get('guid'))) for row in self.db.rows['views'])
+        for entry in self.saved['views']:
+            guid, row = self._guid('views', entry), entry.row
+            if guid is None:
+                continue
+            if there[key(row, guid)]:
+                there[key(row, guid)] -= 1
+                self._count('views', False)
+                continue
+            series = _as_str(row.get('grandparent_guid'))
+            hits = self.db.by_guid.get(guid, [])
+            if hits and hits[0].get('metadata_type') in (4, 10):
+                series = _as_str(self.db.above(self.db.above(hits[0])).get('guid'))
+            elif _NUMBERED_GUID.match(series):
+                series = ''
+            self._insert('metadata_item_views', {
+                **row, 'guid': guid, 'grandparent_guid': series or None,
+                'library_section_id': self.libraries.get(_as_int(row.get('library_section_id'))),
+                'device_id': self.devices.get(_as_int(row.get('device_id')))})
+            self._count('views', True)
+
+    def _list(self, kind: str, entry: SavedEntry, here: PlexRow | None,
+              row: Mapping[str, PlexValue | SqlExpr]) -> int | SqlExpr:
+        """The number of a playlist or collection: HERE's, else ROW is inserted."""
+        images = self._put_images(entry, here or entry.row)
+        if here is not None:
+            self._count(kind, self._update('metadata_items', here, images))
+            return _as_int(here['id'])
+        self._insert('metadata_items', row)
+        self._count(kind, True)
+        return SqlExpr(f"(SELECT id FROM metadata_items WHERE metadata_type = {_sql(entry.row['metadata_type'])}"
+                       f" AND guid = {_sql(entry.row.get('guid'))} LIMIT 1)")
+
+    def _playlists(self) -> None:
+        owners: dict[int, set[int]] = {}
+        for link in self.db.rows['list_accounts']:
+            owners.setdefault(_as_int(link.get('metadata_item_id')), set()).add(_as_int(link.get('account_id')))
+        numbers: dict[int, int | SqlExpr] = {}
+        for entry in self.saved['playlists']:
+            row, accounts = entry.row, entry.accounts
+            rows = self.db.rows['playlists']
+            here = next((each for each in rows if each.get('guid') == row.get('guid')), None) or next(
+                (each for each in rows if each.get('title') == row.get('title')
+                 and owners.get(_as_int(each['id']), set()) & set(accounts)), None)
+            fields = _plex_fields(row.get('extra_data'))
+            if 'pv:sectionIDs' in fields:
+                sections = (self.libraries.get(int(number)) for number in fields['pv:sectionIDs'].split(',') if number)
+                fields['pv:sectionIDs'] = ','.join(str(number) for number in sections if number)
+            number = self._list('playlists', entry, here, {**row, 'extra_data': _plex_fields_text(fields)})
+            numbers[_as_int(row['id'])] = number
+            for account in accounts if here is None else ():
+                self._insert('metadata_item_accounts', {'account_id': account, 'metadata_item_id': number})
+        there = Counter((_as_int(row.get('playlist_id')), _as_int(row.get('metadata_item_id')))
+                                    for row in self.db.rows['list_entries'])
+        kind = 'playlist entries'
+        for entry in self.saved['playlist_entries']:
+            row, playlist = entry.row, entry.playlist
+            if row.get('uri'):
+                self._leave(kind, playlist, 'the rule of a smart list: make it in Plex')
+                continue
+            number, item = numbers.get(_as_int(row.get('playlist_id'))), self._item(kind, entry, playlist)
+            if number is None or item is None:
+                if item is not None:
+                    self._leave(kind, playlist, 'the entry of a collection, not of a playlist')
+                continue
+            if isinstance(number, int) and there[number, _as_int(item['id'])]:
+                there[number, _as_int(item['id'])] -= 1
+                self._count(kind, False)
+                continue
+            self._insert('play_queue_generators', {**row, 'playlist_id': number, 'metadata_item_id': item['id']})
+            self._count(kind, True)
+
+    def _collections(self) -> None:
+        tags: dict[tuple[int, int], int | SqlExpr] = {}     # by the library here and the saved tag
+        for entry in self.saved['collections']:
+            row, name = entry.row, entry.collection
+            library = self.libraries.get(_as_int(row.get('library_section_id')))
+            if library is None:
+                self._leave('collections', name, f"the library {entry.library} is not here")
+                continue
+            rows = [each for each in self.db.rows['collections'] if each.get('library_section_id') == library]
+            here = next((each for each in rows if each.get('guid') == row.get('guid')), None) or next(
+                (each for each in rows if each.get('title') == row.get('title')), None)
+            tag = _as_int(here.get('index')) if here is not None else self._tag(
+                entry.tag or {'tag_type': _COLLECTION_TAG, 'tag': name})
+            tags[library, _as_int(row.get('index'))] = tag
+            self._list('collections', entry, here, {**row, 'library_section_id': library, 'index': tag})
+        for entry in self.saved['collection_members']:
+            kind = 'collection members'
+            item = self._item(kind, entry, entry.collection)
+            if item is None:
+                continue
+            tag = tags.get((_as_int(item.get('library_section_id')), _as_int(entry.tag['id'])))
+            if tag is None:
+                self._leave(kind, f"{entry.collection} / {_saved_title(entry.item)}",
+                            'its collection is not in this library')
+                continue
+            new = self._tag_item(item, tag, entry.row)
+            if new:
+                self.statements.append(
+                    "UPDATE metadata_items SET tags_collection = (SELECT group_concat(t.tag, '|') FROM taggings g"
+                    f' JOIN tags t ON t.id = g.tag_id WHERE t.tag_type = {_COLLECTION_TAG}'
+                    f" AND g.metadata_item_id = metadata_items.id) WHERE id = {_as_int(item['id'])};")
+            self._count(kind, new)
+
+    def _labels(self) -> None:
+        for entry in self.saved['labels']:
+            item = self._item('labels', entry, entry.label)
+            if item is not None:
+                self._count('labels', self._tag_item(item, self._tag(entry.tag), entry.row))
+
+    def _edited(self) -> None:
+        kind = 'changed by hand'
+        for entry in self.saved['edited']:
+            row, item = entry.row, self._item(kind, entry, '')
+            if item is None:
+                continue
+            new = self._put_images(entry, item)
+            locks = _plex_locks(row.get('user_fields'))
+            if locks - _plex_locks(item.get('user_fields')):
+                both = sorted(locks | _plex_locks(item.get('user_fields')))
+                new['user_fields'] = 'lockedFields=' + '|'.join(map(str, both))
+            if locks - {_COLLECTION_LOCK}:
+                new.update({column: row[column] for column in _PLEX_EDITED_COLUMNS if column in row})
+            chosen = {key: value for key, value in _plex_fields(row.get('extra_data')).items() if key.startswith('pr:')}
+            new['extra_data'] = _merged_fields(item.get('extra_data'), chosen, saved_wins=True)
+            self._count(kind, self._update('metadata_items', item, new))
+
+    def _items(self) -> None:
+        """When each item was added, and the ones Plex matched to another film."""
+        for entry in self.saved['items']:
+            saved = entry.item
+            hits = self.db.find(saved)
+            if not hits or len({row.get('guid') for row in hits}) != 1:
+                continue
+            guid, here = saved.get('guid', ''), _as_str(hits[0].get('guid'))
+            if guid != here and not _NUMBERED_GUID.match(guid):
+                self._leave('matches', f"{saved.get('type', '')} {_saved_title(saved)}", f'was {guid}, is {here}')
+            if 0 < entry.added_at < _as_int(hits[0].get('added_at')):
+                self._count('dates added', self._update('metadata_items', hits[0], {'added_at': entry.added_at}))
+
+    def _part(self, kind: str, entry: SavedEntry) -> PlexRow | None:
+        """The part here that plays ENTRY's file; None, and named, without one."""
+        parts = self.db.parts_by_file.get(entry.file, [])
+        if len(parts) > 1:      # a file of two episodes
+            items = {_as_int(row['id']) for row in self.db.find(entry.item)} if entry.item else set[int]()
+            parts = [part for part in parts if _as_int(part.get('item')) in items] or parts
+        if not parts:
+            self._leave(kind, entry.file or 'a file Plex no longer has', 'is in no library here')
+            return None
+        return min(parts, key=lambda part: _as_int(part['id']))
+
+    def _streams(self) -> None:
+        """The downloaded subtitles, the streams chosen, the subtitles' offsets."""
+        here: dict[tuple[int, tuple[PlexValue, ...]], int | SqlExpr] = {}
+        for row in reversed(self.db.rows['streams']):
+            here[_as_int(row.get('media_part_id')), _plex_stream_key(row)] = _as_int(row['id'])
+
+        kind = 'downloaded subtitles'
+        for entry in self.saved['downloaded_subtitles']:
+            part, stream = self._part(kind, entry), entry.stream
+            if part is None:
+                continue
+            key = _as_int(part['id']), _plex_stream_key(stream)
+            if key in here:
+                self._count(kind, False)
+                continue
+            blob = self.archive[f"subtitles/{_as_int(stream['id'])}.gz"].hex()
+            self._insert('media_streams', {**stream, 'media_item_id': part['media_item_id'], 'media_part_id': key[0]})
+            self.statements.append(
+                'INSERT INTO blobs.blobs (blob, linked_type, linked_id, created_at, blob_type) VALUES'
+                f" (X'{blob}', 'media_stream', last_insert_rowid(), {_sql(entry.row.get('created_at'))},"
+                f" {_sql(entry.row.get('blob_type'))});")
+            here[key] = SqlExpr(f"(SELECT max(id) FROM media_streams WHERE media_part_id = {key[0]} AND url ="
+                                f" {_sql(stream.get('url'))} AND extra_data IS {_sql(stream.get('extra_data'))})")
+            self._count(kind, True)
+
+        kind = 'streams chosen'
+        chosen = {(_as_int(row.get('account_id')), _as_int(row.get('media_part_id')))
+                  for row in self.db.rows['part_settings']}
+        for entry in self.saved['stream_choices']:
+            part, row = self._part(kind, entry), entry.row
+            if part is None:
+                continue
+            number = _as_int(part['id'])
+            if (_as_int(row.get('account_id')), number) in chosen:
+                self._count(kind, False)
+                continue
+            choice: dict[str, PlexValue | SqlExpr] = {**row, 'media_part_id': number}
+            for column, stream in (('selected_audio_stream_id', entry.audio),
+                                   ('selected_subtitle_stream_id', entry.subtitle)):
+                if _as_int(row.get(column)) > 0:        # else none was chosen, which is a choice too
+                    choice[column] = here.get((number, _plex_stream_key(stream))) if stream else None
+            if any(choice[column] is None for column in row):
+                self._leave(kind, entry.file, 'the stream is not there')
+                continue
+            chosen.add((_as_int(row.get('account_id')), number))
+            self._insert('media_part_settings', choice)
+            self._count(kind, True)
+
+        kind = 'subtitle offsets'
+        offsets: set[tuple[int, int | SqlExpr]] = {
+            (_as_int(row.get('account_id')), _as_int(row.get('media_stream_id')))
+            for row in self.db.rows['stream_settings']}
+        for entry in self.saved['stream_settings']:
+            part, row = self._part(kind, entry), entry.row
+            if part is None:
+                continue
+            number = here.get((_as_int(part['id']), _plex_stream_key(entry.stream)))
+            if number is None:
+                self._leave(kind, entry.file, 'the stream is not there')
+                continue
+            new = (_as_int(row.get('account_id')), number) not in offsets
+            if new:
+                self._insert('media_stream_settings', {**row, 'media_stream_id': number})
+                offsets.add((_as_int(row.get('account_id')), number))
+            self._count(kind, new)
+
+
+def _plex_sqlite() -> str:
+    """Plex's own sqlite3: the system's has not the text index that a title goes
+    into, and refuses to insert one."""
+    places = ['/Applications/Plex Media Server.app/Contents/MacOS/Plex SQLite',
+              os.path.expanduser('~/Applications/Plex Media Server.app/Contents/MacOS/Plex SQLite'),
+              '/usr/lib/plexmediaserver/Plex SQLite']
+    found = next((path for path in places if os.access(path, os.X_OK)), None)
+    if found is None:
+        err("00195", '\n'.join(["Plex's own sqlite3, which a restore writes with, is not here:",
+                                *(f'    {path}' for path in places)]))
+    return found
+
+
+def _run_plex_sqlite(database: str, statements: str) -> str:
+    """What STATEMENTS print; an ERROR when one failed, after which nothing of an
+    open transaction is kept."""
+    with _stdin_of(statements) as stdin:
+        done = subprocess.run([_plex_sqlite(), '-batch', '-bail', database], stdin=stdin, capture_output=True)
+    if done.returncode != 0:
+        err("00196", f"{database} is unchanged: {done.stderr.decode('utf-8', 'replace').strip()[:500]}"
+                     f' [exit {done.returncode}]')
+    return done.stdout.decode('utf-8', 'replace')
+
+
+def _plex_restore_target(database: str | None) -> str:
+    """The database a restore writes: DATABASE, else the configured one -- here, and
+    not in use by a running Plex Media Server."""
+    global PLEX_DB_PATH
+    configured = os.path.expanduser(PLEX_DB_PATH)
+    if database:
+        PLEX_DB_PATH = os.path.abspath(os.path.expanduser(database))
+    target = os.path.expanduser(plex_db_path())
+    if not os.path.isfile(target):
+        err("00197", f'{target} is not here: run --plex-restore on the Plex server')
+    if configured and os.path.exists(configured) and not os.path.samefile(target, configured):
+        return target       # a copy
+    running = subprocess.run(['pgrep', 'Plex Media Serv'], capture_output=True, text=True)
+    if running.returncode != 1:
+        state = f"runs [pid {' '.join(running.stdout.split())}]" if running.returncode == 0 else (
+            f'may run: pgrep failed [exit {running.returncode}] {running.stderr.strip()}')
+        err("00198", f'Plex Media Server {state}, and a restore writes its database\n'
+                     '--> quit it, then run this again')
+    return target
+
+
+def _put_plex_images(plan: _PlexRestore, folder: str) -> int:
+    """Copy the images of PLAN below FOLDER, where they are not there yet."""
+    new = 0
+    for name, relative in plan.images.items():
+        path = os.path.join(folder, relative)
+        if os.path.exists(path):
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + '.new', 'wb') as f:
+            f.write(plan.archive[name])
+        os.replace(path + '.new', path)
+        new += 1
+    return new
+
+
+def cmd_plex_restore(database: str | None, dry_run: bool = False) -> None:
+    """--plex-restore: bring what --plex-save wrote into DATABASE (None: the
+    configured one).  What is there already stays, so it may run again."""
+    target = _plex_restore_target(database)
+    db = _read_plex_content(restore=True)
+    folder = _plex_save_folder(db)
+    save = _read_plex_save(folder)
+    print(f"> {folder}, saved {save.stamp.replace('T', ' ')} --> {target}")
+    plan = _PlexRestore(save, db)
+    if plan.statements and not dry_run:
+        suffix = f".before-restore-{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        for path in (target, _plex_blobs_path(target)):
+            busy = _run_plex_sqlite(path, 'PRAGMA wal_checkpoint(TRUNCATE);').split('|')[0]
+            if busy != '0':
+                err("00199", f'{path} is in use [busy {busy}]: nothing restored')
+            clone = subprocess.run(['/bin/cp', '-c', path, path + suffix], capture_output=True)   # APFS: no space
+            if clone.returncode != 0:
+                shutil.copy2(path, path + suffix)
+            print(f'> kept as it was: {path}{suffix}')
+    images = 0 if dry_run else _put_plex_images(plan, _plex_data_folder(target))
+    if plan.statements and not dry_run:
+        _run_plex_sqlite(target, '\n'.join([_attach_blobs(target), 'BEGIN IMMEDIATE;', *plan.statements, 'COMMIT;']))
+        again = _PlexRestore(save, _read_plex_content(restore=True))
+        if again.statements:
+            err("00200", f'{len(again.statements)} changes are still to make after the restore, the first:\n'
+                         f'    {again.statements[0][:300]}')
+    print()
+    print(f"{'KIND':<22}{'TO BRING BACK' if dry_run else 'BROUGHT BACK':>14}{'ALREADY THERE':>15}{'NOT':>7}")
+    for kind, (new, there, left) in plan.counts.items():
+        print(f'{kind:<22}{new or "":>14}{there or "":>15}{left or "":>7}')
+    if plan.left:
+        print(f'\nNOT BROUGHT BACK: {len(plan.left)}')
+        for line in plan.left[:10]:
+            print(line)
+        if len(plan.left) > 10:
+            print(f'... and {len(plan.left) - 10} more')
+        log = None if dry_run else _write_resolve_log(
+            'plex-restore', {'database': target, 'saved': save.stamp, 'not': plan.left})
+        if log:
+            print(f'> all of them: {log}')
+    print()
+    if dry_run:
+        print(f'> dry run: {len(plan.statements)} changes to make, nothing written')
+    elif plan.statements or images:
+        print(f'> {len(plan.statements)} changes, {images} images copied; '
+              'now start Plex, then run my-plex --update-cache')
+    else:
+        print('> nothing to do: all of it is there')
+
+
 def cmd_remux(target: ScopeTarget, yes: bool = False, no_audio_language_only: bool = False) -> tuple[int, int, int]:
     """v1.4: --remux — migrate outdated-container files to MKV via ffmpeg
     stream-copy, attaching the resolved audio language as track metadata.
@@ -41885,7 +43321,8 @@ def send_mail(subject: str, body: str, must_send: bool = False) -> tuple[int, st
     argv = [*shlex.split(MAIL_CMD), 'warn', *(['--must-send'] if must_send else []), subject]
     shown = shlex.join(argv)
     try:
-        r = subprocess.run(argv, input=body, capture_output=True, text=True, timeout=120)
+        with _stdin_of(body) as stdin:
+            r = subprocess.run(argv, stdin=stdin, capture_output=True, text=True, timeout=120)
     except FileNotFoundError:
         return 127, shown, f"{argv[0]}: not found (MAIL_CMD)"
     except subprocess.TimeoutExpired:
@@ -41910,11 +43347,11 @@ def cmd_test_mail() -> NoReturn:
         print(f" >>> test mail sent: {shown} [rc 0]")
         sys.exit(0)
     if rc == MAIL_QUEUED_RC:
-        err("00184", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
+        err("00201", f"the test mail was only queued or held, not sent: {shown} [rc {rc}]\n"
                      f"  it still goes later; the path is down or the same subject went out in the\n"
                      f"  last minutes (my-mail's flood guard)" + (f"\n  {out[-400:]}" if out else ""),
             exit_code=MAIL_QUEUED_RC)
-    err("00185", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
+    err("00202", f"the test mail was not sent: {shown} [rc {rc}]" + (f"\n  {out[-400:]}" if out else "")
                  + "\nPossible reasons:\n  - MAIL_CMD names a program this PATH does not find: name it by its path")
 
 
@@ -41946,11 +43383,11 @@ def read_plex_detection_settings(plex: Any) -> list[PlexDetectionSetting]:   # A
     try:
         answer: ElementTree.Element = plex.query('/:/prefs')
     except (*PLEX_ERRORS, OSError) as e:
-        err("00186", f"Plex's settings could not be read: {e}")
+        err("00203", f"Plex's settings could not be read: {e}")
     by_name = {setting.get('id', ''): setting for setting in answer.iter('Setting')}
     absent = [name for name in PLEX_DETECTION_SETTINGS.values() if name not in by_name]
     if absent:
-        err("00187", f"this Plex server has no setting {' and no setting '.join(absent)}\n"
+        err("00204", f"this Plex server has no setting {' and no setting '.join(absent)}\n"
                      "Possible reasons:\n"
                      "  - the server is too old to detect them, or a newer one renamed the setting\n"
                      "  - PLEX_TOKEN is not the server owner's, who alone sees its settings")
@@ -41980,7 +43417,7 @@ def cmd_intro_credits_detection(when: str, dry_run: bool) -> NoReturn:
 
     for setting in before:
         if when not in setting.choices:
-            err("00188", f"--intro-credits-detection {when}: Plex offers no such value for {setting.what}; it offers\n"
+            err("00205", f"--intro-credits-detection {when}: Plex offers no such value for {setting.what}; it offers\n"
                          + "\n".join(f"  {value:<10} {words}" for value, words in setting.choices.items())
                          + "\nNothing was changed.")
     to_change = [setting for setting in before if setting.value != when]
@@ -41993,10 +43430,10 @@ def cmd_intro_credits_detection(when: str, dry_run: bool) -> NoReturn:
         try:
             plex.query('/:/prefs?' + urlencode({setting.name: when for setting in to_change}), method=plex._session.put)
         except (*PLEX_ERRORS, OSError) as e:
-            err("00189", f"Plex refused the change: {e}\n  `my-plex --intro-credits-detection` shows what holds now")
+            err("00206", f"Plex refused the change: {e}\n  `my-plex --intro-credits-detection` shows what holds now")
         kept = [setting for setting in read_plex_detection_settings(plex) if setting.value != when]
         if kept:
-            err("00190", "Plex took the change without an error, and still says "
+            err("00207", "Plex took the change without an error, and still says "
                          + ", ".join(f"{setting.what} {setting.value}" for setting in kept) + f", not {when}")
     print(f"\nSUMMARY: {len(to_change)} of {len(before)} settings "
           + ("would be changed (--try: nothing written)" if dry_run
@@ -42228,7 +43665,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
     for given in paths:
         resolved = _on_server(given, host)
         if resolved is None:
-            err("00191", f"--reencode --resolve {given}: no such file or folder"
+            err("00208", f"--reencode --resolve {given}: no such file or folder"
                          f" {'on ' + host if host else 'here'} (nor in its ALTERNATIVE_ROOTPATHS forms)")
         path = resolved
         if os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
@@ -42236,7 +43673,7 @@ def reencode_path_plan(paths: list[str], host: str | None) -> list[ReencodeItem]
         else:
             ok, listing = my_plex_file_operation('LIST_DIR', path, host, skip_alternatives=True)
             if not ok:
-                err("00192", f"--reencode --resolve {given}: cannot list {path}")
+                err("00209", f"--reencode --resolve {given}: cannot list {path}")
             files = sorted(f for f in cast(list[str], listing or [])
                            if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
                            and not os.path.basename(f).startswith('.'))
@@ -42515,7 +43952,7 @@ class _ReencodeRun:
                     new_path = os.path.join(os.path.dirname(p), new_name)
                     beside = files_beside(p, new_path, self.host)
                     if beside is None or not rename_file(p, new_name, remote_host=self.host)[0]:
-                        notes.append(_reencode_failed("00193", f"could not move the label onto {p} -- "
+                        notes.append(_reencode_failed("00210", f"could not move the label onto {p} -- "
                                                                f"{folder} keeps it"))
                         return final, notes
                     rename_file_siblings(p, new_path, beside, remote_host=self.host)
@@ -42528,7 +43965,7 @@ class _ReencodeRun:
                 new_folder = os.path.join(os.path.dirname(folder), _without_label(name))
                 ok, _new = rename_file(folder, os.path.basename(new_folder), remote_host=self.host)
                 if not ok:
-                    notes.append(_reencode_failed("00194", f"could not take the label off {folder}"))
+                    notes.append(_reencode_failed("00211", f"could not take the label off {folder}"))
                     return final, notes
                 _update_cache_child_paths(folder, new_folder)
                 self.rewrite_paths(folder, new_folder)
@@ -42637,7 +44074,7 @@ class _ReencodeRun:
             # server's rm reports a failure too, and DONE is then the only copy.
             if not removed and my_plex_file_operation('CHECK', src, host, skip_alternatives=True)[0]:
                 my_plex_file_operation('TRASH', done, host, skip_alternatives=True)
-                rec['result'] = _reencode_failed("00195", f"could not remove {src} -- its encode trashed, the"
+                rec['result'] = _reencode_failed("00212", f"could not remove {src} -- its encode trashed, the"
                                                           f" original kept and still labelled")
                 self.failed.append(rec['result'])
                 return
@@ -42680,7 +44117,7 @@ class _ReencodeRun:
         if at != final:
             beside = files_beside(src, final, host)
             if beside is None or not rename_file(at, os.path.basename(final), remote_host=host)[0]:
-                rec['result'] = _reencode_failed("00196", f"could not give {at} its name"
+                rec['result'] = _reencode_failed("00213", f"could not give {at} its name"
                                                           f" {os.path.basename(final)}: the next run takes it up")
                 self.failed.append(rec['result'])
                 return None
@@ -42724,7 +44161,7 @@ class _ReencodeRun:
         kept = "temp file trashed, original kept and still labelled"
         src = _on_server(item.path, host)
         if src is None:
-            rec['result'] = _reencode_failed("00197", f"{item.path} is not there -- the cache is older than"
+            rec['result'] = _reencode_failed("00214", f"{item.path} is not there -- the cache is older than"
                                                       f" the disk (--update-cache)")
             self.failed.append(rec['result'])
             return True
@@ -42733,12 +44170,12 @@ class _ReencodeRun:
               f"  ({size_txt}{_hm(item.media_s) if item.media_s else '?'})")
         original = _probe(src, host)
         if original is None:
-            rec['result'] = _reencode_failed("00198", f"ffprobe cannot read {src} -- nothing encoded")
+            rec['result'] = _reencode_failed("00215", f"ffprobe cannot read {src} -- nothing encoded")
             self.failed.append(rec['result'])
             return True
         final = os.path.join(os.path.dirname(src), reencode_final_name(os.path.basename(src)))
         if final != src and my_plex_file_operation('CHECK', final, host, skip_alternatives=True)[0]:
-            rec['result'] = _reencode_failed("00199", f"the encode of {os.path.basename(src)} would take the name"
+            rec['result'] = _reencode_failed("00216", f"the encode of {os.path.basename(src)} would take the name"
                                                       f" of {final}, another file -- nothing encoded")
             self.failed.append(rec['result'])
             return True
@@ -42753,7 +44190,7 @@ class _ReencodeRun:
         with open(self.encoder_log, 'ab') as log:
             child = _start_encode(src, tmp, host, log)
             if child is None:
-                rec['result'] = _reencode_failed("00200", "my-handbrake is not there -- nothing encoded")
+                rec['result'] = _reencode_failed("00217", "my-handbrake is not there -- nothing encoded")
                 self.failed.append(rec['result'])
                 return True
             _REENCODE_CHILD = child
@@ -42787,7 +44224,7 @@ class _ReencodeRun:
             problem = _probe_end(tmp, host, checked[0])
         if problem or checked is None:
             trash_tmp()
-            rec['result'] = _reencode_failed("00201", f"{os.path.basename(src)}: {problem} -- {kept}")
+            rec['result'] = _reencode_failed("00218", f"{os.path.basename(src)}: {problem} -- {kept}")
             self.failed.append(rec['result'])
             return True
         rec['duration_s'] = round(original[0], 1)
@@ -42805,7 +44242,7 @@ class _ReencodeRun:
         done = reencode_temp_path(src, REENCODE_DONE_SUFFIX)
         if not rename_file(tmp, os.path.basename(done), remote_host=host)[0]:
             trash_tmp()
-            rec['result'] = _reencode_failed("00202", f"could not rename {tmp} -- {kept}")
+            rec['result'] = _reencode_failed("00219", f"could not rename {tmp} -- {kept}")
             self.failed.append(rec['result'])
             return True
         before = item.size or 0
@@ -42859,7 +44296,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
           f"my-plex {_script_version_string()}", flush=True)
     paths =[t for t in targets if t.startswith(('/', '~'))]
     if paths and len(paths) != len(targets):
-        err("00203", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
+        err("00220", f"--reencode --resolve takes paths or a SCOPE, not both: {' '.join(targets)}")
     scheduled = not paths and not now
     window_end: datetime | None = None
     window_txt = "no window (--now)" if now else "no window (a path named)"
@@ -42868,7 +44305,7 @@ def cmd_reencode_resolve(targets: list[str], dry_run: bool, yes: bool, now: bool
             cron = parse_cron(REENCODE_SCHEDULE)
             span = parse_window_duration(REENCODE_DURATION)
         except ValueError as e:
-            err("00204", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
+            err("00221", f"REENCODE_SCHEDULE {REENCODE_SCHEDULE!r} / REENCODE_DURATION {REENCODE_DURATION!r}: {e}")
         start = window_start(cron, span, datetime.now())
         if start is None:
             nxt = next_window_start(cron, datetime.now())
@@ -44053,19 +45490,19 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     if not dry_run:
         _maybe_refresh_cache_for_state_changing_command('--mv')
     if not args_list:
-        err("00205", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
+        err("00222", "--mv requires at least DEST_LIB.\n  Usage: my-plex --mv DEST_LIB [SCOPE...]\n  Use --help mv for details.")
     dest_lib = args_list[0]
     scope_tokens = list(args_list[1:])   # variadic — every command sharing _get_universal_scope() ANDs these together
 
     # Validate destination library
     if dest_lib not in PLEX_Library.OBJ_DICT:
         available = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-        err("00206", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
+        err("00223", f"--mv: destination library '{dest_lib}' not found.\n\nAvailable libraries: {available}")
 
     dest_lib_type = PLEX_Library.OBJ_DICT_TYPE.get(dest_lib, '')
     dest_locations = CACHE.get('library_stats', {}).get('locations', {}).get(dest_lib, [])
     if not dest_locations:
-        err("00207", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
+        err("00224", f"--mv: destination library '{dest_lib}' has no known rootpath in cache.\n  Run --update-cache first.")
     dest_root = dest_locations[0].rstrip('/')
 
     # v2.69: drain any leftover state from a prior crashed --mv run FIRST,
@@ -44128,9 +45565,9 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
             continue
         # Type compatibility
         if dest_lib_type == 'Movie' and base_type != 'Movie':
-            err("00208", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
+            err("00225", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Movie library '{dest_lib}'.\n  Movie libraries only accept Movies. Use a Series-type destination library for Episodes.")
         if dest_lib_type == 'Series' and base_type != 'Episode':
-            err("00209", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
+            err("00226", f"--mv: cannot move {base_type} '{obj.get('title','?')}' ({cache_key}) into Series library '{dest_lib}'.\n  Series libraries only accept Episodes. Pick a Movie-type destination library for Movies.")
         filepaths = _get_all_filepaths(obj)
         if not filepaths:
             continue
@@ -44598,7 +46035,7 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
     if stopped_by is None and stop_requested():
         stopped_by = KeyboardInterrupt()
     if stopped_by is not None:
-        wizard_stopped("00210", stopped_by, "--mv-to",
+        wizard_stopped("00227", stopped_by, "--mv-to",
                        f"the {n_moved} move(s) done are saved and logged, the items after them not moved")
     return (n_moved, n_skipped, n_errors)
 
@@ -44893,7 +46330,7 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
             try:
                 confirm = ask_key(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch?", ['y', 'n', 'e'])
             except (EOFError, KeyboardInterrupt) as e:
-                wizard_stopped("00211", e, "--sort-new", f"{len(plan)} move(s) not executed")
+                wizard_stopped("00228", e, "--sort-new", f"{len(plan)} move(s) not executed")
             if confirm == 'y':
                 break
             if confirm == 'n':
@@ -45295,7 +46732,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
         try:
             consolidate_them = confirmed(f"\n  Consolidate {len(candidates)} wrapper(s)?")
         except (EOFError, KeyboardInterrupt) as e:
-            wizard_stopped("00212", e, "--sort-new", f"{len(candidates)} wrapper(s) not consolidated")
+            wizard_stopped("00229", e, "--sort-new", f"{len(candidates)} wrapper(s) not consolidated")
         if not consolidate_them:
             print("  Skipped — no wrappers consolidated.")
             return set(), 0
@@ -46050,7 +47487,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
             held = (held_files(series_key, series_dir_local, None) if use_local
                     else held_files(series_key, series_dir_server, remote_host or None))
         except OSError as e:
-            _nonfatal_err("00213", f"{series_key}: nothing sorted, its files cannot be read: {e}")
+            _nonfatal_err("00230", f"{series_key}: nothing sorted, its files cannot be read: {e}")
             total_failed += len(unsorted)
             continue
         requests, repeats = _sort_new_requests(unsorted, all_episodes or [], held, specials_pattern)
@@ -46089,11 +47526,11 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
             mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
             result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
             if result.returncode != 0:
-                _nonfatal_err("00214", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
+                _nonfatal_err("00231", f"{series_key}: mkdir {target_dir_server} failed: {result.stderr.strip()}")
                 return False
             moves_a_file_in(library_name)
             if not move_on_server(src_server, dst_server):
-                _nonfatal_err("00215", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
+                _nonfatal_err("00232", f"{series_key}: failed to move {os.path.basename(src_server)} to {target_dir_server}/{new_name}")
                 return False
             moved_sidecar_src_paths: list[str] = []
             candidates = [f for f in beside if f not in sidecars_settled]
@@ -46220,7 +47657,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                                 subprocess.run(['bash', specials_script, fp], check=True, cwd=series_dir)
                                 print(f"    {fn} -> sort_specials.sh")
                             except subprocess.CalledProcessError as e:
-                                _nonfatal_err("00216", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
+                                _nonfatal_err("00233", f"{series_key}: sort_specials.sh failed for {fn}: {e}")
                                 failed_count += 1
                                 continue
                     else:
@@ -46545,7 +47982,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                         mkdir_cmd = [*_ssh_args(remote_host), f"mkdir -p {escaped_dir}"]
                         result = subprocess.run(mkdir_cmd, capture_output=True, text=True, start_new_session=True)
                         if result.returncode != 0:
-                            _nonfatal_err("00217", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
+                            _nonfatal_err("00234", f"[{lib_name}] mkdir {dir_name}/ failed: {result.stderr.strip()}")
                             movie_failed += 1
                             lib_failed_count += 1
                             continue
@@ -46583,7 +48020,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                                         continue
                                     _leave_placeholder(src_path, remote_host)
                         else:
-                            _nonfatal_err("00218", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
+                            _nonfatal_err("00235", f"[{lib_name}] {fn}: failed to move {', '.join(not_moved)} into {dir_name}/")
                             movie_failed += 1
                             lib_failed_count += 1
                         for line in stays:
@@ -46909,7 +48346,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
     label_args: list from argparse nargs='+', first element is label, rest is scope.
     action: 'add' or 'remove'."""
     if len(label_args) < 2:
-        err("00219", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
+        err("00236", f"--{action}-label requires at least 2 arguments: LABEL SCOPE\n"
             f"  Usage: my-plex --{action}-label 'my-label' Movie:123\n"
             f"         my-plex --{action}-label 'my-label' 'Tagesschau'\n"
             f"         my-plex --{action}-label 'my-label' lib6\n"
@@ -46930,7 +48367,7 @@ def _handle_label_command(label_args: list[str], action: Literal['add', 'remove'
         except SystemExit:
             obj_keys = []
         if not obj_keys:
-            err("00220", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
+            err("00237", f"'{scope_str}' not found as library, cache key, Plex ID, or title.\n"
                 f"  Use --help {action}-label for usage.")
 
     if not obj_keys:
@@ -47003,7 +48440,7 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
         for key, cached_obj in PLEX_Media.OBJ_BY_ID.items():
             if cached_obj.get('id') == plex_id and cached_obj['type'] != 'Collection':
                 return cached_obj, key
-        err("00221", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
+        err("00238", f"Media item with PLEX-ID {plex_id} not found in cache. Try updating cache with --update-cache.")
     except ValueError:
         pass
 
@@ -47024,9 +48461,9 @@ def _resolve_label_target(identifier: str) -> tuple[MediaRecord, str]:
     elif len(matches) > 1:
         match_strs = [f"{k} ({o.get('title', '?')})" for o, k in matches[:5]]
         suffix = f' ... and {len(matches)-5} more' if len(matches) > 5 else ''
-        err("00222", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
+        err("00239", f"Ambiguous: '{identifier}' matches {len(matches)} items. Use a cache key (e.g. Movie:123) to be precise.\n"
             f"  Matches: {', '.join(match_strs)}{suffix}")
-    err("00223", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
+    err("00240", f"'{identifier}' not found in cache. Try updating cache with --update-cache.")
 
 
 def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'error']:
@@ -47042,7 +48479,7 @@ def add_label_to_item(label: str, plex_id: str) -> Literal['exists', 'added', 'e
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00224", f"Failed to fetch media item from Plex server: {e}")
+        err("00241", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label already exists
     if label in [l.tag for l in item.labels]:
@@ -47075,7 +48512,7 @@ def remove_label_from_item(label: str, plex_id: str) -> Literal['not_found', 're
         library: PlexAPIObject = PLEX_Library.OBJ_DICT[library_name]
         item: PlexAPIObject = library.fetchItem(obj['item_id'])
     except PLEX_ERRORS as e:
-        err("00225", f"Failed to fetch media item from Plex server: {e}")
+        err("00242", f"Failed to fetch media item from Plex server: {e}")
 
     # Check if label exists
     if label not in [l.tag for l in item.labels]:
@@ -49432,10 +50869,10 @@ def cmd_rename_matching_all(words: list[str], dry_run: bool) -> None:
     typed = " ".join(f"'{w}'" for w in words)
     matches = _get_universal_scope(words)
     if not matches:
-        err("00226", f"--rename {typed}: nothing matches all of these words together")
+        err("00243", f"--rename {typed}: nothing matches all of these words together")
     episode_keys = [key for key, obj in matches if obj.get('type') == 'Episode']
     if not episode_keys:
-        err("00227", f"--rename {typed}: no episode matches all of these words together,\n"
+        err("00244", f"--rename {typed}: no episode matches all of these words together,\n"
                      f"only {len(matches)} other item(s), e.g. '{matches[0][1].get('title', '')}' ({matches[0][0]})")
     print(f"\n{typed} ({len(episode_keys)} episodes)")
     failed = PLEX_Media.rename_these_episodes(episode_keys, dry_run)
@@ -49456,7 +50893,7 @@ def _refuse_words_rewritten_beside(flag: str, takes: str) -> None:
     if not _ARGV_REWRITTEN:
         return
     words = ", ".join(f"'{w}'" for w, _ in _ARGV_REWRITTEN)
-    err("00228", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
+    err("00245", f"Invalid parameter{'s' if len(_ARGV_REWRITTEN) > 1 else ''} {words} beside {flag}, "
                  f"which takes only {takes} and exits before any --list filter is read.\n"
                  "Possible reasons:\n"
                  "  - the word was meant for another option, or as a second value\n"
@@ -49491,7 +50928,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     if _missing_val is not None:
         # v2.0 (nargs='*'): bare --missing gives [] — treat as "no series ref"
         if _missing_val is True or _missing_val == [] or _missing_val == '':
-            err("00229", "--missing requires a series reference (title, Plex ID, or filepath)\n"
+            err("00246", "--missing requires a series reference (title, Plex ID, or filepath)\n"
                 "  Usage: my-plex --missing <show>\n"
                 "         my-plex <library> --missing  (all series in library)\n"
                 "         my-plex <show> --missing     (specific series)\n"
@@ -49549,15 +50986,10 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         sync_target = safe_getattr(args, 'plex_disk_sync', None)
     if sync_target is not None:
         if args.force:
-            err("00230", SYNC_REFUSES_FORCE)
+            err("00247", SYNC_REFUSES_FORCE)
         dry_run = safe_getattr(cmd_args, 'dry_run', False) or safe_getattr(args, 'dry_run', False)
         target = _collapse_scope_arg(sync_target)
-        print("=== Phase 1: Syncing disk markers → Plex ===")
-        cmd_disk2plex(target, dry_run=dry_run)
-        print()
-        print("=== Phase 2: Syncing Plex metadata → disk ===")
-        cmd_plex2disk(target, dry_run=dry_run)
-        sys.exit(0)
+        _sync_with_plex(target, dry_run=dry_run)
 
     # Handle --plex2disk command (and --map-to-filename alias)
     plex2disk_target = safe_getattr(cmd_args, 'plex2disk', None)
@@ -49812,7 +51244,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
     # Validate parameter dependencies BEFORE checking if commands should run
     # Check if --type is used without --list, --duplicates, or --broken
     if safe_getattr(cmd_args, 'type', None) and not (safe_getattr(cmd_args, 'list', False) or safe_getattr(cmd_args, 'duplicates', False) or safe_getattr(cmd_args, 'broken', False)):
-        err("00231", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
+        err("00248", "--type can only be used together with --list, --duplicates, or --broken.\nExample: my-plex --list --type movie")
 
     # Check if --resolve is used without a resolve-capable command.
     # Resolve-capable commands today: --duplicates, --no-audio-language,
@@ -49830,14 +51262,14 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
         or safe_getattr(cmd_args, 'problems', None) is not None
     )
     if safe_getattr(cmd_args, 'resolve', False) and not _resolve_capable_flags:
-        err("00232", "--resolve can only be used together with one of:\n"
+        err("00249", "--resolve can only be used together with one of:\n"
                   "  --duplicates / --no-audio-language / --junk / --naming /\n"
                   "  --unmatched / --bad-structure / --problems\n"
                   "Example: my-plex --problems --resolve")
 
     # Check if --collections is used without a library (global context = no library)
     if safe_getattr(cmd_args, 'collections', False):
-        err("00233", "--collections requires a library name.\nExample: my-plex lib1 --collections")
+        err("00250", "--collections requires a library name.\nExample: my-plex lib1 --collections")
 
     # Handle --problems: run all problem detection checks with summary
     problems_val = safe_getattr(cmd_args, 'problems', None)
@@ -49936,7 +51368,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
 
     # --tsv/--scrape requires --problems (which already returned above)
     if safe_getattr(cmd_args, 'tsv', False):
-        err("00234", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
+        err("00251", "--tsv/--scrape can only be used together with --problems.\nExample: my-plex --problems --tsv")
 
     # Handle --unmatched [SCOPE]: list items not matched by Plex metadata agent
     unmatched_val = safe_getattr(cmd_args, 'unmatched', None)
@@ -50050,7 +51482,7 @@ def execute_global_commands(args: argparse.Namespace, cmd_args: argparse.Namespa
                                    or safe_getattr(args, 'rename_list', None))
         scope = naming_val if isinstance(naming_val, list) and naming_val else None
         if rename_list and (scope or revert):
-            err("00235", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
+            err("00252", "--rename-list names the files itself: it goes with neither a SCOPE nor --revert.\n"
                          "Example: my-plex --naming --rename-list renames.tsv")
         _mode = '--revert' if revert else ('--resolve' if resolve else 'preview')
         print(f"\n--- Naming ({_mode}) ---")
@@ -50322,14 +51754,14 @@ def detect_PLEX_OBJ_TYPE(args: argparse.Namespace, obj: str) -> str | None: # de
         else:
             if DBG: print( f"{DBGPFX}detect_PLEX_OPJ_TYPE: obj is NOT of type '{obj_type}'" )
     return None
-    #err("00236", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
+    #err("00253", f"Failed to determine PLEX OBJ_TYPE of provided PLEX_OBJ \"{obj}\". Please check.")
 
 def execute_plex_cmd(args: argparse.Namespace, obj: str, obj_type: str, obj_args_list: list[str]) -> list[str]:
     """ obj_args_list will be all remaining_args when PLEX_OBJ was found.
         --> we will try parse ALL. If this fails pop off last one, try again, ... until we might succeed."""
     if DBG: print( f"{DBGPFX}execute_plex_cmd(args={_namespace_text(args)}, obj={obj}, obj_type={obj_type}, obj_args_list={obj_args_list})")
-    if obj_type not in PLEXOBJ[PARSER]: err("00237", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
-    if obj_type not in PLEXOBJ[FN]: err("00238", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[PARSER]: err("00254", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
+    if obj_type not in PLEXOBJ[FN]: err("00255", f"Invalid obj_type '{obj_type}'. Please contact maintainer with output when adding --debug.")
     obj_parser: argparse.ArgumentParser = PLEXOBJ[PARSER][obj_type]
     remaining_args: list[str] = []
     no_args_given = len(obj_args_list) == 0
@@ -50382,7 +51814,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         _early_sync = safe_getattr(args, 'sync', None)
     if _early_sync is not None and not remaining_args:
         if args.force:
-            err("00239", SYNC_REFUSES_FORCE)
+            err("00256", SYNC_REFUSES_FORCE)
         _dry_run = safe_getattr(args, 'dry_run', False)
         # Inline equivalent of execute_global_commands._collapse_scope_arg.
         if _early_sync is True:
@@ -50391,12 +51823,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
             target = None if not _early_sync else (_early_sync[0] if len(_early_sync) == 1 else _early_sync)
         else:
             target = _early_sync
-        print("=== Phase 1: Syncing disk markers → Plex ===")
-        cmd_disk2plex(target, dry_run=_dry_run, yes=bool(args.yes))
-        print()
-        print("=== Phase 2: Syncing Plex metadata → disk ===")
-        cmd_plex2disk(target, dry_run=_dry_run)
-        sys.exit(0)
+        _sync_with_plex(target, dry_run=_dry_run, yes=bool(args.yes))
 
     state = 0 # means we did not yet find a PLEXOBJECT
     obj: str | None = None
@@ -50421,7 +51848,7 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     # If arg is still in unparsed, it means it wasn't recognized as a valid global command flag
                     if cmd_args is not None and arg in unparsed:
                         # The flag wasn't recognized - it's an invalid flag
-                        err("00240", f"Invalid flag '{arg}'. Not a recognized global command flag."
+                        err("00257", f"Invalid flag '{arg}'. Not a recognized global command flag."
                                      + _flag_hint(arg))
                     if cmd_args is not None: # if we found GLOBAL_CMD: execute && continue
                         if DBG: print( f"{DBGPFX}MAIN DOIT LOOP: Found GLOBAL_CMD, executing cmd_args {_namespace_text(cmd_args)}" )
@@ -50448,10 +51875,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
         else:                      # no PLEXOBJECT and NO GLOBAL_CMD
             match state:
                 case 0:            # in state 0 this should not be: every param needs to be /either/ PLEXOBJECT /or/ GLOBAL_CMD!
-                    if obj is None: err("00241", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
+                    if obj is None: err("00258", f"Invalid parameter '{arg}'. No parameter and unable to determine CMD_OR_PLEXOBJECT. Please check.")
                     # Series helpful error with available libraries
                     available_libs = ', '.join(sorted(PLEX_Library.OBJ_DICT.keys()))
-                    err("00242", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
+                    err("00259", f"Invalid CMD_OR_PLEXOBJECT '{obj}'\n(it is no GLOBAL_COMMAND and no PLEX_OBJ).\n\nAvailable libraries: {available_libs}\n\nUse 'my-plex --list-libraries' for more details or --help for available commands.")
                 case 1: # PLEXOBJECT of obj_type found (before): And now NO GLOBAL_CMD & NO new PLEXOBJ --> add arg to obj_args_list
                     obj_args_list.append(arg)
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1| Found new arg for obj_args_list --> now {len(obj_args_list)} items." )
@@ -50459,10 +51886,10 @@ def parse_and_execute_CMD_OR_PLEXOBJECT(args: argparse.Namespace, remaining_args
                     if DBG: print( f"{DBGPFX}MAIN DOIT LOOP|state 1 --> state 3| as no remaining_args left!" )
                     state = 3;
                 case _: # state 2 should NEVER happen here as state 2 should only be set IF PLEXOBJECT FOUND and then directly USED below!
-                    err("00243", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+                    err("00260", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         # We have PLEX_OBJECT obj + obj_args_list + obj_type and EITHER
-        if (state != 2 and state != 3): err("00244", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
+        if (state != 2 and state != 3): err("00261", f"Invalid state '{state}'. Please contact maintainer with output when adding --debug.")
 
         execute_plex_cmd(args, obj, obj_type, obj_args_list)  # pyright: ignore[reportArgumentType]  # states 2 and 3 come only after obj and obj_type were set
         match state:
@@ -50518,7 +51945,7 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
             with open(path) as f:
                 return f.readline().strip()
         except OSError as e:
-            err("00245", f"{flag} @{path}: cannot read it -- {e}")
+            err("00262", f"{flag} @{path}: cannot read it -- {e}")
     print(f"\n\u26a0  WARNING: {flag} was given its value on the command line.\n"
           f"   It is now in your shell history, and `ps auxww` showed it to every\n"
           f"   user on this machine while my-plex ran.\n"
@@ -50563,7 +51990,7 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
     msg = ("Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
     if _config_must_stop(msg):
-        err("00246", msg)
+        err("00263", msg)
 
 
 def main():
@@ -50624,6 +52051,7 @@ def main():
         '--no-plex-audio-language': 'no-plex-audio-language',
         '--unrecognized': 'unrecognized', '--alien': 'unrecognized',
         '--layout': 'layout',   # not a real flag, just enables `my-plex --help layout`
+        '--plex-save': 'plex-save', '--plex-restore': 'plex-restore',
         '--plex-disk-sync': 'plex-disk-sync', '--list': 'list', '--filter': 'list', '--duplicates': 'duplicates',
         '--info': 'info', '--run-tests': 'run-tests', '--rename': 'rename',
         '--add-label': 'add-label', '--remove-label': 'remove-label',
@@ -50668,7 +52096,7 @@ def main():
     # config its old twin --config-file names is not read first.
     _before_dashdash = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
     if any(a.split('=', 1)[0] == '--create' for a in _before_dashdash):
-        err("00247", "Invalid flag '--create'." + _flag_hint('--create'))
+        err("00264", "Invalid flag '--create'." + _flag_hint('--create'))
     # No abbreviations, as in every other parser of the tool: here a prefix of
     # --create-config ('--creat FILE') would write a config nobody asked for.
     config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -50711,7 +52139,7 @@ def main():
             if any(w in _CREATE_CONFIG_QUIET for w in _beside):
                 _hint += ("\n  Without a FILE the template on stdout is this run's only output:"
                           " -Q would silence it.")
-            err("00248", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
+            err("00265", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
                          + ", ".join(f"'{w}'" for w in _beside)
                          + " beside --create-config, which takes only its FILE, -V, -VV, -D, -DD,"
                            " and -Q only with a FILE."
@@ -50730,16 +52158,16 @@ def main():
             # the link first: isdir and isfile look through it
             _kind = ('a link' if os.path.islink(target) else 'a directory' if os.path.isdir(target)
                      else 'a file' if os.path.isfile(target) else 'something else')
-            err("00249", f"refusing to write the config: {target} exists ({_kind})")
+            err("00266", f"refusing to write the config: {target} exists ({_kind})")
         except OSError as e:
-            err("00250", f"cannot create the config {target}: {e.strerror}")
+            err("00267", f"cannot create the config {target}: {e.strerror}")
         try:
             os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask took away
             with os.fdopen(fd, 'w') as f:
                 f.write(config_content)
         except OSError as e:
             os.unlink(target)  # created by this run a moment ago: no half config left
-            err("00251", f"cannot write the config {target}: {e.strerror}")
+            err("00268", f"cannot write the config {target}: {e.strerror}")
         print(f"Created config file: {target} (mode 0600)")
         print(f"Please edit this file to set your PLEX_URL and PLEX_TOKEN (or PLEX_XML_URL)")
         sys.exit(0)
@@ -51443,6 +52871,11 @@ def main():
     main_parser.add_argument('--disk2plex', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)
     main_parser.add_argument('--plex-disk-sync', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)
     main_parser.add_argument('--sync', metavar='SCOPE', nargs='*', default=None, help=argparse.SUPPRESS)
+    main_parser.add_argument('--plex-save', action='store_true',
+                             help="Save to disk what only Plex's database knows; every --sync ends with it")
+    main_parser.add_argument('--plex-restore', metavar='DATABASE', nargs='?', const='', default=None,
+                             help="On the Plex server: bring what --plex-save wrote into Plex's database, or into"
+                                  " DATABASE, a copy of it. Use --help plex-restore for details.")
     main_parser.add_argument('--strip', action='store_true', default=False, help=argparse.SUPPRESS)  # Hidden - documented in --plex2disk
     # Dynamic: register each PIPELINES key as its own flag.
     for _pipeline_flag in PIPELINES:
@@ -51575,7 +53008,7 @@ def main():
     try:
         (args, remaining_args) = main_parser.parse_known_args()
     except (argparse.ArgumentError, SystemExit) as e:
-        err("00252", f"{e}\nUse --help to see available options.")
+        err("00269", f"{e}\nUse --help to see available options.")
     # A near-miss is answered by the flag it misses, before any positional
     # word is judged: otherwise `--creat FILE` is refused for its FILE.
     _known = {o for p in (main_parser, GLOBAL_CMD_PARSER)
@@ -51583,14 +53016,14 @@ def main():
     for _w in remaining_args:
         _m = _meant_flag(_w, _known)
         if _m is not None:
-            err("00253", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
+            err("00270", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
     # The second root check.  The first one, in my_plex_boot.main(), judged
     # argv before any parser existed; whether this run IS a help request is
     # the parser's answer, so a root run it misjudged as print-only stops
     # here, before any command runs.  (The bare run is the usage, and
     # --version was answered at import.)
     if _AS_ROOT and args.help is None and len(sys.argv) > 1:
-        err("00254", _boot.root_refusal())
+        err("00271", _boot.root_refusal())
     DBG = args.debug
     DEEPDBG = args.deepdebug
     VRB = args.verbose
@@ -51625,24 +53058,24 @@ def main():
             args.update_cache or args.sort_new or args.mv or args.reencode is not None
             or args.plex2disk is not None or safe_getattr(args, 'map_to_filename', None) is not None
             or args.disk2plex is not None
-            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00230 / 00239
+            or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00247 / 00256
             or (args.unsorted and args.fix)
             or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
-        err("00255", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
+        err("00272", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
             " --plex2disk, --disk2plex or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache and not args.help:
-        err("00256", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
+        err("00273", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
     # Check if --rename-list is used without --naming
     if args.rename_list and args.naming is None and not args.help:
-        err("00257", "--rename-list can only be used together with --naming.\n"
+        err("00274", "--rename-list can only be used together with --naming.\n"
                      "Example: my-plex --naming --rename-list renames.tsv")
 
     # Before the confirmations below: nobody is asked about an update that cannot run
     if args.offline and (args.update_cache or args.scan) and not args.help:
-        err("00258", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
+        err("00275", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
             "but --offline is active (-O, or OFFLINE in the config): nothing was updated.")
 
     # Confirm --force-plex operation (deletes cache and rebuilds)
@@ -51712,6 +53145,8 @@ def main():
                 '--disk2plex':               'disk2plex',
                 '--plex-disk-sync':          'plex-disk-sync',
                 '--sync':                    'plex-disk-sync',
+                '--plex-save':               'plex-save',
+                '--plex-restore':            'plex-restore',
                 '--map-to-filename':         'plex2disk',
                 '--map-from-filename':       'plex2disk',
                 '--rename':                  'rename',
@@ -51882,6 +53317,20 @@ def main():
     # would hold a run that only prints a few commands until it finished.
     if '--install' in remaining_args:
         cmd_install()      # exits, always
+    # --plex-save and --plex-restore need no cache: a broken one must not stop them
+    if (args.plex_save or args.plex_restore is not None) and args.help is None:
+        _refuse_words_rewritten_beside('--plex-save, --plex-restore', 'no other word')
+        beside = [w for w in (args.CMD_OR_PLEXOBJECT, *remaining_args) if w]
+        if beside or (args.plex_save and args.plex_restore is not None):
+            err("00276", "--plex-save and --plex-restore hold for the whole Plex server: each runs alone, without"
+                         f" a scope {' '.join(beside)}".rstrip())
+        if OFFLINE:
+            err("00277", "--plex-save and --plex-restore read Plex's database: not with --offline")
+        if args.plex_save:
+            cmd_plex_save(args.dry_run)
+        else:
+            cmd_plex_restore(args.plex_restore or None, args.dry_run)
+        sys.exit(0)
     # --cpu-budget waits before init(): a run held in line holds no cache lock
     if safe_getattr(args, 'cpu_budget', False) and args.help is None:
         enter_cpu_budget([a for a in given_args if a != '--cpu-budget'])
@@ -51894,7 +53343,7 @@ def main():
         _refuse_words_rewritten_beside('--intro-credits-detection', 'one value after it')
         beside = [w for w in (args.CMD_OR_PLEXOBJECT, '--update-cache' if args.update_cache else '', *remaining_args) if w]
         if beside:
-            err("00259", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
+            err("00278", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
                          f"other command: {' '.join(beside)}")
         cmd_intro_credits_detection(args.intro_credits_detection, args.dry_run)    # exits, always
 
@@ -51904,7 +53353,7 @@ def main():
         own = [a for a in given_args if a.split('=')[0] in ('--list-labels', '--list-label', '--list-libraries', '--libraries')]
         items = [a for a in given_args if a.split('=')[0] in ('--list', '--filter')] + [f"'{w}'" for w, _ in _ARGV_REWRITTEN]
         if own and items:
-            err("00260", f"{own[0]} cannot be used together with {' '.join(items)}: each is a listing of its own, "
+            err("00279", f"{own[0]} cannot be used together with {' '.join(items)}: each is a listing of its own, "
                          "and one run prints one: run them one after the other.\n"
                          "The items of one label or library: my-plex --list label:NAME, my-plex LIBRARY --list")
 
@@ -52138,7 +53587,7 @@ def main():
         try:
             _request_text = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8')
         except UnicodeDecodeError as e:
-            err("00261", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
+            err("00280", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
         cmd_get_episode_infos(args.get_episode_infos, _request_text)
         sys.exit(0)
 
@@ -52239,7 +53688,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00262",
+    err("00281",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -52254,7 +53703,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00263",
+    err("00282",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"
@@ -52268,7 +53717,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
 def _fail_remote_file_check(remote_host: str, filepath: str, reason: str) -> NoReturn:
     """Stop --rm when checking FILEPATH on REMOTE_HOST fails without a clear server answer."""
     host_label = remote_host or '<PLEX_DB_REMOTE_HOST unset>'
-    err("00264",
+    err("00283",
         f"cannot reach Plex server '{host_label}' to check {filepath}: {reason}\n"
         "Nothing was trashed and the cache was left unchanged.\n"
         "Possible reasons:\n"

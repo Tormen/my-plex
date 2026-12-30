@@ -66,6 +66,7 @@ from my_plex import (
 )
 
 if TYPE_CHECKING:
+    import sqlite3
     from my_plex import CollectionRecord, EpisodeTsvRow, MediaRecord
 
 # The tool's files.  The tool overrides all three when it loads the suite
@@ -6433,7 +6434,8 @@ class TestEpisodesTsvReplaced(unittest.TestCase):
         self._old_list()
         run: Callable[..., Any] = subprocess.run
         def _cut(*a: Any, **k: Any) -> Any:
-            return run(*a, **{**k, 'input': k['input'][:20]})
+            k['stdin'].truncate(20)
+            return run(*a, **k)
         from unittest import mock
         with mock.patch('subprocess.run', side_effect=_cut):
             said = self._write('fixture-server', _prev_updated='2025-01-02')
@@ -7259,7 +7261,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00241, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00258, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -7276,7 +7278,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                                    capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
-                self.assertRegex(r.stderr, rf'ERROR 00215 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+                self.assertRegex(r.stderr, rf'ERROR 00232 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
         self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
         with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
             self.assertEqual(f.read(), 'library_fr\n')
@@ -7332,7 +7334,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00261', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00280', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -8292,6 +8294,54 @@ class TestShowInfoSeasonTable(unittest.TestCase):
         self.assertIn('TITLE', result.stdout, "Should have TITLE header")
         self.assertRegex(result.stdout, r'S01E01', "Should show episode rows")
         self.assertRegex(result.stdout, r'S01E02', "Should show every episode")
+
+
+class TestStdinOf(unittest.TestCase):
+    """A command that ends before it has read its input ends alone: with main()'s
+    SIGPIPE my-plex went with it, rc 141 and not a word."""
+
+    def test_a_move_over_a_broken_line_reports_it(self):
+        """500 moves are a longer script than a pipe holds, and the ssh is gone at once."""
+        mp = _main_module()
+        moves = [(f'/library1/{n} {"x" * 200}', f'/library2/{n}') for n in range(500)]
+        before = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGPIPE, before)
+        child = os.fork()
+        if child == 0:
+            status = 1
+            try:
+                gone = ['/bin/sh', '-c', 'echo "Connection closed" >&2; exit 255']
+                with mock.patch.object(mp, '_ssh_args', return_value=gone):
+                    results = mp._bad_structure_flatten_batch(moves)
+                said = 'no response (rc=255, stderr: Connection closed)'
+                status = 0 if results == {n: (False, said) for n in range(500)} else 2
+            finally:
+                os._exit(status)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+
+    def test_the_metadata_worker_gets_its_whole_list(self):
+        mp = _main_module()
+        folder = tempfile.mkdtemp(prefix='my-plex-worker-')
+        self.addCleanup(shutil.rmtree, folder)
+        files = [os.path.join(folder, f'{n}.mkv') for n in range(3)]
+        objects = {f'Movie:{n}': {'type': 'Movie', 'files': {'v1': {'filepath': path}}} for n, path in enumerate(files)}
+        said = io.StringIO()
+        with mock.patch.object(mp, '_metadata_batch_queue', [(path, f'Movie:{n}', 'v1', 'A') for n, path in enumerate(files)]), \
+                mock.patch.object(mp, 'determine_remote_host', return_value=(None, True, '')), \
+                mock.patch.object(mp, 'plex_db_path', return_value=folder), \
+                mock.patch.object(mp, 'run_tool_on_PLEX_server', return_value=mock.Mock()), \
+                mock.patch.object(mp.PLEX_Media, 'OBJ_BY_ID', objects), contextlib.redirect_stdout(said):
+            mp._run_batch_metadata_collection()
+        self.assertIn('completed 3 files', said.getvalue())
+
+    def test_no_command_is_fed_by_a_pipe(self):
+        with open(TOOL_SOURCE) as f:
+            tree = ast.parse(f.read())
+        fed = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and (isinstance(node.func, ast.Attribute) and node.func.attr in ('run', 'check_output')
+                    and any(keyword.arg == 'input' for keyword in node.keywords)
+                    or ast.unparse(node.func).endswith('.stdin.write'))]
+        self.assertEqual(fed, [], 'subprocess input= or .stdin.write in these lines: use _stdin_of')
 
 
 class TestEpisodesErr(unittest.TestCase):
@@ -10897,16 +10947,20 @@ class TestPipelines(unittest.TestCase):
             entry['filepath'] = path
         with open(cache_file, 'wb') as f:
             pickle.dump(cache, f)
-        with contextlib.closing(sqlite3.connect(os.path.join(self.d, 'plex.db'))) as db, db:
-            db.execute("CREATE TABLE metadata_items (id, guid, metadata_type)")
-            db.execute("CREATE TABLE metadata_item_settings (guid, view_count, last_viewed_at)")
-            db.execute("INSERT INTO metadata_items VALUES (1, 'm1', 1)")
-            db.execute("INSERT INTO metadata_item_settings VALUES ('m1', 1, 1700000000)")
+        db_path = os.path.join(self.d, 'plex.db')
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            TestPlexSave.create_tables(db)
+            db.execute("INSERT INTO metadata_items (id, guid, metadata_type) VALUES (1, 'm1', 1)")
+            db.execute("INSERT INTO metadata_item_settings (guid, view_count, last_viewed_at)"
+                       " VALUES ('m1', 1, 1700000000)")
+        with contextlib.closing(sqlite3.connect(_main_module()._plex_blobs_path(db_path))) as blobs, blobs:
+            TestPlexSave.create_blobs(blobs)
         with open(conf, 'a') as f:
             f.write(f"JUNK_PATTERNS = {{'os_index': {{'SCOPE': {root!r}, 'FILENAME_REGEXP': r'(?i)^thumbs\\.db$',"
                     f" 'MAX_SIZE_MB': 0, 'RECURSIVE': 'yes'}}}}\n"
                     f"DISK_PLEX_MAP = {{'WATCHED': {{'scope': ['file'], 'values': {TestSyncCommands.WATCHED_VU!r}}}}}\n"
-                    f"DISK_MAP_FILE = {os.path.join(self.d, 'disk_map.json')!r}\n{pipelines}\n")
+                    f"DISK_MAP_FILE = {os.path.join(self.d, 'disk_map.json')!r}\nPLEX_SAVE_DIR = {self.d!r}\n"
+                    f"{pipelines}\n")
         return conf
 
     def _on_disk(self) -> dict[str, bytes | None]:
@@ -15162,6 +15216,525 @@ class TestSyncDispatchAndDoubleMarkerFix(unittest.TestCase):
 # v2.69 retroactive coverage — tests for code shipped earlier this
 # session.  Each test documents the bug or behaviour it pins so a
 # future regression has a paper trail.
+class TestPlexSave(unittest.TestCase):
+    """--plex-save and --plex-restore on small Plex databases with the columns my-plex
+    reads: the one saved, and an empty one that scanned the same files later and
+    gave every row another number."""
+
+    TABLES: ClassVar[dict[str, str]] = {
+        'library_sections': 'name, section_type, language, agent, user_fields, uuid',
+        'section_locations': 'library_section_id, root_path',
+        'accounts': 'name, default_audio_language, default_subtitle_language, auto_select_subtitle, auto_select_audio',
+        'devices': 'identifier, name, platform',
+        'metadata_items': 'library_section_id, parent_id, metadata_type, guid, title, title_sort, summary, "index",'
+                          ' duration, user_thumb_url, user_fields, extra_data, hash, added_at, tags_collection, changed_at',
+        'media_items': 'library_section_id, metadata_item_id',
+        'media_parts': 'media_item_id, file',
+        'media_streams': 'stream_type_id, media_item_id, url, codec, language, "index", media_part_id, extra_data',
+        'metadata_item_settings': 'account_id, guid, rating, view_offset, view_count, last_viewed_at, last_rated_at,'
+                                  ' skip_count, last_skipped_at, created_at, updated_at, changed_at, extra_data',
+        'metadata_item_views': 'account_id, guid, metadata_type, library_section_id, grandparent_title, parent_index,'
+                               ' "index", title, viewed_at, grandparent_guid, device_id',
+        'metadata_item_accounts': 'account_id, metadata_item_id',
+        'play_queue_generators': 'playlist_id, metadata_item_id, uri, "order", created_at NOT NULL, updated_at NOT NULL,'
+                                 ' changed_at',
+        'tags': 'tag, tag_type, extra_data',
+        'taggings': 'metadata_item_id, tag_id, "index", created_at',
+        'media_part_settings': 'account_id, media_part_id, selected_audio_stream_id, selected_subtitle_stream_id',
+        'media_stream_settings': 'account_id, media_stream_id, extra_data',
+    }
+    # name -> its type, its parent, its number, its files
+    ITEMS: ClassVar[dict[str, tuple[int, str, int, tuple[str, ...]]]] = {
+        'Film A': (1, '', -1, ('/media/library1/Film A/a.mkv',)),
+        'Film B': (1, '', -1, ('/media/library1/Film B/b.mkv',)),
+        'Film C': (1, '', -1, ('/media/library1/Film C/c.mkv',)),
+        "It's a Film;": (1, '', -1, ("/media/library1/It's a Film;/d.mkv",)),
+        'Tagesschau': (2, '', 1, ()),
+        'Season 1': (3, 'Tagesschau', 1, ()),
+        'Episode 1': (4, 'Season 1', 1, ('/media/library2/Tagesschau/S01/S01E01-E02.mkv',)),
+        'Episode 2': (4, 'Season 1', 2, ('/media/library2/Tagesschau/S01/S01E01-E02.mkv',)),
+        'Episode 3': (4, 'Season 1', 3, ('/media/library2/Tagesschau/S01/S01E03.mkv',)),
+    }
+    POSTER = 'upload://posters/0123abcd'
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix="my-plex save it's-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.saved = os.path.join(self.dir, 'saved')
+        os.mkdir(self.saved)
+
+    # -- the databases
+
+    @classmethod
+    def create_tables(cls, db: 'sqlite3.Connection') -> None:
+        for table, columns in cls.TABLES.items():
+            db.execute(f'CREATE TABLE {table} (id INTEGER PRIMARY KEY, {columns})')
+
+    @staticmethod
+    def create_blobs(blobs: 'sqlite3.Connection') -> None:
+        blobs.execute('CREATE TABLE blobs (id INTEGER PRIMARY KEY AUTOINCREMENT, blob, linked_type, linked_id,'
+                      ' linked_guid, created_at, blob_type)')
+
+    def _database(self, name: str, first: int, guids: 'dict[str, str] | None' = None) -> str:
+        """An empty library whose rows are numbered from FIRST, with the fixture's files
+        scanned; GUIDS: the items whose guid is another one there.  The database's path."""
+        import sqlite3
+        folder = os.path.join(self.dir, name, 'Plug-in Support', 'Databases')
+        os.makedirs(folder)
+        path = os.path.join(folder, 'com.plexapp.plugins.library.db')
+        with contextlib.closing(sqlite3.connect(self.mp._plex_blobs_path(path))) as blobs, blobs:
+            self.create_blobs(blobs)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            self.create_tables(db)
+            db.execute("INSERT INTO accounts (id, name) VALUES (1, 'owner')")
+            for number, kind in ((1, 1), (2, 2)):
+                db.execute('INSERT INTO library_sections (id, name, section_type) VALUES (?, ?, ?)',
+                           (first + number, f'library{number}', kind))
+                db.execute('INSERT INTO section_locations (library_section_id, root_path) VALUES (?, ?)',
+                           (first + number, f'/media/library{number}'))
+            ids: dict[str, int] = {}
+            for at, (title, (kind, parent, index, files)) in enumerate(self.ITEMS.items()):
+                ids[title] = number = first + 10 + at
+                guid = (guids or {}).get(title) or (
+                    f'local://{number}' if title == 'Film B' else f"plex://{title.replace(' ', '').lower()}")
+                library = first + (1 if kind == 1 else 2)
+                db.execute('INSERT INTO metadata_items (id, library_section_id, parent_id, metadata_type, guid, title,'
+                           ' "index", duration, hash, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, 600000, ?, ?)',
+                           (number, library, ids.get(parent), kind, guid, title, index, f'{number:040x}', first))
+                for file in files:
+                    media = db.execute('INSERT INTO media_items (library_section_id, metadata_item_id) VALUES (?, ?)',
+                                       (library, number)).lastrowid
+                    part = db.execute('INSERT INTO media_parts (media_item_id, file) VALUES (?, ?)',
+                                      (media, file)).lastrowid
+                    for place, language in enumerate(('eng', 'deu')):
+                        db.execute('INSERT INTO media_streams (id, stream_type_id, media_item_id, url, codec, language,'
+                                   " \"index\", media_part_id) VALUES (?, 2, ?, '', 'aac', ?, ?, ?)",
+                                   (first + 1000 + (part or 0) * 10 + place, media, language, place + 1, part))
+        return path
+
+    def _used(self, name: str = 'old', first: int = 100) -> str:
+        """That library after its accounts watched, rated, listed, labelled and edited."""
+        import sqlite3
+        path = self._database(name, first)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            def add(table: str, **row: object) -> int:
+                names = ', '.join(f'"{column}"' for column in row)
+                marks = ', '.join('?' * len(row))
+                return db.execute(f'INSERT INTO {table} ({names}) VALUES ({marks})', tuple(row.values())).lastrowid or 0
+
+            def one(query: str, *values: object) -> Any:
+                return db.execute(query, values).fetchone()[0]
+            ids = {title: number for number, title in db.execute('SELECT id, title FROM metadata_items')}
+            guid = {title: one('SELECT guid FROM metadata_items WHERE title = ?', title) for title in ids}
+            add('accounts', id=7, name='guest', default_audio_language='de')
+            phone, unused = add('devices', id=4, identifier='x1', name='phone'), add('devices', identifier='x2', name='tv')
+            self.assertNotEqual(phone, unused)
+
+            def watch(account: int, film: str, **row: object) -> None:
+                add('metadata_item_settings', account_id=account, guid=film, **row)
+            watch(1, guid['Film A'], view_offset=60000, last_viewed_at=5000, extra_data='{"pr:x":"1","url":"pr%3Ax=1"}')
+            watch(7, guid['Film A'], view_count=2, last_viewed_at=4000)
+            watch(1, guid['Film B'], rating=8.0, last_rated_at=4100)
+            watch(1, guid['Film C'], view_offset=300000, last_viewed_at=4500)
+            watch(1, guid['Episode 1'], view_count=1, last_viewed_at=4200)
+            watch(7, guid['Episode 1'], view_count=1, last_viewed_at=4300)
+            watch(7, guid['Episode 2'], view_count=1, last_viewed_at=900)
+            # a film that left its library: its guid is a number, which the next database gives Film C
+            watch(1, 'local://512', view_offset=42, last_viewed_at=3000)
+            watch(1, 'plex://gone', view_count=1, last_viewed_at=3100)
+            for _ in range(2):          # twice the same second: two views
+                add('metadata_item_views', account_id=1, guid=guid['Episode 1'], metadata_type=4,
+                    library_section_id=first + 2, grandparent_title='Tagesschau', parent_index=1, index=1,
+                    title='Episode 1', viewed_at=4200, grandparent_guid=guid['Tagesschau'], device_id=phone)
+            add('metadata_item_views', account_id=7, guid=guid['Film B'], metadata_type=1,
+                library_section_id=first + 1, title='Film B', viewed_at=4000)
+
+            playlist = add('metadata_items', metadata_type=15, guid='com.plexapp.agents.none://uuid-1', title='Evening',
+                           hash='e' * 40, extra_data=json.dumps({'pv:sectionIDs': str(first + 1)}))
+            add('metadata_item_accounts', account_id=1, metadata_item_id=playlist)
+            for order, title in ((3000.0, 'Film B'), (1000.0, 'Episode 3'), (2000.0, 'Film A'), (4000.0, 'Episode 3')):
+                add('play_queue_generators', playlist_id=playlist, metadata_item_id=ids[title], order=order,
+                    created_at=1, updated_at=1)
+            tag = add('tags', tag='Favourites', tag_type=2)
+            add('metadata_items', library_section_id=first + 1, metadata_type=18, guid='collection://uuid-2',
+                title='Favourites', index=tag, hash='c' * 40)
+            for title in ('Film A', "It's a Film;"):
+                add('taggings', metadata_item_id=ids[title], tag_id=tag, index=0)
+            label = add('tags', tag='kids', tag_type=11)
+            add('taggings', metadata_item_id=ids['Film B'], tag_id=label, index=0)
+            db.execute("UPDATE metadata_items SET title = 'My B', title_sort = 'B, My', user_fields = 'lockedFields=1|3'"
+                       " WHERE title = 'Film B'")
+            db.execute("UPDATE metadata_items SET user_thumb_url = ? WHERE title = 'Film A'", (self.POSTER,))
+            image = os.path.join(self.mp._plex_data_folder(path), self._bundle(ids['Film A']))
+            os.makedirs(os.path.dirname(image))
+            with open(image, 'wb') as f:
+                f.write(b'the poster')
+
+            def part_of(title: str) -> tuple[int, int]:
+                return db.execute('SELECT p.id, m.id FROM media_parts p JOIN media_items m ON m.id = p.media_item_id'
+                                  ' WHERE m.metadata_item_id = ?', (ids[title],)).fetchone()
+            part, media = part_of('Film A')
+            subtitle = add('media_streams', id=9000, stream_type_id=3, media_item_id=media, media_part_id=part,
+                           url='blob://1', codec='srt', language='deu', extra_data='{"ma:title":"a.srt"}')
+            german = one("SELECT id FROM media_streams WHERE media_part_id = ? AND stream_type_id = 2 AND language = 'deu'",
+                         part)
+            add('media_part_settings', account_id=1, media_part_id=part, selected_audio_stream_id=german,
+                selected_subtitle_stream_id=subtitle)
+            add('media_part_settings', account_id=1, media_part_id=part_of('Episode 2')[0], selected_audio_stream_id=-1)
+            add('media_stream_settings', account_id=1, media_stream_id=subtitle, extra_data='{"ma:offset":"250"}')
+        with contextlib.closing(sqlite3.connect(self.mp._plex_blobs_path(path))) as blobs, blobs:
+            blobs.execute("INSERT INTO blobs (blob, linked_type, linked_id, created_at, blob_type)"
+                          " VALUES (?, 'media_stream', 9000, 1, 3)", (b'\x1f\x8bsubtitle',))
+        return path
+
+    @staticmethod
+    def _bundle(number: int) -> str:
+        digest = f'{number:040x}'
+        return f'Metadata/Movies/{digest[0]}/{digest[1:]}.bundle/Uploads/posters/0123abcd'
+
+    def _facts(self, path: str) -> dict[str, Any]:
+        """What the database at PATH holds, read by plain SQL, each film by its file's name."""
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute('ATTACH ? AS b', (self.mp._plex_blobs_path(path),))
+
+            def rows(query: str) -> list[tuple[Any, ...]]:
+                return db.execute(query).fetchall()
+            film = {number: os.path.basename(file) + (f' #{index}' if index > 0 else '') for number, file, index in rows(
+                'SELECT i.id, p.file, i."index" FROM metadata_items i JOIN media_items m ON m.metadata_item_id = i.id'
+                ' JOIN media_parts p ON p.media_item_id = m.id')}
+            by_guid = {guid: film.get(number, title) for number, guid, title in rows(
+                'SELECT id, guid, title FROM metadata_items')}
+            library = dict(rows('SELECT id, name FROM library_sections'))
+            device = dict(rows('SELECT id, name FROM devices'))
+            return {
+                'accounts': rows('SELECT id, name, default_audio_language FROM accounts ORDER BY id'),
+                'settings': {(account, by_guid.get(guid, guid)): row for account, guid, *row in rows(
+                    'SELECT account_id, guid, view_offset, coalesce(view_count, 0), last_viewed_at, rating, extra_data'
+                    ' FROM metadata_item_settings')},
+                'views': sorted((account, by_guid.get(guid, guid), when, by_guid.get(series, series) or '',
+                                 library.get(section), device.get(used) or '') for
+                                account, guid, when, series, section, used in rows(
+                    'SELECT account_id, guid, viewed_at, grandparent_guid, library_section_id, device_id'
+                    ' FROM metadata_item_views')),
+                'playlist': [film[number] for number, in rows(
+                    'SELECT e.metadata_item_id FROM play_queue_generators e JOIN metadata_items p ON p.id = e.playlist_id'
+                    " JOIN metadata_item_accounts a ON a.metadata_item_id = p.id AND a.account_id = 1"
+                    " WHERE p.title = 'Evening' AND p.metadata_type = 15 ORDER BY e.\"order\"")],
+                'playlist libraries': [library.get(int(json.loads(text)['pv:sectionIDs'])) for text, in rows(
+                    'SELECT extra_data FROM metadata_items WHERE metadata_type = 15')],
+                'collection': sorted((film[number], library[section], name) for number, section, name in rows(
+                    'SELECT g.metadata_item_id, c.library_section_id, c.title FROM metadata_items c'
+                    ' JOIN taggings g ON g.tag_id = c."index" WHERE c.metadata_type = 18')),
+                'labels': [(film[number], tag) for number, tag in rows(
+                    'SELECT g.metadata_item_id, t.tag FROM taggings g JOIN tags t ON t.id = g.tag_id'
+                    ' WHERE t.tag_type = 11')],
+                'edited': [(film[number], *row) for number, *row in rows(
+                    'SELECT id, title, title_sort, user_fields, user_thumb_url FROM metadata_items'
+                    ' WHERE user_fields IS NOT NULL OR user_thumb_url IS NOT NULL ORDER BY title')],
+                'streams chosen': sorted((film[number], audio, subtitle) for number, audio, subtitle in rows(
+                    'SELECT m.metadata_item_id, coalesce(a.language, s.selected_audio_stream_id), t.extra_data'
+                    ' FROM media_part_settings s'
+                    ' JOIN media_parts p ON p.id = s.media_part_id JOIN media_items m ON m.id = p.media_item_id'
+                    ' LEFT JOIN media_streams a ON a.id = s.selected_audio_stream_id'
+                    ' LEFT JOIN media_streams t ON t.id = s.selected_subtitle_stream_id')),
+                'subtitles': rows(
+                    'SELECT s.language, x.extra_data, b.blob, p.file FROM media_streams s JOIN b.blobs b ON'
+                    " b.linked_id = s.id AND b.linked_type = 'media_stream' JOIN media_stream_settings x ON"
+                    ' x.media_stream_id = s.id JOIN media_parts p ON p.id = s.media_part_id'),
+            }
+
+    # -- the runs
+
+    def _run(self, database: str, *what: Any, **config: Any) -> tuple[str, str, 'int | str | None']:
+        """Call the tool's function WHAT[0] on the configured DATABASE; its output, its
+        errors and its exit status.  The system's sqlite3 stands in for Plex's: these
+        databases have no text index."""
+        out, err = io.StringIO(), io.StringIO()
+        status: int | str | None = 0
+        settings: dict[str, Any] = {
+            'PLEX_DB_PATH': database, 'PLEX_SAVE_DIR': self.saved, 'OFFLINE': False, 'PLEX_DB_REMOTE_HOST': '',
+            '_plex_sqlite': mock.Mock(return_value=shutil.which('sqlite3')), '_write_resolve_log': mock.Mock(), **config}
+        with mock.patch.multiple(self.mp, **settings), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                what[0](*what[1:])
+            except SystemExit as ended:
+                status = ended.code
+        return out.getvalue(), err.getvalue(), status
+
+    def _save(self, database: str, **config: Any) -> tuple[str, str, 'int | str | None']:
+        return self._run(database, self.mp.cmd_plex_save, **config)
+
+    def _restore(self, database: str, dry_run: bool = False) -> tuple[str, str, 'int | str | None']:
+        """Into DATABASE as the copy it is: another one is the configured one."""
+        other = os.path.join(self.dir, 'configured.db')
+        with open(other, 'w'):
+            pass
+        return self._run(other, self.mp.cmd_plex_restore, database, dry_run)
+
+    def _files(self) -> dict[str, bytes]:
+        found: dict[str, bytes] = {}
+        for name in sorted(os.listdir(self.saved)):
+            with open(os.path.join(self.saved, name), 'rb') as f:
+                found[name] = f.read()
+        return found
+
+    def _lists(self, name: str) -> dict[str, Any]:
+        return json.loads(self._files()[name])
+
+    def _saved_and_new(self, guids: 'dict[str, str] | None' = None) -> str:
+        """The used library saved, and an empty one of other numbers to restore into."""
+        self.assertEqual(self._save(self._used())[1:], ('', 0))
+        return self._database('new', 500, guids)
+
+    # -- the tests
+
+    def test_a_restore_into_an_empty_library_brings_each_kind_back(self):
+        new = self._saved_and_new()
+        was, empty = self._facts(os.path.join(self.dir, 'old/Plug-in Support/Databases/com.plexapp.plugins.library.db')), \
+            self._facts(new)
+        self.assertEqual(empty['settings'], {}, 'the control: the new library knows nothing yet')
+        out, err, status = self._restore(new)
+        self.assertEqual((err, status), ('', 0), out)
+        now = self._facts(new)
+        self.assertEqual(was['settings'].pop((1, 'local://512'))[0], 42, 'the control: the film that left was begun')
+        for kind, held in was.items():
+            with self.subTest(kind=kind):
+                self.assertTrue(held, 'the control: the old library has some')
+                self.assertEqual(now[kind], held)
+        self.assertEqual(now['playlist'], ['S01E03.mkv #3', 'a.mkv', 'b.mkv', 'S01E03.mkv #3'])
+        with open(os.path.join(self.dir, 'new', self._bundle(510)), 'rb') as f:
+            self.assertEqual(f.read(), b'the poster')
+
+    def test_what_is_begun_comes_back_at_its_position_per_account(self):
+        new = self._saved_and_new()
+        self.assertEqual(self._restore(new)[2], 0)
+        now = self._facts(new)['settings']
+        self.assertEqual({key: row[0] for key, row in now.items() if row[0]}, {(1, 'a.mkv'): 60000, (1, 'c.mkv'): 300000})
+        self.assertEqual(now[7, 'a.mkv'][:3], [None, 2, 4000])
+        begun = self._lists(',plex.watched.json')['begun']
+        self.assertEqual([(e['account'], e.get('title'), e['position']) for e in begun], [
+            ('owner', 'Film A', '0:01:00 of 0:10:00 (10%)'), ('owner', 'Film C', '0:05:00 of 0:10:00 (50%)'),
+            ('owner', None, '0:00:00')])
+
+    def test_the_next_episode_of_a_series_per_account(self):
+        import sqlite3
+        used = self._used()
+
+        def following() -> list[tuple[str, str]]:
+            self.assertEqual(self._save(used)[1:], ('', 0))
+            return [(entry['account'], entry['title']) for entry in self._lists(',plex.watched.json')['next']]
+        self.assertEqual(following(), [('guest', 'Tagesschau S01E03 Episode 3'), ('owner', 'Tagesschau S01E02 Episode 2')])
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            db.execute("UPDATE metadata_item_settings SET view_offset = 5 WHERE account_id = 1 AND guid = 'plex://episode1'")
+        self.assertEqual(following()[1], ('owner', 'Tagesschau S01E01 Episode 1'), 'begun again: it is the one')
+
+    def test_a_guid_that_is_a_number_of_the_old_database_is_never_looked_up(self):
+        # there Film B is local://111 and the film that left is local://512; here others have these numbers
+        new = self._saved_and_new({'Film C': 'local://111', "It's a Film;": 'local://512'})
+        out, _, status = self._restore(new)
+        self.assertEqual(status, 0)
+        now = self._facts(new)['settings']
+        self.assertEqual(now[1, 'b.mkv'][3], 8.0)
+        self.assertEqual(now[1, 'c.mkv'][:4], [300000, 0, 4500, None], "Film C has Film B's rating")
+        self.assertNotIn((1, 'd.mkv'), now)
+        self.assertIn('begun: owner / local://512: is in no library here', out)
+
+    def test_a_film_plex_matched_anew_is_found_by_its_file(self):
+        import sqlite3
+        new = self._saved_and_new({'Film A': 'plex://another', 'Episode 1': 'plex://another-episode',
+                                   'Tagesschau': 'plex://another-series'})
+        with contextlib.closing(sqlite3.connect(new)) as db, db:
+            db.execute("UPDATE metadata_items SET title = 'Folge 1' WHERE title = 'Episode 1'")
+        out, _, status = self._restore(new)
+        self.assertEqual(status, 0)
+        now = self._facts(new)
+        self.assertEqual(now['settings'][1, 'a.mkv'][0], 60000)
+        self.assertEqual([(view[1], view[3]) for view in now['views']],
+                         [('S01E01-E02.mkv #1', 'Tagesschau')] * 2 + [('b.mkv', '')])
+        self.assertIn('matches: Movie Film A: was plex://filma, is plex://another', out)
+
+    def test_a_second_restore_changes_nothing(self):
+        import sqlite3
+        new = self._saved_and_new()
+        dry = self._restore(new, dry_run=True)[0]
+        self.assertRegex(dry, r'> dry run: \d+ changes to make, nothing written')
+        self.assertEqual(self._facts(new)['settings'], {}, '--dry-run wrote')
+        self.assertIn('BROUGHT BACK', self._restore(new)[0])
+        now = self._facts(new)
+        out, err, status = self._restore(new)
+        self.assertEqual((err, status), ('', 0))
+        self.assertIn('> nothing to do: all of it is there', out)
+        self.assertEqual(self._facts(new), now)
+        with contextlib.closing(sqlite3.connect(new)) as db, db:
+            db.execute('DELETE FROM metadata_item_views WHERE id = (SELECT min(id) FROM metadata_item_views'
+                       ' WHERE viewed_at = 4200)')
+        self.assertEqual(self._restore(new)[2], 0)
+        self.assertEqual(self._facts(new)['views'], now['views'], 'one of two views of the same second was gone')
+
+    def test_a_restore_keeps_what_is_newer_and_the_database_as_it_was(self):
+        import sqlite3
+        new = self._saved_and_new()
+        with contextlib.closing(sqlite3.connect(new)) as db, db:
+            db.execute('INSERT INTO metadata_item_settings (account_id, guid, view_offset, view_count, last_viewed_at)'
+                       " VALUES (1, 'plex://filma', 90000, 1, 9000)")
+        before = self._facts(new)
+        out, _, status = self._restore(new)
+        self.assertEqual(status, 0)
+        self.assertEqual(self._facts(new)['settings'][1, 'a.mkv'][:3], [90000, 1, 9000])
+        kept = [line.removeprefix('> kept as it was: ') for line in out.splitlines() if line.startswith('> kept as')]
+        self.assertEqual(len(kept), 2)
+        with contextlib.closing(sqlite3.connect(kept[0])) as db:
+            self.assertEqual(db.execute('SELECT guid, view_offset FROM metadata_item_settings').fetchall(),
+                             [('plex://filma', 90000)])
+        self.assertEqual(before['playlist'], [])
+
+    def test_an_empty_or_much_smaller_result_never_replaces_the_files(self):
+        import sqlite3
+        used = self._used()
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            db.executemany("INSERT INTO metadata_item_views (account_id, guid, viewed_at) VALUES (1, 'plex://filma', ?)",
+                           [(n,) for n in range(40)])
+        self.assertEqual(self._save(used)[1:], ('', 0))
+        good = self._files()
+        for name, statement, named in (
+                ('no playlist left', 'DELETE FROM metadata_items WHERE metadata_type = 15', 'playlists: 0, saved before: 1'),
+                ('views under half', 'DELETE FROM metadata_item_views WHERE viewed_at BETWEEN 0 AND 25',
+                 'views: 17, saved before: 43')):
+            with self.subTest(name):
+                worse = os.path.join(self.dir, name, 'com.plexapp.plugins.library.db')
+                shutil.copytree(os.path.dirname(used), os.path.dirname(worse))
+                with contextlib.closing(sqlite3.connect(worse)) as db, db:
+                    db.execute(statement)
+                _, err, status = self._save(worse)
+                self.assertEqual(status, 1)
+                self.assertIn('ERROR 00190', err)
+                self.assertIn(named, err)
+                self.assertEqual(self._files(), good)
+        self.assertEqual(self._save(self._database('fresh', 700))[2], 1)
+        self.assertEqual(self._files(), good)
+
+    def test_a_film_watched_to_its_end_is_no_loss(self):
+        import sqlite3
+        used = self._used()
+        self.assertEqual(self._save(used)[2], 0)
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            db.execute('UPDATE metadata_item_settings SET view_offset = NULL, view_count = 1')
+        self.assertEqual(self._save(used)[1:], ('', 0))
+        self.assertEqual(self._lists(',plex.watched.json')['counts']['begun'], 0)
+
+    def test_a_save_that_cannot_write_leaves_the_old_files(self):
+        import sqlite3
+        used = self._used()
+        self.assertEqual(self._save(used)[2], 0)
+        good = self._files()
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            db.execute('UPDATE metadata_item_settings SET view_offset = 70000 WHERE view_offset = 60000')
+        # what arrives over a line that breaks: nothing, half a file, one whole file
+        whole = 512 + -(-len(good[',plex.watched.json']) // 512) * 512
+        for size in (0, 700, whole):
+            with self.subTest(size=size):
+                cut = self.mp._PLEX_SAVE_WRITE_SH.replace('tar -xf -', f'head -c {size} | tar -xf -')
+                self.assertNotEqual(cut, self.mp._PLEX_SAVE_WRITE_SH)
+                _, err, status = self._save(used, _PLEX_SAVE_WRITE_SH=cut)
+                self.assertEqual(status, 1)
+                self.assertIn('ERROR 00191', err)
+                self.assertEqual(self._files(), good)
+
+    def test_a_folder_it_may_not_write_is_named(self):
+        """The script ends before it reads its 1 MB: my-plex went with it, without a word."""
+        used = self._used()
+        self.addCleanup(os.chmod, self.saved, 0o700)
+        os.chmod(self.saved, 0o500)
+        _, err, status = self._save(used, _plex_archive=mock.Mock(return_value=(bytes(1 << 20), [])))
+        self.assertEqual(status, 1)
+        self.assertIn('ERROR 00191', err)
+        self.assertIn('Permission denied', err)
+
+    def test_files_only_their_owner_reads(self):
+        self._save(self._used())
+        self.assertEqual({oct(os.stat(os.path.join(self.saved, name)).st_mode & 0o777) for name in self._files()}, {'0o600'})
+        self.assertEqual(sorted(self._files()), sorted(self.mp._PLEX_SAVE_NAMES))
+
+    def test_files_of_two_saves_are_not_restored(self):
+        new = self._saved_and_new()
+        name = os.path.join(self.saved, ',plex.lists.json')
+        with open(name) as f:
+            text = f.read()
+        for changed, code in ((re.sub(r'"saved": "[^"]*"', '"saved": "2020-01-01T00:00:00"', text), '00194'),
+                              (text[:-200], '00192'), (text.replace('"playlists": 1', '"playlists": 2'), '00192')):
+            with self.subTest(code):
+                with open(name, 'w') as f:
+                    f.write(changed)
+                _, err, status = self._restore(new)
+                self.assertEqual((status, err.split()[:2]), (1, ['ERROR', code]))
+        self.assertEqual(self._facts(new)['settings'], {})
+
+    def test_a_restore_refuses_while_plex_runs(self):
+        new = self._saved_and_new()
+        for rc, said in ((0, 'runs [pid 77]'), (3, 'may run: pgrep failed [exit 3]')):
+            with self.subTest(rc=rc):
+                done = subprocess.CompletedProcess(['pgrep'], rc, '77\n' if rc == 0 else '', '')
+                with mock.patch.object(self.mp.subprocess, 'run', return_value=done):
+                    _, err, status = self._run(new, self.mp.cmd_plex_restore, None)
+                self.assertEqual(status, 1)
+                self.assertIn('ERROR 00198', err)
+                self.assertIn(said, err)
+
+    def test_where_it_saves_without_a_folder_set(self):
+        import sqlite3
+        used = self._used()
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            for number in (1, 2):
+                db.execute('UPDATE section_locations SET root_path = ? WHERE library_section_id = ?',
+                           (f'{self.saved}/library{number}', 100 + number))
+        self.assertEqual(self._save(used, PLEX_SAVE_DIR='')[1:], ('', 0))
+        self.assertEqual(sorted(self._files()), sorted(self.mp._PLEX_SAVE_NAMES))
+        with contextlib.closing(sqlite3.connect(used)) as db, db:
+            db.execute("UPDATE section_locations SET root_path = '/elsewhere/library2' WHERE library_section_id = 102")
+        _, err, status = self._save(used, PLEX_SAVE_DIR='')
+        self.assertEqual(status, 1)
+        self.assertIn('ERROR 00186', err)
+        folders = ', '.join(sorted((self.saved, '/elsewhere')))
+        self.assertIn(' '.join(f'the libraries lie in 2 folders ({folders})'.split()), ' '.join(err.split()))
+
+    def test_sync_ends_with_the_save_also_when_a_phase_failed(self):
+        calls: list[str] = []
+
+        def failing(*_: object, **__: object) -> None:
+            calls.append('disk2plex')
+            sys.exit(3)
+
+        def save(dry_run: bool) -> None:
+            calls.append('save')
+        for offline, held in ((False, ['disk2plex', 'save']), (True, ['disk2plex'])):
+            with self.subTest(offline=offline):
+                calls.clear()
+                out, _, status = self._run('/some.db', self.mp._sync_with_plex, None, False, OFFLINE=offline,
+                                           cmd_disk2plex=failing, cmd_plex_save=save)
+                self.assertEqual((calls, status), (held, 3))
+                self.assertEqual('> not saved: offline mode' in out, offline)
+
+    def test_as_typed(self):
+        """--plex-save from a shell, with the words it refuses."""
+        conf = _fixture_library(self.dir)
+        with open(conf, 'a') as f:
+            f.write(f'PLEX_DB_PATH = {self._used()!r}\nPLEX_SAVE_DIR = {self.saved!r}\n')
+        for words, rc, said in ((['--plex-save', '--dry-run'], 0, 'WOULD SAVE ,plex.history.json: 3 views'),
+                                (['--plex-save', 'library1'], 1, 'ERROR 00276'),
+                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00276'),
+                                (['--offline', '--plex-save'], 1, 'ERROR 00277')):
+            with self.subTest(' '.join(words)):
+                done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True)
+                self.assertEqual((done.returncode, self._files()), (rc, {}), done.stderr)
+                self.assertIn(said, done.stdout + done.stderr)
+        done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '--plex-save'], capture_output=True, text=True)
+        self.assertEqual((done.returncode, 'ERROR' in done.stderr), (0, False), done.stderr)
+        self.assertEqual(sorted(self._files()), sorted(self.mp._PLEX_SAVE_NAMES))
+
+
 class TestSyncCommands(unittest.TestCase):
     """--plex2disk, --disk2plex and --sync as typed, on the fixture library
     with a DISK_PLEX_MAP that writes and reads WATCHED as [vu]."""
@@ -15225,7 +15798,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00255; Plex says unwatched, whoever wrote the marker."""
+        00272; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -15272,7 +15845,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00255; the movie is watched in Plex and has no marker."""
+        00272; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -19218,7 +19791,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
 
     def test_new_recordings_that_plex_lists_as_one_item_are_all_sorted_in_one_run(self):
         """Six recordings of six specials were one item in Plex: one moved, and the other five each printed 'stays for
-        the next run' and ERROR 00215, 'failed to move', so the nightly run ended with 1 every night."""
+        the next run' and ERROR 00232, 'failed to move', so the nightly run ended with 1 every night."""
         numbers = {'26.10.29': 746, '26.11.05': 747, '26.11.12': 748, '26.11.19': 749, '26.11.26': 750, '26.12.10': 751}
         names = {f'Show__Topic_{number}_{day}_20-15_ard_45_TVOON.mkv': (day, number) for day, number in numbers.items()}
         for state in (self.TWICE, self.HALF, self.NEVER):
@@ -19720,8 +20293,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00257'), (('--naming', 'library_fr', '--rename-list', path), '00235'),
-                           (('--naming', '--revert', '--rename-list', path), '00235')):
+        for argv, code in ((('--rename-list', path), '00274'), (('--naming', 'library_fr', '--rename-list', path), '00252'),
+                           (('--naming', '--revert', '--rename-list', path), '00252')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -21057,12 +21630,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00255."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00272."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00255', r.stderr)
+                self.assertNotIn('00272', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -21070,7 +21643,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00255', r.stderr)
+                    self.assertIn('ERROR 00272', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -21550,7 +22123,7 @@ class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
 
 class TestListLabel(unittest.TestCase):
     """--list-label LABEL: the main parser took LABEL as the item, so the command
-    reached its own parser without a value and every call was ERROR 00241."""
+    reached its own parser without a value and every call was ERROR 00258."""
 
     def _listed(self, *words: str) -> str:
         """What my-plex prints for these words, on the fixture library with labels."""
@@ -30680,7 +31253,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.mode('grow')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00196', errs)
+        self.assertIn('ERROR 00213', errs)
         self.assertEqual(open(other).read(), 'another film')
         self.assertEqual(os.path.getsize(src), 104 * 1024)
         self.assertEqual(self.cached_path('Episode:1'), src)
@@ -30953,7 +31526,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.put('Taken (2012)/taken.mkv', text='another film')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00196', errs)
+        self.assertIn('ERROR 00213', errs)
         self.assertEqual(open(os.path.join(folder, 'taken.mkv')).read(), 'another film')
         self.assertIn('.taken [reencode].reencode.DONE.mkv', os.listdir(folder))
 
@@ -30988,7 +31561,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00195', errs)
+        self.assertIn('ERROR 00212', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -32818,7 +33391,7 @@ _UNITTEST_SCOPES = {
                    TestMissingEpisodes, TestAssignEpisodes, TestGetEpisodeInfos, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
-                   TestEpisodesErr, TestEpisodesErrClassification,
+                   TestStdinOf, TestEpisodesErr, TestEpisodesErrClassification,
                    TestForceTsv, TestTsvScrapersE2E, TestTsvScrapersE2ESkip, TestFernsehserienSeasonless, TestFernsehserienGuide,
                    TestFernsehserienOtherSeries,
                    TestEpisodesListOutlivesAFailedRequest,
@@ -32862,6 +33435,7 @@ _UNITTEST_SCOPES = {
     'compound':           [TestCompoundFilter],
     'sort':               [TestSortToken],
     'sync':               [TestSyncDispatchAndDoubleMarkerFix, TestSyncCommands],
+    'plex-save':          [TestPlexSave],
     'naming':             [TestPlaceholders, TestNaming, TestRenameList],
     'v269':               [TestV269RetroactiveCoverage],
     'version':            [TestVersionAndStamp, TestVersionNamesItsRelease, TestRunViaSymlink],

@@ -12,7 +12,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **List libraries** (`--list`, `--libraries`) with supported/unsupported status
 - **List media** across all libraries with flexible filtering (by type, language, watch status, labels)
 - **Filter tokens** — intuitive shorthand: `watched:no rating>7 genre` (bare field names add display columns without filtering). `field!=value` lists every item `field:value` leaves out, one without a value included (a number field: only the items that have the number); `<` `<=` `>` `>=` compare numbers only and are refused on a text field such as `codec`
-- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00226) instead of being ignored.
+- **Title search** — bare words search movies/series by title AND filepath: `my-plex tagesschau` (episode title search with `ep:word`). Free text is normalized via `CLI_TEXT_NORMALIZE_REGEX` (default: collapse non-alphanumerics to spaces) on both sides, so `emily.in.paris` matches "Emily in Paris" and `who's-that-girl` matches "Who's That Girl". When the search resolves to a single Series (every hit traces to one series, no stray rows), my-plex renders the multi-line detail view — identical to `my-plex Series:NNN`. Use `-V` to keep the table view. A bare word beside `--info` or `--run-tests`, which exit before any list filter is read, is refused by name (err 00243) instead of being ignored.
 - **Column hiding** — `-field` removes columns: `my-plex lib1 -file` hides FILEPATH
 - **A filter hides its own column** — `genre:comedy`, `rating>7` (any filter token) filter and hide the column they filter on, whose every cell would repeat the filter; `FILTER_HIDES_COLUMN = False` in `~/.my-plex.conf` shows it instead. `+field:value` always filters AND shows the column (`my-plex lib1 +genre:comedy`), `-field:value` always filters AND hides it, and a bare field (`genre`) still adds the column. DEFAULT_SCOPE's tokens hide nothing
 - **Sort** — `sort:<field>` orders the listing by that field and shows its column: `my-plex type:movie genre:romance genre:comedy unwatched sort:rating` lists by RATING, highest first. A number sorts highest first, text A-Z; `sort:<field>+` sorts lowest first (A-Z) and `sort:<field>-` highest first (Z-A). Rows without the value come last. Without `sort:`, a filter sets the order (`bitrate>` highest bitrate, `unwatched` highest rating, `year>` newest); with no filter, rows are ordered by filepath. `my-plex --help scope` lists the sortable fields.
@@ -139,7 +139,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Bidirectional sync** between Plex metadata and filesystem markers
   - `--plex2disk` — sync Plex metadata → disk (add `[marker]` tags to filenames/directories). A non-dry run that renamed something triggers a Plex scan of each affected library and refreshes the cache; a library whose scan cannot be triggered is owed one, as with `--sort-new` (the same WARNING and `~/.my-plex/owed-scans`; the next non-dry `--sort-new` triggers it). `--force` makes Plex decide: a marker Plex has no value for is removed, one you wrote yourself too
   - `--disk2plex` — sync disk markers → Plex (push the watched status back; the cache is set with it). A marked season or series folder is pushed as its episodes: those Plex has not watched yet get the folder's date, those it has keep their own. The nearest marker decides: an episode's own file name before its season's folder, that one before its series'. A dated watched marker (`[vu@YYYY-MM-DD]`) writes its date into the Plex database, so with one pending and `PLEX_DB_PATH` empty the run stops after the plan, before Plex is changed. `--force` makes the disk decide: a movie or episode watched in Plex, with no marker where `--plex2disk` would write one, is marked unwatched
-  - `--plex-disk-sync` / `--sync` — bidirectional: disk→plex first, then plex→disk
+  - `--plex-disk-sync` / `--sync` — bidirectional: disk→plex first, then plex→disk; it ends by saving what only Plex's database knows, though one of the two failed; see [Saving](#saving-what-only-plexs-database-knows---plex-save---plex-restore)
   - **Invariant (v2.69):** sync touches FILENAMES / PATHNAMES only — never the bytes of your media files. Container audio-track tags, codecs, container format are explicitly OUT of scope. For file mutation, use the explicit commands: `--no-audio-language --resolve` (rewrites container audio-track tags via mp4box / mkvpropedit), `--remux` (repackage container, no re-encode), `--reencode` (re-encode streams).
   - `--remux` — stream-copy outdated-container files (e.g. `.avi`) to `.mkv`, attaching the resolved audio language as track metadata. Default: PREVIEW only; `--yes` commits. Combine with `--no-audio-language` to bulk-fix files where Plex has no audio language yet (e.g. German DVR recordings with `[TVOON]` filename hints).
   - **`layout:` scope token** (v1.20) — orthogonal to `type:`. Where `type:` filters by what Plex catalogued an item as, `layout:` filters by what the FILESYSTEM thinks each top-level library entry looks like (its on-disk shape). Surfaces mis-classification: `layout:movie`, `layout:series`, `layout:season`, `layout:episode`. First call builds an in-memory classification index via ONE bulk `find -maxdepth 2` per library; subsequent lookups O(1). Use with `--mv-to` to relocate mis-shaped content: e.g. `my-plex --mv-to lib6 lib2 layout:series` moves series-shaped folders out of a Movie library. When `layout:` returns 0 items, the folder isn't in Plex's index at all — use `--unrecognized` for that case.
@@ -177,6 +177,7 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Watch status** (`--set-watched`, `--set-unwatched`, `--set-view-offset`) — mark a movie or an episode; a season or series is marked as its episodes, and those already watched keep their date
 - **Look first** (`--try`) — `--rm`, `--del`, `--refresh`, `--set-watched`, `--set-unwatched`, `--set-view-offset`, `--set-user-rating` and `--clear-user-rating` of an item, and what changes a collection or playlist, say what they would do: nothing is trashed, Plex is told nothing, the cache stays as it is
 - **Playlist management** — create, modify, delete playlists
+- **Saving what only Plex's database knows** (`--plex-save`, `--plex-restore`) — where each account stands, playlists, collections, ratings, edits, in a few files beside the media, and back into a new database; see [Saving](#saving-what-only-plexs-database-knows---plex-save---plex-restore)
 - **Installing** (`--install`, as root) — the firewall rules my-plex needs and the ssh Host entry it connects through, and on the Plex server the nightly re-encode LaunchDaemon; see [Installing](#installing---install-as-root)
 - **Re-encoding** (`--reencode --resolve`) — encode what is labelled `[reencode]`, checked before it replaces the original, in a nightly window; see [Re-encoding](#re-encoding-what-is-labelled---reencode---resolve)
 - **Intro and credits detection** (`--intro-credits-detection [WHEN]`) — show when Plex looks for the intro and the credits of new videos, or set both: `scheduled` leaves it to Plex's nightly maintenance, where `asap` also starts one at once for every new or renamed file
@@ -326,6 +327,67 @@ CPU budget -- <why>`; `MY_LOAD` empty, or not found, writes the job without
 the flag, and `--install` says so. The plist names its owner in a comment after the DOCTYPE
 (`<!-- installed by my-plex install (root) on <host>, <time>: generated, build <id> -->`), so a deployment tool that reports
 jobs nobody installed knows it is my-plex's.
+
+### Saving what only Plex's database knows (`--plex-save`, `--plex-restore`)
+
+If Plex's database breaks, the films are still there; where you stand in
+them, the playlists and the collections are not. `my-plex --plex-save`, and
+every `--sync` at its end, writes them into `PLEX_SAVE_DIR` on the Plex
+server, by default the folder that holds every library's folders:
+
+| File | Holds |
+|------|-------|
+| `,plex.watched.json` | per account: what is begun, with its position (time and percent) and when it was last watched; the episode each series is at; what is watched, how often, and its rating |
+| `,plex.history.json` | every single view: who, what, when, on which device |
+| `,plex.lists.json` | playlists in their order; collections, their members and labels |
+| `,plex.libraries.json` | the libraries with their folders and settings, the accounts, the devices |
+| `,plex.items.json` | what was changed by hand (titles, sort titles, posters, labels, matches, ...), the streams chosen, and every item's guid, files and date added |
+| `,plex.images.zip` | the images uploaded, the subtitles downloaded |
+
+- Every entry names its film, episode or track by its file's path and by
+  Plex's guid; Plex's own numbers differ in a new database.
+- The files are replaced all together or not at all. A save that holds much
+  less than the files do replaces nothing: ERROR 00190 names what went
+  missing. When that is right, `trash` the six files and save again.
+- They tell who watched what, so only their owner can read them (mode 0600).
+- What is watched stands in the file names too (`--plex2disk`'s markers);
+  they hold the day, these files the account, the time and the count.
+
+**Restoring**, on the Plex server:
+
+1. Make the libraries in Plex, with their old names and folders, and let Plex
+   scan them.
+2. Quit Plex Media Server; `--plex-restore` refuses while it runs.
+3. `my-plex --plex-restore --dry-run`, then without `--dry-run`. It copies the
+   database first and names the copy.
+4. Start Plex Media Server, then `my-plex --update-cache`.
+
+`--plex-restore DATABASE` writes into that file instead, a copy to try it on.
+What the database has already stays, the newer position too, so a second run
+changes nothing. An item is found by its file first, then by its guid. Of
+what finds no item the first ten are printed and all are in the log it names.
+
+**Tried** on 2026-12-30 with a copy of a real database, emptied of all this and
+its items renumbered: 225 of 246 begun films and episodes came back with their
+positions, 5600 of 5644 watched ones, 8208 of 8247 views, all 4 playlists in
+their order, 102 collections, 780 edited items, 43 images and 124 subtitles.
+The rest belonged to items the old library no longer held. Not tried: a
+server started on the restored database.
+
+**Not brought back:**
+
+- a match changed by hand: listed, to be made again with Plex's Fix Match
+- libraries: only you can make them (step 1); the file holds their settings
+- the rule of a smart playlist or a smart collection: make it again in Plex
+- genres, actors and the like edited by hand, and a poster picked from those
+  Plex offers
+- anything of an item without a guid of its own (a home video, an unmatched
+  film) whose file is gone or renamed
+
+**Not saved:** the server's own preferences (Plex keeps them outside its
+database), its statistics, activity log and play queues, and what it works
+out from the files again: intro and credits markers, voice activity,
+thumbnails.
 
 ### Remote Operation
 - **SSH-transparent** — reads and writes episode data on the Plex server via SSH
@@ -731,6 +793,13 @@ my-plex --plex2disk --dry-run
 
 # Sync disk markers back to Plex
 my-plex --disk2plex --dry-run
+
+# Both, then save what only Plex's database knows -- and that alone
+my-plex --sync --dry-run
+my-plex --plex-save
+
+# On the Plex server, Plex stopped: bring it into a new database (preview)
+my-plex --plex-restore --dry-run
 ```
 
 ## Configuration
@@ -823,6 +892,10 @@ MAIL_CMD = 'my-mail'
 # one that reads only the cache never asks.  The value is an example -- a
 # macOS server's standard path, for a server run by plexuser
 PLEX_DB_PATH = '/Users/plexuser/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db'
+
+# Optional, site config: the folder on the Plex server --plex-save writes
+# into.  Default: the folder that holds every library's folders
+PLEX_SAVE_DIR = '/server/path'
 
 # Optional: Alternative mount points (for local file access)
 ALTERNATIVE_ROOTPATHS = [('/server/path/', '/local/mount/')]
@@ -1015,6 +1088,15 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
   to any of them.
 
 ## Learned
+
+### 2026-12-30 00:20  #FROM:the Plex database (a copy of 2026-12-27; Plex Media Server v1.43.6.11212-fa660d0cd)
+
+- Only Plex's own `Plex SQLite` can write `metadata_items`: its collation and full-text triggers are not in the system's `sqlite3`.
+- `metadata_items.hash` is the SHA-1 of the guid, and names the bundle on disk: `Metadata/<TYPE>/<hash[0]>/<hash[1:]>.bundle`. An uploaded image lies in its `Uploads/`, a season's and an episode's in the bundle of the series.
+- `local://<N>` and `tv.plex.agents.none://<N>` hold the database's own number: in a new database the same guid is another item.
+- What is watched hangs on the guid (`metadata_item_settings`, `metadata_item_views`), so it outlives the item: 21 begun and 44 watched ones had no item any more.
+- A collection's members are `taggings` of a tag whose number is the collection's `index`. A playlist names the libraries it draws on by number (`pv:sectionIDs`).
+- Downloaded subtitles are in the second database, `com.plexapp.plugins.library.blobs.db` (`blob_type` 3). Some text in the first is no valid UTF-8.
 
 ### 2026-12-29 10:57  #FROM:the codec names in the Plex library, as `--update-cache` read them
 
