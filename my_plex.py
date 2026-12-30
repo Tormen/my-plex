@@ -52362,8 +52362,9 @@ def main():
     while _i < len(sys.argv):
         arg = sys.argv[_i]
         # Skip arguments that follow --help/-H (they are the help topic, not filter tokens)
+        # and the value of --source: 'tmdb' and 'tvdb' are names of columns too.
         _prev_arg = sys.argv[_i - 1] if _i > 1 else ''
-        if _prev_arg in ('--help', '-H'):
+        if _prev_arg in ('--help', '-H', '--source'):
             _new_argv.append(arg)
             _i += 1
             continue

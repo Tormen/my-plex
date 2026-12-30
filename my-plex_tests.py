@@ -7582,6 +7582,29 @@ class TestMissingOffline(unittest.TestCase):
             self.assertEqual(self._state(), before)
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
+    def test_the_source_may_be_named_like_a_column(self):
+        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00269,
+        argument --source: expected one argument: tmdb and tvdb are columns to
+        show too, and were taken out of the command line as such."""
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            cache_file = os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'rb') as f:
+                cache = pickle.load(f)
+            cache['obj_by_id']['Series:10']['file'] = self.dir
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            self._list_on_disk('tmdb', 0)
+            env = dict(_fake_ssh_env(), http_proxy='http://127.0.0.1:9', https_proxy='http://127.0.0.1:9')
+            for source in ('tmdb', 'tvdb', self.SOURCE):
+                with self.subTest(source):
+                    r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', '--missing', 'Une Serie',
+                                        '--source', source],
+                                       capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertRegex(r.stdout, rf'>> Source: +{re.escape(source)}')
+                    self.assertIn('Teil 3', r.stdout)
+
     def test_a_title_and_a_filter_are_one_scope(self):
         """`my-plex --missing 'A Series' 'year>1990'` ended in ERROR 00167: the
         title gave the series alone, the filter its episodes, and no item was
