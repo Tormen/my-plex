@@ -28,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import datetime as _dt
 import errno
 import time
@@ -6981,6 +6982,20 @@ class TestAssignEpisodes(unittest.TestCase):
             self.assertIn(f"line {text.count(chr(10)) + 1} on stdin", said.getvalue())
 
 
+def _server_is_here(home: str, before_each: str = ':') -> dict[str, str]:
+    """An environment in which a shell here does what is meant for the
+    server, its home the folder HOME, after BEFORE_EACH has seen it as $command."""
+    ssh = os.path.join(home, 'bin', 'ssh')
+    os.makedirs(os.path.dirname(ssh))
+    with open(ssh, 'w') as f:
+        f.write(f'#!/bin/dash\nfor command; do :; done\n{before_each}\n'
+                f'HOME={shlex.quote(home)} exec /bin/sh -c "$command"\n')
+    os.chmod(ssh, 0o755)
+    env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
+    env[_main_module().TEST_HOME_ENV] = home
+    return env
+
+
 class TestGetEpisodeInfos(unittest.TestCase):
     """`my-plex --get-episode-infos SERIES`, as another program runs it."""
 
@@ -7089,7 +7104,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'2017-01-23 -> S18E41: {waiting}', r.stdout)
         r = sort('emission grosse', '--sort-new')
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called 'emission grosse'", r.stderr)
+        self.assertIn("no series is called 'emission grosse', and no folder of a library of series is there", r.stderr)
 
     def test_sort_new_of_one_word_is_that_series_alone(self):
         """The real case: my-plex Charité --sort-new --dry-run sorted the files of
@@ -7118,22 +7133,11 @@ class TestGetEpisodeInfos(unittest.TestCase):
             with self.subTest(command):
                 rc, said = sort(*command)
                 self.assertEqual(rc, 1, said)
-                self.assertIn("ERROR 00168 [1]: --sort-new: no series of the library is called '"
-                              f"{[word for word in command if word[0] != '-'][0]}'", said)
+                name = [word for word in command if word[0] != '-'][0]
+                known_as_no_title = name != 'grosse' or '--redo' in command
+                self.assertIn(f"ERROR 00168 [1]: --sort-new: no series of the library is called '{name}'"
+                              if known_as_no_title else f"no series is called '{name}', and no folder", said)
                 self.assertNotIn(waiting, said)
-
-    def _server_is_here(self, before_each: str = ':') -> dict[str, str]:
-        """An environment in which a shell here does what is meant for the
-        server, its home the test's folder, after BEFORE_EACH has seen it as $command."""
-        ssh = os.path.join(self.dir, 'bin', 'ssh')
-        os.makedirs(os.path.dirname(ssh))
-        with open(ssh, 'w') as f:
-            f.write(f'#!/bin/dash\nfor command; do :; done\n{before_each}\n'
-                    f'HOME={shlex.quote(self.dir)} exec /bin/sh -c "$command"\n')
-        os.chmod(ssh, 0o755)
-        env = dict(os.environ, PATH=os.path.dirname(ssh) + os.pathsep + os.environ.get('PATH', ''))
-        env[_main_module().TEST_HOME_ENV] = self.dir
-        return env
 
     def _sort_new_films(self, *names: str) -> 'subprocess.CompletedProcess[str]':
         """--sort-new of a folder ,new with these films, whose content is their name"""
@@ -7144,7 +7148,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         shutil.copy(self.conf, conf)
         with open(conf, 'a') as f:
             f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = ['.', ',new']\n")
-        env = self._server_is_here()
+        env = _server_is_here(self.dir)
         return subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', conf, 'Series:10', '--sort-new'],
                               capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
 
@@ -7237,7 +7241,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         """Each has one film whose day the list does not have, and both looked
         for the next free number before either had moved its film: both films
         became S26E552.  The second waits now, and says so."""
-        env = self._server_is_here('case $command in "mkdir -p "*s26*) sleep 1.5 ;; esac')
+        env = _server_is_here(self.dir, 'case $command in "mkdir -p "*s26*) sleep 1.5 ;; esac')
         runs: list[subprocess.Popen[str]] = []
         for folder, name in ((',new', 'serie_20.01.27_20-15_ard_90.mkv'), ('s0x', 'serie_20.02.03_20-15_ard_90.mkv')):
             os.makedirs(os.path.join(self.series, folder))
@@ -7261,7 +7265,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00261, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00267, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -7271,14 +7275,14 @@ class TestGetEpisodeInfos(unittest.TestCase):
             f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = [',new']\n")
         os.chmod(season, 0o555)
         self.addCleanup(os.chmod, season, 0o755)
-        env = self._server_is_here()
+        env = _server_is_here(self.dir)
         for command in (['--sort-new'], ['--unsorted', '--fix']):
             with self.subTest(command):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, 'emission groesse', *command],
                                    capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
-                self.assertRegex(r.stderr, rf'ERROR 00235 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+                self.assertRegex(r.stderr, rf'ERROR 00241 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
         self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
         with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
             self.assertEqual(f.read(), 'library_fr\n')
@@ -7334,7 +7338,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00283', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00289', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -7350,6 +7354,212 @@ class TestGetEpisodeInfos(unittest.TestCase):
         fails('00172')
         self._in_cache(file=os.path.join(self.dir, 'not mounted'))
         fails('00171')
+
+
+class TestSortNewCreatesASeries(unittest.TestCase):
+    """my-plex '<title>' --sort-new, for a show without a folder: a show that was
+    broadcast once, recorded from a disc, could not be sorted before."""
+
+    TITLE = '40 Jahre Tagesschau - Das große Jubiläumsquiz'
+    FILM = 'S01E01 - Quiz Night.mkv'
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix='my-plex-new-series-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.root = os.path.join(self.dir, 'series fr')
+        self.folder = os.path.join(self.root, self.TITLE)
+        os.makedirs(os.path.join(self.root, 'Une Serie'))
+        self.conf = _fixture_library(self.dir)
+        with open(self.conf, 'a') as f:
+            f.write("PLEX_DB_REMOTE_HOST = ''\nSORT_NEW_SCAN_LOCATIONS = ['.', ',new']\n")
+        self._libraries(library_fr=[self.root])
+        self.env = _server_is_here(self.dir)
+
+    def _libraries(self, **folders: list[str]) -> None:
+        """The libraries of series with their folders, as Plex told them"""
+        path = os.path.join(self.dir, 'cache.pkl')
+        with open(path, 'rb') as f:
+            cache = pickle.load(f)
+        for library in folders:
+            cache['obj_by_library'].setdefault(library, {'Series': []})
+        cache['library_stats']['locations'] = folders
+        with open(path, 'wb') as f:
+            pickle.dump(cache, f)
+
+    def _config(self, line: str) -> None:
+        with open(self.conf, 'a') as f:
+            f.write(line + '\n')
+
+    def _command(self, *command: str) -> list[str]:
+        return [sys.executable, MAIN_SCRIPT, '-O', '--config', self.conf, *command]
+
+    def _run(self, *command: str) -> tuple[int, str]:
+        """The command as another program starts it, with nobody at a terminal"""
+        r = subprocess.run(self._command(*command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=E2E_TIMEOUT, env=self.env, cwd=self.dir)
+        return r.returncode, r.stdout + r.stderr
+
+    def _at_a_terminal(self, keys: str, *command: str) -> tuple[int, str]:
+        """The command as at a terminal, where KEYS are typed: its input tells
+        my-plex that it is one, and my_term, which reads the keys, that it is
+        none, as a sandbox refuses a real one.  \\x03 is typed at the question."""
+        driver = ('import runpy, sys\n'
+                  'sys.stdin.isatty = lambda: sys._getframe(1).f_globals["__name__"] != "my_term"\n'
+                  'sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name="__main__")\n')
+        said = b''
+        with subprocess.Popen([sys.executable, '-c', driver, *self._command(*command)[1:]], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.env, cwd=self.dir) as run:
+            assert run.stdin and run.stdout
+            overdue = threading.Timer(E2E_TIMEOUT, run.kill)
+            overdue.start()
+            if keys != '\x03':
+                run.stdin.write(f'{keys}\n'.encode() if keys else b'')
+                run.stdin.close()
+            while read := os.read(run.stdout.fileno(), 65536):
+                said += read
+                if keys == '\x03' and b'Create its folder' in said:
+                    run.send_signal(signal.SIGINT)
+                    keys = ''
+            overdue.cancel()
+        return run.returncode, said.decode()
+
+    def _shows(self) -> list[str]:
+        return sorted(os.listdir(self.root))
+
+    def _film_waits(self) -> None:
+        os.makedirs(os.path.join(self.folder, ',new'))
+        with open(os.path.join(self.folder, ',new', self.FILM), 'w') as f:
+            f.write('video')
+
+    def test_asked_once_yes_gives_folder_season_and_episode(self):
+        rc, said = self._at_a_terminal('y', self.TITLE, '--sort-new')
+        self.assertEqual((rc, self._shows()), (0, [self.TITLE, 'Une Serie']), said)
+        self.assertEqual(said.count('Create its folder'), 1, said)
+        for shown in (f"No series is called '{self.TITLE}'", 'library_fr', self.folder):
+            self.assertIn(shown, said)
+        self._film_waits()
+        rc, said = self._at_a_terminal('', self.TITLE, '--sort-new')
+        self.assertEqual(rc, 0, said)
+        self.assertNotIn('Create its folder', said)
+        self.assertEqual(os.listdir(os.path.join(self.folder, 's01')), [self.FILM])
+        self.assertEqual(self._shows(), [self.TITLE, 'Une Serie'])
+
+    def test_no_enter_and_ctrl_c_create_nothing(self):
+        for keys, ends in (('n', 1), ('\r', 1), ('', 1), ('\x03', 130)):
+            with self.subTest(keys):
+                rc, said = self._at_a_terminal(keys, self.TITLE, '--sort-new')
+                self.assertEqual((rc, self._shows()), (ends, ['Une Serie']), said)
+                self.assertIn('ot created', said)
+                self.assertNotIn('Traceback', said)
+
+    def test_the_options_answer(self):
+        rc, said = self._run(self.TITLE, '--sort-new', '--no')
+        self.assertEqual((rc, self._shows()), (1, ['Une Serie']), said)
+        self.assertIn(self.TITLE, said)
+        self.assertIn('Not created (--no).', said)
+        rc, said = self._run(self.TITLE, '--sort-new', '--yes', '--dry-run')
+        self.assertEqual((rc, self._shows()), (0, ['Une Serie']), said)
+        self.assertIn(f'[dry-run] would create its folder: {self.folder}', said)
+        rc, said = self._run(self.TITLE, '--sort-new', '--yes')
+        self.assertEqual((rc, self._shows()), (0, [self.TITLE, 'Une Serie']), said)
+        self.assertIn(f'Created: {self.folder}', said)
+
+    def test_a_dry_run_at_a_terminal_asks_nothing(self):
+        rc, said = self._at_a_terminal('', self.TITLE, '--sort-new', '--dry-run')
+        self.assertEqual((rc, self._shows()), (0, ['Une Serie']), said)
+        self.assertNotIn('Create its folder', said)
+
+    def test_without_an_answer_each_series_is_named_and_none_created(self):
+        titles = [self.TITLE, 'Das Jahresendquiz']
+        for title in titles:
+            rc, said = self._run(title, '--sort-new')
+            self.assertEqual((rc, self._shows()), (1, ['Une Serie']), said)
+            self.assertIn(f"--sort-new: '{title}' not created", said)
+            self.assertIn(f'--yes creates {os.path.join(self.root, title)}', said)
+
+    def test_a_name_that_is_no_title_creates_nothing(self):
+        for command in (('year:2001',), ('Series:999',), ('a/b',), ('...',), (self.TITLE, '--redo')):
+            with self.subTest(command):
+                rc, said = self._run(command[0], '--sort-new', '--yes', *command[1:])
+                self.assertNotEqual(rc, 0, said)
+                self.assertEqual(self._shows(), ['Une Serie'], said)
+
+    def test_a_similar_series_is_named(self):
+        """'Une Sérrie' is a misspelling, not a second show."""
+        rc, said = self._run('Une Serrie', '--sort-new', '--dry-run')
+        self.assertEqual((rc, self._shows()), (0, ['Une Serie']), said)
+        self.assertIn('Similar: Series:10: [library_fr] Une Serie', said)
+        self.assertNotIn('Similar:', self._run(self.TITLE, '--sort-new', '--dry-run')[1])
+
+    def test_with_several_libraries_the_question_or_the_config_says_which(self):
+        other = os.path.join(self.dir, 'series es')
+        os.makedirs(other)
+        self._libraries(library_fr=[self.root], library_es=[other])
+        rc, said = self._run(self.TITLE, '--sort-new', '--yes')
+        self.assertEqual((rc, self._shows(), os.listdir(other)), (1, ['Une Serie'], []), said)
+        self.assertIn('LIBRARY_FOR_NEW_SERIES', said)
+        rc, said = self._at_a_terminal('2', self.TITLE, '--sort-new')
+        self.assertEqual((rc, self._shows(), os.listdir(other)), (0, ['Une Serie'], [self.TITLE]), said)
+        self._config("LIBRARY_FOR_NEW_SERIES = 'library1'")
+        rc, said = self._run('Das Jahresendquiz', '--sort-new', '--yes')
+        self.assertEqual((rc, self._shows()), (1, ['Une Serie']), said)
+        self.assertIn("'library1', which is no library of series", said)
+        self._config("LIBRARY_FOR_NEW_SERIES = 'library_fr'")
+        rc, said = self._run('Das Jahresendquiz', '--sort-new', '--yes')
+        self.assertEqual((rc, self._shows()), (0, ['Das Jahresendquiz', 'Une Serie']), said)
+
+    def test_a_disk_that_is_away_gets_no_folder(self):
+        """mkdir -p made the mount point's folder on the system disk."""
+        self._libraries(library_fr=[os.path.join(self.dir, 'not mounted')])
+        rc, said = self._run(self.TITLE, '--sort-new', '--yes')
+        self.assertEqual((rc, os.path.exists(os.path.join(self.dir, 'not mounted'))), (1, False), said)
+        self.assertIn('Is its disk mounted?', said)
+
+    def test_a_title_no_folder_can_carry_is_found_again(self):
+        title = 'Quiz: Das Finale'
+        rc, said = self._run(title, '--sort-new', '--yes')
+        self.assertEqual((rc, len(self._shows())), (0, 2), said)
+        rc, said = self._run(title, '--sort-new')
+        self.assertEqual((rc, len(self._shows())), (0, 2), said)
+
+    def test_a_series_no_source_lists_is_numbered_from_one(self):
+        """SxxExx in the six one-off shows: no list exists, so nothing could give a number."""
+        mp = _main_module()
+
+        def ask(text: str, held: 'Iterable[str]' = (), no_source: bool = True) -> list[str]:
+            files = [mp.HeldFile(f'/lib/{name}.mkv', tuple(mp._parse_episode_span(name).numbers()), '', '') for name in held]
+            answers = mp.assign_episodes([], files, mp._parse_episode_requests(text), no_source).answers
+            return [' '.join((answer.state, ','.join(map(str, answer.spans)))).strip() for answer in answers]
+        undated = 'a\t-\t-\t-\t-\nb\t-\t-\t-\t-\n'
+        self.assertEqual(ask(undated), ['next S01E01', 'next S01E02'])
+        self.assertEqual(ask(undated, ['S01E01', 'S00E04']), ['next S01E02', 'next S01E03'])
+        self.assertEqual(ask(undated, ['S26E01']), ['unavailable'] * 2)
+        self.assertEqual(ask(undated, no_source=False), ['unavailable'] * 2)
+        self.assertEqual(ask('a\t2017-01-23\t-\t-\t-\n'), ['unavailable'])
+
+    def test_a_request_that_failed_gives_no_number(self):
+        """Only sources that answered can say that no list exists."""
+        from unittest import mock
+        mp = _main_module()
+        for metadata, offline, number in ((None, False, True), ({'_request_failed': '1'}, False, False), (None, True, False)):
+            with self.subTest(metadata=metadata, offline=offline):
+                said = io.StringIO()
+                shutil.rmtree(self.folder, True)
+                os.makedirs(os.path.join(self.folder, ',new'))
+                with open(os.path.join(self.folder, ',new', 'SxxExx - Quiz Night.mkv'), 'w') as f:
+                    f.write('video')
+                series = mp._series_of_folder(self.root, self.TITLE, 'library_fr')
+                with mock.patch.multiple(
+                        mp, _load_sort_new_episodes=mock.Mock(return_value=(metadata, None)), OFFLINE=offline,
+                        _sort_new_movies=mock.Mock(return_value=(0, 0, 0)), _owe_scan=mock.Mock(),
+                        _trigger_plex_scan_and_refresh_cache=mock.Mock(), get_all_series_in_series_libraries=mock.Mock(return_value=[]),
+                        _series_that_fit=mock.Mock(return_value=[series]), PLEX_DB_REMOTE_HOST='',
+                        SORT_NEW_SCAN_LOCATIONS=['.', ',new'], _SORT_NEW_LOCATIONS_COMPILED=None), \
+                        mock.patch.dict(os.environ, self.env), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    failed = mp._sort_new(mock.MagicMock(redo=False, yes=True, force=False), False, self.TITLE)
+                sorted_to = os.path.join(self.folder, 's01', 'S01E01 - Quiz Night.mkv')
+                self.assertEqual((failed, os.path.exists(sorted_to)), (0 if number else 1, number), said.getvalue())
 
 
 class TestMissingOffline(unittest.TestCase):
@@ -7583,7 +7793,7 @@ class TestMissingOffline(unittest.TestCase):
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
     def test_the_source_may_be_named_like_a_column(self):
-        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00272,
+        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00278,
         argument --source: expected one argument: tmdb and tvdb are columns to
         show too, and were taken out of the command line as such."""
         with tempfile.TemporaryDirectory() as d:
@@ -15982,9 +16192,9 @@ class TestPlexSave(unittest.TestCase):
         with open(conf, 'a') as f:
             f.write(f'PLEX_DB_PATH = {self._used()!r}\nPLEX_SAVE_DIR = {self.saved!r}\n')
         for words, rc, said in ((['--plex-save', '--dry-run'], 0, 'WOULD SAVE ,plex.history.json: 3 views'),
-                                (['--plex-save', 'library1'], 1, 'ERROR 00279'),
-                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00279'),
-                                (['--offline', '--plex-save'], 1, 'ERROR 00280')):
+                                (['--plex-save', 'library1'], 1, 'ERROR 00285'),
+                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00285'),
+                                (['--offline', '--plex-save'], 1, 'ERROR 00286')):
             with self.subTest(' '.join(words)):
                 done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True)
                 self.assertEqual((done.returncode, self._files()), (rc, {}), done.stderr)
@@ -16057,7 +16267,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00275; Plex says unwatched, whoever wrote the marker."""
+        00281; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -16104,7 +16314,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00275; the movie is watched in Plex and has no marker."""
+        00281; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -20050,7 +20260,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
 
     def test_new_recordings_that_plex_lists_as_one_item_are_all_sorted_in_one_run(self):
         """Six recordings of six specials were one item in Plex: one moved, and the other five each printed 'stays for
-        the next run' and ERROR 00235, 'failed to move', so the nightly run ended with 1 every night."""
+        the next run' and ERROR 00241, 'failed to move', so the nightly run ended with 1 every night."""
         numbers = {'26.10.29': 746, '26.11.05': 747, '26.11.12': 748, '26.11.19': 749, '26.11.26': 750, '26.12.10': 751}
         names = {f'Show__Topic_{number}_{day}_20-15_ard_45_TVOON.mkv': (day, number) for day, number in numbers.items()}
         for state in (self.TWICE, self.HALF, self.NEVER):
@@ -20552,8 +20762,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00277'), (('--naming', 'library_fr', '--rename-list', path), '00255'),
-                           (('--naming', '--revert', '--rename-list', path), '00255')):
+        for argv, code in ((('--rename-list', path), '00283'), (('--naming', 'library_fr', '--rename-list', path), '00261'),
+                           (('--naming', '--revert', '--rename-list', path), '00261')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -21889,12 +22099,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00275."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00281."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00275', r.stderr)
+                self.assertNotIn('00281', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -21902,7 +22112,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00275', r.stderr)
+                    self.assertIn('ERROR 00281', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -22382,7 +22592,7 @@ class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
 
 class TestListLabel(unittest.TestCase):
     """--list-label LABEL: the main parser took LABEL as the item, so the command
-    reached its own parser without a value and every call was ERROR 00261."""
+    reached its own parser without a value and every call was ERROR 00267."""
 
     def _listed(self, *words: str) -> str:
         """What my-plex prints for these words, on the fixture library with labels."""
@@ -33648,7 +33858,8 @@ _UNITTEST_SCOPES = {
                    TestExcessVersions, TestExcessVersionsMainParser,
                    TestVersionStringCollision, TestDuplicatesScope],
     'episodes':   [TestEpisodesTSV, TestEpisodesTsvReplaced, TestDateExtraction, TestSpecialDetection,
-                   TestMissingEpisodes, TestAssignEpisodes, TestGetEpisodeInfos, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
+                   TestMissingEpisodes, TestAssignEpisodes, TestGetEpisodeInfos,
+                   TestSortNewCreatesASeries, TestMissingOffline, TestMissingE2E, TestCustomDateExtractors,
                    TestEpisodeSourceSelection, TestExternalIdsInCache,
                    TestEpisodeSourceConfig, TestSourceE2E,
                    TestStdinOf, TestEpisodesErr, TestEpisodesErrClassification,
