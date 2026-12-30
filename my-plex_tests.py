@@ -43,7 +43,7 @@ from unittest import mock
 from my_plex import (
     read_episodes_tsv, write_episodes_tsv, is_episodes_tsv_stale,
     extract_episode_date, is_special_episode, _BUILTIN_EXTRACTORS,
-    scrape_episodes, cmd_missing, EMPTY_LIBRARY_STATS, CONFIG_DEFAULTS,
+    scrape_episodes, cmd_missing, cmd_coverage, coverage_of_file, index_episode_list, EMPTY_LIBRARY_STATS, CONFIG_DEFAULTS,
     _extract_fernsehserien_series_id, _find_fernsehserien_pages, is_episodes_list_of_another_series,
     _scrape_fernsehserien_de, _json_from_source, EpisodeSourceFailed, cmd_sort_new,
     write_episodes_err, read_episodes_err, clear_episodes_err,
@@ -7261,7 +7261,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00258, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00261, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -7278,7 +7278,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                                    capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
-                self.assertRegex(r.stderr, rf'ERROR 00232 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+                self.assertRegex(r.stderr, rf'ERROR 00235 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
         self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
         with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
             self.assertEqual(f.read(), 'library_fr\n')
@@ -7334,7 +7334,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00168', 'Une')
         fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00280', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00283', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -7583,7 +7583,7 @@ class TestMissingOffline(unittest.TestCase):
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
     def test_the_source_may_be_named_like_a_column(self):
-        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00269,
+        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00272,
         argument --source: expected one argument: tmdb and tvdb are columns to
         show too, and were taken out of the command line as such."""
         with tempfile.TemporaryDirectory() as d:
@@ -7643,6 +7643,242 @@ class TestMissingOffline(unittest.TestCase):
                     rc, out = said(words)
                     self.assertNotEqual(rc, 0, out)
                     self.assertIn('ERROR 00167', out)
+
+
+class TestCoverage(unittest.TestCase):
+    """`--coverage SCOPE`: which files of a series its episodes.tsv has.
+
+    Asked for a library of 9978 files whose list was thought to be complete
+    (2026-12-30): the series with most files, 852, had six rows of another
+    source, and nothing said so."""
+
+    SOURCE = 'fernsehserien.de'
+    HEAD = '# source: {}\n# updated: 2020-01-02\n{}season\tepisode\tdate\ttitle\toriginal_title\n'
+    CLASSES = ('by day', '1 day off', 'number only', 'title only', 'not at all')
+
+    def setUp(self):
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp(prefix='my-plex-coverage-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.by_id: dict[str, dict[str, Any]] = {}
+        self.by_series: dict[str, dict[str, dict[str, dict[str, list[str]]]]] = {}
+
+    def _series(self, id_: int, title: str, rows: str | None, episodes: Iterable[tuple[str, int, int]],
+                source: str = SOURCE, extra_head: str = '') -> str:
+        """A series of lib5 with its list of ROWS (None: it has no list) and an
+        episode in Plex per (file name, season, number); returns its folder."""
+        key, folder = f'Series:{id_}', os.path.join(self.dir, str(id_))
+        os.mkdir(folder)
+        if rows is not None:
+            with open(os.path.join(folder, 'episodes.tsv'), 'w') as f:
+                f.write(self.HEAD.format(source, extra_head) + rows)
+        self.by_id[key] = {'type': 'Series', 'type_str': 'Series', 'id': id_, 'title': title, 'originalTitle': title,
+                           'library': 'lib5', 'file': folder}
+        numbered = self.by_series.setdefault(key, {})
+        for n, (name, season, number) in enumerate(episodes, id_ * 100):
+            path = os.path.join(folder, name)
+            self.by_id[f'Episode:{n}'] = {
+                'type': 'Episode', 'type_str': 'Episode', 'id': n, 'title': f'Folge {number}', 'library': 'lib5',
+                'series_key': key, 'series': title, 'S_idx': season, 'E_idx': number, 'file': path,
+                'files': {'v': {'filepath': path, 'filesize': 5, 'file_metadata': {'disk_bytes': 4096}}}}
+            numbered.setdefault(f'S{season:02d}', {}).setdefault(f'E{number:02d}', {}).setdefault('v', []).append(
+                f'Episode:{n}')
+        return folder
+
+    def _coverage(self, scope: str = 'lib5', source: str | None = SOURCE, verbose: bool = False,
+                  offline: bool = True, host: str = '', run: Any = None) -> tuple[str, str]:
+        """What the command writes to stdout and stderr.  It must ask no web
+        and start no program (RUN: but this one), and change no file."""
+        web, run = mock.MagicMock(), run or mock.MagicMock()
+        media = self.mp.PLEX_Media
+        library = {kind: [key for key in self.by_id if key.startswith(kind)] for kind in ('Series', 'Episode')}
+        out, errors = io.StringIO(), io.StringIO()
+        before = self._state()
+        with mock.patch.multiple(self.mp, OFFLINE=offline, PLEX_DB_REMOTE_HOST=host, VRB=verbose,
+                                 _scrape_fernsehserien_de=web, _scrape_tvdb=web, _scrape_tmdb=web), \
+             mock.patch.object(media, 'OBJ_BY_ID', self.by_id), \
+             mock.patch.object(media, 'OBJ_BY_LIBRARY', {'lib5': library}), \
+             mock.patch.object(media, 'OBJ_BY_SERIES_EPISODES', self.by_series), \
+             mock.patch('urllib.request.urlopen', web), mock.patch('subprocess.run', run), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            try:
+                cmd_coverage(scope, source_override=source)
+            except SystemExit as end:
+                self.assertNotIn(end.code, (0, None))
+                errors.write(f'\nexit {end.code}')
+        self.assertEqual(web.mock_calls, [])
+        if not host:
+            self.assertEqual(run.mock_calls, [])
+        self.assertEqual(self._state(), before)
+        return out.getvalue(), errors.getvalue()
+
+    def _state(self) -> list[tuple[str, int, bytes]]:
+        """Every file under the test's folder: path, mtime and content."""
+        state: list[tuple[str, int, bytes]] = []
+        for path in sorted(glob.glob(os.path.join(self.dir, '**'), recursive=True)):
+            if os.path.isfile(path):
+                with open(path, 'rb') as f:
+                    state.append((path, os.stat(path).st_mtime_ns, f.read()))
+        return state
+
+    def _table(self, out: str) -> dict[str, tuple[list[int], str, str]]:
+        """The table by its first column: files and the five counts, the share, the last column."""
+        table: dict[str, tuple[list[int], str, str]] = {}
+        for line in out.splitlines():
+            cells = line.split(None, 8)
+            if re.match(r'(Series:\d+|TOTAL) +\d+ ', line):
+                table[cells[0]] = ([0 if cell == '-' else int(cell) for cell in cells[1:7]], cells[7], cells[8])
+        return table
+
+    def test_how_a_file_is_found_in_the_list(self):
+        """One file per way to be found, and those a looser rule would take
+        for found: another day under the number, a title that only counts."""
+        def row(season: int, number: int, date: str, title: str) -> Any:
+            return {'season': season, 'episode': number, 'date': date, 'title': title, 'original_title': ''}
+        listed = index_episode_list([row(1, 1, '2015-01-10', 'Der Anfang'), row(1, 2, '2015-01-20', 'Folge 2'),
+                                     row(1, 3, '', 'Ohne Tag'), row(2, 1, '2016-01-10', '')])
+        for name, season, number, title, expected in (
+                ('Tagesschau 2015-01-10.mkv', 5, 9, 'x', 'by day'),
+                ('Tagesschau 2015-01-11.mkv', 5, 9, 'x', '1 day off'),
+                ('Tagesschau 2015-01-09.mkv', 5, 9, 'x', '1 day off'),
+                ('Tagesschau 2015-01-12.mkv', 5, 9, 'x', 'not at all'),
+                ('Tagesschau S01E01 2015-06-06.mkv', 1, 1, 'Der Anfang', 'not at all'),
+                ('Tagesschau S01E03 2015-06-06.mkv', 1, 3, 'x', 'number only'),
+                ('Tagesschau S01E02.mkv', 1, 2, 'x', 'number only'),
+                ('Tagesschau S01E09-E02.mkv', None, None, 'x', 'number only'),
+                ('Tagesschau.mkv', 1, 2, 'x', 'number only'),
+                ('Tagesschau.mkv', 7, 1, 'DER ANFANG!', 'title only'),
+                ('Tagesschau.mkv', 7, 1, 'Folge 2', 'not at all'),
+                ('Tagesschau.mkv', 7, 1, '', 'not at all'),
+                ('Tagesschau.mkv', 7, 1, None, 'not at all'),
+                ('Tagesschau.mkv', None, None, 'x', 'not at all')):
+            with self.subTest(name=name, season=season, number=number, title=title):
+                in_plex: Any = {'S_idx': season, 'E_idx': number, 'title': title}
+                self.assertEqual(coverage_of_file(name, [in_plex], listed), expected)
+        nothing = index_episode_list([])
+        self.assertEqual(coverage_of_file('Tagesschau S01E01 2015-01-10.mkv', [], nothing), 'not at all')
+
+    def test_a_library_per_series_and_in_total(self):
+        """The real case in small: the series whose list is another source's
+        stands on top with all its files not covered, and the total is the
+        number of files."""
+        rows = ''.join(f'1\t{n}\t2015-01-{n:02d}\tFolge {n}\t\n' for n in (1, 2, 3))
+        self._series(1, 'Heute', rows, [('h 2015-01-01.mkv', 1, 1), ('h 2015-01-04.mkv', 9, 4), ('h S01E03.mkv', 1, 3),
+                                        ('h 2015-02-01.mkv', 9, 5)])
+        self._series(2, 'Tagesschau', rows, [(f't 2015-01-0{n}.mkv', 1, n) for n in (1, 2, 3)], source='tmdb')
+        self._series(3, 'Abendschau', None, [('a 2015-01-01.mkv', 1, 1)])
+        self._series(4, 'Zeit im Bild', rows, [('z 2015-01-01.mkv', 1, 1)])
+        out, errors = self._coverage()
+        self.assertEqual(errors, '')
+        self.assertEqual(self._table(out), {
+            'Series:2': ([3, 0, 0, 0, 0, 3], '0.0%', "Tagesschau (its list is tmdb's, not fernsehserien.de's)"),
+            'Series:3': ([1, 0, 0, 0, 0, 1], '0.0%', 'Abendschau (no list)'),
+            'Series:1': ([4, 1, 1, 1, 0, 1], '75.0%', 'Heute'),
+            'Series:4': ([1, 1, 0, 0, 0, 0], '100%', 'Zeit im Bild'),
+            'TOTAL': ([9, 2, 1, 1, 0, 5], '44.4%', '4 series')})
+        self.assertEqual(list(self._table(out)), ['Series:2', 'Series:3', 'Series:1', 'Series:4', 'TOTAL'])
+        self.assertIn('5 files are in no list (-V names them); 4 of them in 2 series without a list to go by\n', out)
+        self.assertNotIn('Episode:', out)
+
+        # -V names each of the five, and no other, above the same table
+        named, _errors = self._coverage(verbose=True)
+        self.assertEqual(re.findall(r'^(Episode:\d+)  (.+)$', named, re.M), [
+            ('Episode:200', 't 2015-01-01.mkv'), ('Episode:201', 't 2015-01-02.mkv'), ('Episode:202', 't 2015-01-03.mkv'),
+            ('Episode:300', 'a 2015-01-01.mkv'), ('Episode:103', 'h 2015-02-01.mkv')])
+        self.assertEqual(self._table(named), self._table(out))
+
+        # One series alone, and the other source asked for: its list counts then
+        out, _errors = self._coverage('Series:2', source='tmdb')
+        self.assertEqual(self._table(out)['TOTAL'], ([3, 3, 0, 0, 0, 0], '100%', '1 series'))
+        self.assertIn('Source: tmdb\n', out)
+        self.assertIn('Every file is in the list of its series\n', out)
+
+    def test_another_series_list_covers_nothing(self):
+        """fernsehserien.de is searched by title: a list whose header names
+        another series would cover files by chance."""
+        self._series(1, 'Tagesschau', '1\t1\t2015-01-01\tFolge 1\t\n', [('t 2015-01-01.mkv', 1, 1)],
+                     extra_head='# series_title: Lindenstrasse\n# slug: lindenstrasse\n')
+        out, _errors = self._coverage()
+        self.assertEqual(self._table(out)['Series:1'],
+                         ([1, 0, 0, 0, 0, 1], '0.0%', "Tagesschau (its list is another series', 'Lindenstrasse')"))
+        self.assertIn('1 file is in no list (-V names it); 1 of them in 1 series without a list to go by\n', out)
+
+    def test_each_file_counts_once_and_an_empty_one_never(self):
+        """A file of two episodes is one file; one of 0 bytes, or without a
+        block on the disk, is none."""
+        self._series(1, 'Tagesschau', '1\t1\t2015-01-01\tFolge 1\t\n',
+                     [('t S01E01-E02.mkv', 1, 1), ('t S01E01-E02.mkv', 1, 2), ('empty 2015-01-01.mkv', 1, 3),
+                      ('no block 2015-01-01.mkv', 1, 4)])
+        self.by_id['Episode:102']['files']['v']['filesize'] = 0
+        self.by_id['Episode:103']['files']['v']['file_metadata']['disk_bytes'] = 0
+        out, _errors = self._coverage()
+        self.assertEqual(self._table(out)['TOTAL'], ([1, 0, 0, 1, 0, 0], '100%', '1 series'))
+
+    def test_100_percent_is_every_file(self):
+        """2999 of 3000 files are 99.9%, not a rounded 100%: 100% is the
+        answer to "can the list be trusted for all of it"."""
+        self.assertEqual([self.mp._share(*of) for of in ((2999, 3000), (3000, 3000), (0, 3000), (1, 3))],
+                         ['99.9%', '100%', '0.0%', '33.3%'])
+
+    def test_a_folder_out_of_reach_is_an_error(self):
+        """An unmounted volume has no list to read; counted as a series
+        without a list, its files would all be not covered."""
+        folder = self._series(1, 'Tagesschau', None, [('t 2015-01-01.mkv', 1, 1)])
+        os.rmdir(folder)
+
+        def answer(rc: int, out: bytes, error: bytes = b'') -> Any:
+            return mock.MagicMock(return_value=subprocess.CompletedProcess([], rc, out, error))
+        for said, code, arguments in (
+                ('--offline asks no server', '00176', {'offline': True, 'host': 'plex-server'}),
+                ('no PLEX_DB_REMOTE_HOST', '00176', {'offline': False}),
+                ('nor on plex-server', '00176',
+                 {'offline': False, 'host': 'plex-server', 'run': answer(0, folder.encode() + b'\n')}),
+                ('could not read the episode lists on plex-server', '00175',
+                 {'offline': False, 'host': 'plex-server', 'run': answer(255, b'', b'ssh: no route to host')})):
+            with self.subTest(said):
+                keywords: dict[str, Any] = arguments
+                out, errors = self._coverage(**keywords)
+                self.assertIn(f'ERROR {code}', errors)
+                self.assertIn(said, errors)
+                self.assertNotIn('TOTAL', out)
+
+    def test_coverage_as_typed(self):
+        """The library before the flag is the scope, as it is after it: it was
+        read as every library.  So is --source, wherever it stands, a filter
+        beside the library, and a library of films has nothing to show."""
+        folder = self._series(1, 'Une Serie', '1\t1\t2021-01-01\tFolge 1\t\n', [], source='tmdb')
+        with tempfile.TemporaryDirectory() as d:
+            conf = _fixture_library(d)
+            cache_file = os.path.join(d, 'cache.pkl')
+            with open(cache_file, 'rb') as f:
+                cache = pickle.load(f)
+            cache['obj_by_id']['Series:10']['file'] = folder
+            with open(cache_file, 'wb') as f:
+                pickle.dump(cache, f)
+            env = dict(_fake_ssh_env(), http_proxy='http://127.0.0.1:9', https_proxy='http://127.0.0.1:9')
+
+            def said(*words: str) -> tuple[int, str, str]:
+                r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, '-O', *words],
+                                   capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env)
+                return r.returncode, r.stdout, r.stderr
+            rc, out, errors = said('--coverage', 'library_fr', '--source', 'tmdb')
+            self.assertEqual(rc, 0, errors)
+            self.assertIn(">>> COVERAGE in 'library_fr':", out)
+            self.assertIn('Source: tmdb\n', out)
+            self.assertEqual(self._table(out)['TOTAL'], ([2, 0, 0, 1, 0, 1], '50.0%', '1 series'), out)
+            for words in (('library_fr', '--coverage', '--source', 'tmdb'),
+                          ('library_fr', '--source', 'tmdb', '--coverage')):
+                with self.subTest(words):
+                    self.assertEqual(said(*words)[:2], (rc, out))
+            for words in (('library_fr', 'lang:fr', '--coverage'), ('--coverage', 'library_fr', 'lang:fr')):
+                with self.subTest(words):
+                    rc, out, errors = said(*words, '--source', 'tmdb')
+                    self.assertEqual(rc, 0, errors)
+                    self.assertEqual(out.count('library_fr'), 1, out)
+                    self.assertEqual(self._table(out)['TOTAL'][0][0], 2, out)
+            rc, out, errors = said('library_de', '--coverage')
+            self.assertEqual((rc, out.strip()), (1, ''))
+            self.assertIn('ERROR 00177', errors)
 
 
 class TestMissingE2E(unittest.TestCase):
@@ -11027,7 +11263,7 @@ class TestPipelines(unittest.TestCase):
             with self.subTest(words):
                 r = self._run(conf, *words, '--resolve', '--yes')
                 out = r.stdout + r.stderr
-                self.assertIn('ERROR 00180', out)
+                self.assertIn('ERROR 00183', out)
                 self.assertNotEqual(r.returncode, 0, out)
                 self.assertEqual(self._on_disk(), before, out)
 
@@ -15633,7 +15869,7 @@ class TestPlexSave(unittest.TestCase):
                     db.execute(statement)
                 _, err, status = self._save(worse)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00190', err)
+                self.assertIn('ERROR 00193', err)
                 self.assertIn(named, err)
                 self.assertEqual(self._files(), good)
         self.assertEqual(self._save(self._database('fresh', 700))[2], 1)
@@ -15663,7 +15899,7 @@ class TestPlexSave(unittest.TestCase):
                 self.assertNotEqual(cut, self.mp._PLEX_SAVE_WRITE_SH)
                 _, err, status = self._save(used, _PLEX_SAVE_WRITE_SH=cut)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00191', err)
+                self.assertIn('ERROR 00194', err)
                 self.assertEqual(self._files(), good)
 
     def test_a_folder_it_may_not_write_is_named(self):
@@ -15673,7 +15909,7 @@ class TestPlexSave(unittest.TestCase):
         os.chmod(self.saved, 0o500)
         _, err, status = self._save(used, _plex_archive=mock.Mock(return_value=(bytes(1 << 20), [])))
         self.assertEqual(status, 1)
-        self.assertIn('ERROR 00191', err)
+        self.assertIn('ERROR 00194', err)
         self.assertIn('Permission denied', err)
 
     def test_files_only_their_owner_reads(self):
@@ -15686,8 +15922,8 @@ class TestPlexSave(unittest.TestCase):
         name = os.path.join(self.saved, ',plex.lists.json')
         with open(name) as f:
             text = f.read()
-        for changed, code in ((re.sub(r'"saved": "[^"]*"', '"saved": "2020-01-01T00:00:00"', text), '00194'),
-                              (text[:-200], '00192'), (text.replace('"playlists": 1', '"playlists": 2'), '00192')):
+        for changed, code in ((re.sub(r'"saved": "[^"]*"', '"saved": "2020-01-01T00:00:00"', text), '00197'),
+                              (text[:-200], '00195'), (text.replace('"playlists": 1', '"playlists": 2'), '00195')):
             with self.subTest(code):
                 with open(name, 'w') as f:
                     f.write(changed)
@@ -15703,7 +15939,7 @@ class TestPlexSave(unittest.TestCase):
                 with mock.patch.object(self.mp.subprocess, 'run', return_value=done):
                     _, err, status = self._run(new, self.mp.cmd_plex_restore, None)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00198', err)
+                self.assertIn('ERROR 00201', err)
                 self.assertIn(said, err)
 
     def test_where_it_saves_without_a_folder_set(self):
@@ -15719,7 +15955,7 @@ class TestPlexSave(unittest.TestCase):
             db.execute("UPDATE section_locations SET root_path = '/elsewhere/library2' WHERE library_section_id = 102")
         _, err, status = self._save(used, PLEX_SAVE_DIR='')
         self.assertEqual(status, 1)
-        self.assertIn('ERROR 00186', err)
+        self.assertIn('ERROR 00189', err)
         folders = ', '.join(sorted((self.saved, '/elsewhere')))
         self.assertIn(' '.join(f'the libraries lie in 2 folders ({folders})'.split()), ' '.join(err.split()))
 
@@ -15746,9 +15982,9 @@ class TestPlexSave(unittest.TestCase):
         with open(conf, 'a') as f:
             f.write(f'PLEX_DB_PATH = {self._used()!r}\nPLEX_SAVE_DIR = {self.saved!r}\n')
         for words, rc, said in ((['--plex-save', '--dry-run'], 0, 'WOULD SAVE ,plex.history.json: 3 views'),
-                                (['--plex-save', 'library1'], 1, 'ERROR 00276'),
-                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00276'),
-                                (['--offline', '--plex-save'], 1, 'ERROR 00277')):
+                                (['--plex-save', 'library1'], 1, 'ERROR 00279'),
+                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00279'),
+                                (['--offline', '--plex-save'], 1, 'ERROR 00280')):
             with self.subTest(' '.join(words)):
                 done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True)
                 self.assertEqual((done.returncode, self._files()), (rc, {}), done.stderr)
@@ -15821,7 +16057,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00272; Plex says unwatched, whoever wrote the marker."""
+        00275; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -15868,7 +16104,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00272; the movie is watched in Plex and has no marker."""
+        00275; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -19814,7 +20050,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
 
     def test_new_recordings_that_plex_lists_as_one_item_are_all_sorted_in_one_run(self):
         """Six recordings of six specials were one item in Plex: one moved, and the other five each printed 'stays for
-        the next run' and ERROR 00232, 'failed to move', so the nightly run ended with 1 every night."""
+        the next run' and ERROR 00235, 'failed to move', so the nightly run ended with 1 every night."""
         numbers = {'26.10.29': 746, '26.11.05': 747, '26.11.12': 748, '26.11.19': 749, '26.11.26': 750, '26.12.10': 751}
         names = {f'Show__Topic_{number}_{day}_20-15_ard_45_TVOON.mkv': (day, number) for day, number in numbers.items()}
         for state in (self.TWICE, self.HALF, self.NEVER):
@@ -20316,8 +20552,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00274'), (('--naming', 'library_fr', '--rename-list', path), '00252'),
-                           (('--naming', '--revert', '--rename-list', path), '00252')):
+        for argv, code in ((('--rename-list', path), '00277'), (('--naming', 'library_fr', '--rename-list', path), '00255'),
+                           (('--naming', '--revert', '--rename-list', path), '00255')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -21653,12 +21889,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00272."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00275."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00272', r.stderr)
+                self.assertNotIn('00275', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -21666,7 +21902,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00272', r.stderr)
+                    self.assertIn('ERROR 00275', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -22146,7 +22382,7 @@ class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
 
 class TestListLabel(unittest.TestCase):
     """--list-label LABEL: the main parser took LABEL as the item, so the command
-    reached its own parser without a value and every call was ERROR 00258."""
+    reached its own parser without a value and every call was ERROR 00261."""
 
     def _listed(self, *words: str) -> str:
         """What my-plex prints for these words, on the fixture library with labels."""
@@ -31276,7 +31512,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.mode('grow')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00213', errs)
+        self.assertIn('ERROR 00216', errs)
         self.assertEqual(open(other).read(), 'another film')
         self.assertEqual(os.path.getsize(src), 104 * 1024)
         self.assertEqual(self.cached_path('Episode:1'), src)
@@ -31549,7 +31785,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.put('Taken (2012)/taken.mkv', text='another film')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00213', errs)
+        self.assertIn('ERROR 00216', errs)
         self.assertEqual(open(os.path.join(folder, 'taken.mkv')).read(), 'another film')
         self.assertIn('.taken [reencode].reencode.DONE.mkv', os.listdir(folder))
 
@@ -31584,7 +31820,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00212', errs)
+        self.assertIn('ERROR 00215', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -33395,6 +33631,7 @@ class TestSortToken(unittest.TestCase):
 
 
 _UNITTEST_SCOPES = {
+    'coverage': [TestCoverage],
     'cache':      [TestUpdateTakesAFileReplacedInPlace, TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
