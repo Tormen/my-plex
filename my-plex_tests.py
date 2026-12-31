@@ -35,7 +35,8 @@ import errno
 import time
 import importlib.machinery
 import importlib.util
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar, Final, NoReturn, TYPE_CHECKING, cast
 from unittest import mock
 
@@ -1187,7 +1188,7 @@ class TestGlobalListScope(unittest.TestCase):
     def test_a_two_token_filter_is_no_scope(self):
         """`genre:romance sort:rating` became `--list=genre=romance AND +rating`,
         which argparse left positional (it holds a space): read as a scope, it
-        died on ERROR 00161 (the gate, 2026-12-12)."""
+        died on ERROR 00162 (the gate, 2026-12-12)."""
         out = self._list('year>2004', 'year<2100')
         self.assertIn('Movie:2', out)       # 2005
         self.assertNotIn('Movie:1', out)    # 2001
@@ -7136,7 +7137,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertEqual(rc, 1, said)
                 name = [word for word in command if word[0] != '-'][0]
                 known_as_no_title = name != 'grosse' or '--redo' in command
-                self.assertIn(f"ERROR 00168 [1]: --sort-new: no series of the library is called '{name}'"
+                self.assertIn(f"ERROR 00169 [1]: --sort-new: no series of the library is called '{name}'"
                               if known_as_no_title else f"no series is called '{name}', and no folder", said)
                 self.assertNotIn(waiting, said)
 
@@ -7266,7 +7267,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
         it was 0.  Offline, so the library is owed the scan of the first.
 
         No --dry-run: without it the show's name in other words got as far as
-        ERROR 00267, 'unable to determine CMD_OR_PLEXOBJECT'."""
+        ERROR 00268, 'unable to determine CMD_OR_PLEXOBJECT'."""
         fits, stuck = 'serie_17.01.23_20-15_ard_90.mkv', 'serie_20.01.27_20-15_ard_90.mkv'
         waiting, season = os.path.join(self.series, ',new'), os.path.join(self.series, 's26')
         os.makedirs(waiting)
@@ -7283,7 +7284,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                                    capture_output=True, text=True, timeout=E2E_TIMEOUT, env=env, cwd=self.dir)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(os.listdir(waiting), [stuck], r.stdout + r.stderr)
-                self.assertRegex(r.stderr, rf'ERROR 00241 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
+                self.assertRegex(r.stderr, rf'ERROR 00242 \[1\]: Series:10: failed to move {re.escape(stuck)} to ')
         self.assertEqual(os.listdir(os.path.join(self.series, 's18')), [f'S18E41 - {fits}'])
         with open(os.path.join(self.dir, '.my-plex', 'owed-scans')) as f:
             self.assertEqual(f.read(), 'library_fr\n')
@@ -7299,7 +7300,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
     def test_a_show_plex_has_no_video_of_is_found_by_its_folder(self):
         """The real case: a show new to the library has its folder and episode
         list, but its first video waits for the number asked for here, and the
-        answer was ERROR 00168.  --sort-new finds it too."""
+        answer was ERROR 00169.  --sort-new finds it too."""
         self.series = os.path.join(self.dir, 'lib', 'neue.sendung_[show]')
         os.makedirs(os.path.join(self.series, ',new'))
         self._write('episodes.tsv', '# source: fernsehserien.de\n# slug: neue-sendung\n# series_title: Neue Sendung (D)\n'
@@ -7322,7 +7323,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
             with self.subTest(name):
                 r = self._run(name)
                 self.assertEqual((r.returncode, r.stdout), (1, ''))
-                self.assertIn(f"ERROR 00168 [1]: --get-episode-infos: no series of the library is called '{name}'", r.stderr)
+                self.assertIn(f"ERROR 00169 [1]: --get-episode-infos: no series of the library is called '{name}'", r.stderr)
         # Plex has it, under another title: the numbers it has for its files count
         self._write('episodes.tsv', '# source: tmdb\nseason\tepisode\tdate\ttitle\toriginal_title\n3\t7\t2017-01-23\tFolge 7\t\n')
         self._in_cache(file=self.series)
@@ -7337,9 +7338,9 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertEqual(r.stdout, '')
                 self.assertIn(f'ERROR {code}', r.stderr)
-        fails('00168', 'Une')
-        fails('00170', requests=b'a\t2020-01-27\n')
-        fails('00289', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00169', 'Une')
+        fails('00171', requests=b'a\t2020-01-27\n')
+        fails('00290', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -7349,12 +7350,12 @@ class TestGetEpisodeInfos(unittest.TestCase):
             finally:
                 os.chmod(os.path.join(self.series, 's26'), 0o755)
             self.assertEqual((r.returncode != 0, r.stdout), (True, ''))
-            self.assertIn('ERROR 00173', r.stderr)
+            self.assertIn('ERROR 00174', r.stderr)
         self._write('episodes.tsv', '# source: fernsehserien.de\n# slug: andere-serie\n# series_title: Andere Serie\n'
                     'season\tepisode\tdate\ttitle\toriginal_title\n26\t1\t2020-01-27\tFolge 1\t\n')
-        fails('00172')
+        fails('00173')
         self._in_cache(file=os.path.join(self.dir, 'not mounted'))
-        fails('00171')
+        fails('00172')
 
 
 class TestSortNewCreatesASeries(unittest.TestCase):
@@ -7842,7 +7843,7 @@ class TestMissingOffline(unittest.TestCase):
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
     def test_the_source_may_be_named_like_a_column(self):
-        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00278,
+        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00279,
         argument --source: expected one argument: tmdb and tvdb are columns to
         show too, and were taken out of the command line as such."""
         with tempfile.TemporaryDirectory() as d:
@@ -7865,7 +7866,7 @@ class TestMissingOffline(unittest.TestCase):
                     self.assertIn('Teil 3', r.stdout)
 
     def test_a_title_and_a_filter_are_one_scope(self):
-        """`my-plex --missing 'A Series' 'year>1990'` ended in ERROR 00167: the
+        """`my-plex --missing 'A Series' 'year>1990'` ended in ERROR 00168: the
         title gave the series alone, the filter its episodes, and no item was
         both.  The first command is the one --help missing shows, as it shows it."""
         shown = subprocess.run([sys.executable, MAIN_SCRIPT, '--help', 'missing'],
@@ -7901,7 +7902,7 @@ class TestMissingOffline(unittest.TestCase):
                 with self.subTest(words):
                     rc, out = said(words)
                     self.assertNotEqual(rc, 0, out)
-                    self.assertIn('ERROR 00167', out)
+                    self.assertIn('ERROR 00168', out)
 
 
 class TestCoverage(unittest.TestCase):
@@ -8088,11 +8089,11 @@ class TestCoverage(unittest.TestCase):
         def answer(rc: int, out: bytes, error: bytes = b'') -> Any:
             return mock.MagicMock(return_value=subprocess.CompletedProcess([], rc, out, error))
         for said, code, arguments in (
-                ('--offline asks no server', '00176', {'offline': True, 'host': 'plex-server'}),
-                ('no PLEX_DB_REMOTE_HOST', '00176', {'offline': False}),
-                ('nor on plex-server', '00176',
+                ('--offline asks no server', '00177', {'offline': True, 'host': 'plex-server'}),
+                ('no PLEX_DB_REMOTE_HOST', '00177', {'offline': False}),
+                ('nor on plex-server', '00177',
                  {'offline': False, 'host': 'plex-server', 'run': answer(0, folder.encode() + b'\n')}),
-                ('could not read the episode lists on plex-server', '00175',
+                ('could not read the episode lists on plex-server', '00176',
                  {'offline': False, 'host': 'plex-server', 'run': answer(255, b'', b'ssh: no route to host')})):
             with self.subTest(said):
                 keywords: dict[str, Any] = arguments
@@ -8137,7 +8138,7 @@ class TestCoverage(unittest.TestCase):
                     self.assertEqual(self._table(out)['TOTAL'][0][0], 2, out)
             rc, out, errors = said('library_de', '--coverage')
             self.assertEqual((rc, out.strip()), (1, ''))
-            self.assertIn('ERROR 00177', errors)
+            self.assertIn('ERROR 00178', errors)
 
 
 class TestMissingE2E(unittest.TestCase):
@@ -11173,6 +11174,361 @@ class TestMismatched(unittest.TestCase):
         self.assertIn('len(files_dict) > 1', body)
 
 
+class TestTwoShowsInOneSeries(unittest.TestCase):
+    """--mismatched --resolve before a stand-in for Plex that took two folders with similar names for one series,
+    and does so again at each scan while both have the same match: Plex was not seen to, but may.  Seen on
+    2026-12-31: a yearly show's new folder came into the daily show of a similar name, and three episodes held a
+    file of each; the split made new items of both series and of every episode."""
+
+    Watched = tuple[int, int, int]      # times watched, resume position, when last
+    DAILY: Final = 'tagesschau.mit.gast'
+    YEARLY: Final = 'tagesschau [ard] [jahresrueckblick]'
+
+    @dataclass
+    class PlexSeries:
+        ratingKey: int
+        guid: str
+        title: str
+        locations: list[str]
+        locked: bool = False
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.mp = _main_module()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.library_folder = os.path.join(self.root, 'library1')
+        self.series: list[TestTwoShowsInOneSeries.PlexSeries] = []
+        self.minutes: dict[str, float] = {}         # a file -> its length
+        self.watched: dict[tuple[str, int, int], TestTwoShowsInOneSeries.Watched] = {}   # guid, season, number -> state
+        self.item_of: dict[tuple[int, int, int], int] = {}      # series, season, number -> rating key
+        self.labels: dict[int, set[str]] = {}       # rating key -> its labels
+        self.playlist: list[int] = []               # the rating keys in the playlist 'Abend'
+        self.splits = True                          # whether Plex's split does anything
+        self.busy = 0                               # how often Plex is waited for before a split shows
+        self.coming: list[Callable[[], None]] = []  # the split that does not show yet
+        self.asked: list[str] = []                  # what Plex was asked to change
+        for name in ('OBJ_BY_ID', 'OBJ_BY_FILEPATH', 'OBJ_BY_LIBRARY', 'OBJ_BY_SERIES', 'OBJ_BY_SERIES_EPISODES',
+                     'OBJ_BY_SERIES_SCRAPED'):
+            empty: dict[str, object] = {}
+            stack.enter_context(mock.patch.object(self.mp.PLEX_Media, name, empty))
+        nothing: set[str] = set()
+        stack.enter_context(mock.patch.object(self.mp.PLEX_Media, '_title_mismatched_series_keys', nothing, create=True))
+        stack.enter_context(mock.patch.object(self.mp.PLEX_Library, 'OBJ_DICT_TYPE', {'library1': 'Series'}))
+        self.log = mock.Mock(return_value=None)
+
+        def playlist(_title: str) -> object:
+            return SimpleNamespace(addItems=self.playlist_items)
+
+        def playlists_of(_plex: object) -> dict[int, list[str]]:
+            return {item: ['Abend'] for item in self.playlist}
+        plex = SimpleNamespace(library=self.library, fetchItem=self.fetchItem, playlist=playlist)
+        stand_ins: dict[str, object] = {
+            'CACHE': {'library_stats': {'locations': {'library1': [self.library_folder]}}},
+            'PLEX_DB_REMOTE_HOST': None, 'DISK_MAP_FILE': os.path.join(self.root, 'disk_map.json'),
+            '_MOVE_STATE_DIR': os.path.join(self.root, 'state'), 'update_and_save_cache': mock.Mock(),
+            'build_media_cache_dict': mock.Mock(), '_write_resolve_log': self.log,
+            '_build_playlist_membership_map': playlists_of, '_PLEX_SETTLES_S': 0,
+            '_trigger_plex_scan_and_refresh_cache': self._scan,
+            'wait_for_plex_scan_complete': self._wait,
+            'ensure_plex_api': lambda required=True: plex, '_write_view_state': self._write_view_state}
+        for name, value in stand_ins.items():
+            stack.enter_context(mock.patch.object(self.mp, name, value))
+
+    # ---- Plex
+    @property
+    def library(self) -> object:
+        from types import SimpleNamespace
+
+        def section(_name: str) -> object:
+            return SimpleNamespace(all=lambda: [self._series_item(s) for s in self.series])
+        return SimpleNamespace(section=section)
+
+    def _series_item(self, series: 'TestTwoShowsInOneSeries.PlexSeries') -> object:
+        from types import SimpleNamespace
+
+        def split() -> None:
+            self.asked.append(f'split {series.ratingKey}')
+            if self.splits:
+                self.coming.append(take_apart)
+
+        def take_apart() -> None:
+            self.series.remove(series)
+            self.series += [self.PlexSeries(series.ratingKey + 100 * i, series.guid, series.title, [place])
+                            for i, place in enumerate(series.locations, 1)]
+
+        def merge(rating_keys: list[int]) -> None:
+            self.asked.append(f'merge {rating_keys} into {series.ratingKey}')
+            for other in [other for other in self.series if other.ratingKey in rating_keys]:
+                series.locations += other.locations
+                self.series.remove(other)
+
+        def unmatch() -> None:
+            self.asked.append(f'unmatch {series.ratingKey}')
+            series.guid = f'local://{series.ratingKey}'
+
+        def edit_title(title: str, locked: bool = True) -> None:
+            series.title, series.locked = title, locked
+        return SimpleNamespace(title=series.title, locations=list(series.locations), split=split, merge=merge,
+                               unmatch=unmatch, editTitle=edit_title, **self._given_to(series.ratingKey))
+
+    def _given_to(self, rating_key: int) -> dict[str, object]:
+        """What hangs on the item itself, not on its match."""
+        from types import SimpleNamespace
+        labels = self.labels.setdefault(rating_key, set())
+        return {'ratingKey': rating_key, 'labels': [SimpleNamespace(tag=label) for label in sorted(labels)],
+                'addLabel': labels.add, 'collections': (), 'edit': mock.Mock()}
+
+    def playlist_items(self, items: list[Any]) -> None:
+        self.playlist += [item.ratingKey for item in items]
+
+    def _state_key(self, rating_key: int) -> tuple[str, int, int]:
+        """What Plex keeps an episode's state under: its series' guid and its number."""
+        series_key, season, number = next(at for at, item in self.item_of.items() if item == rating_key)
+        return next(s.guid for s in self.series if s.ratingKey == series_key), season, number
+
+    def fetchItem(self, rating_key: int) -> object:
+        from types import SimpleNamespace
+        for series in self.series:
+            if series.ratingKey == rating_key:
+                return self._series_item(series)
+        at = self._state_key(rating_key)
+        count, offset, last = self.watched.get(at, (0, 0, 0))
+
+        def now(count: int, offset: int) -> None:
+            self.watched[at] = (count, offset, 2_000_000_000)
+
+        def update_progress(place: int) -> None:
+            now(count, place)
+        return SimpleNamespace(
+            **self._given_to(rating_key), viewCount=count, viewOffset=offset, lastViewedAt=last or None,
+            markPlayed=lambda: now(count + 1, 0), markUnplayed=lambda: now(0, 0), updateProgress=update_progress)
+
+    def _write_view_state(self, rating_key: int, count: int, last: int | None, offset: int) -> bool:
+        """As the UPDATE does: nothing for an item that has no row yet."""
+        at = self._state_key(rating_key)
+        if known := at in self.watched:
+            self.watched[at] = (count, offset, last or 0)
+        return known
+
+    def _wait(self, *_plex_and_library: object) -> tuple[bool, int]:
+        self.busy -= 1
+        if self.busy < 0 and self.coming:
+            self.coming.pop()()
+        return True, 0
+
+    def _scan(self, _libraries: object = None) -> None:
+        """A scan and a refresh, and the cache read anew.  The worst Plex may do: series with the same match become
+        one, and a title that is not locked is the match's again."""
+        kept: dict[str, TestTwoShowsInOneSeries.PlexSeries] = {}
+        for series in sorted(self.series, key=lambda s: s.ratingKey):
+            if series.guid in kept:
+                kept[series.guid].locations += series.locations
+            else:
+                kept[series.guid] = series
+            if not series.locked:
+                series.title = 'Tagesschau mit Gast'
+        self.series = list(kept.values())
+        media = self.mp.PLEX_Media
+        for index in (media.OBJ_BY_ID, media.OBJ_BY_FILEPATH, media.OBJ_BY_SERIES_EPISODES):
+            index.clear()
+        media.OBJ_BY_LIBRARY['library1'] = {'Series': [f'Series:{s.ratingKey}' for s in self.series]}
+        for series in self.series:
+            series_key = f'Series:{series.ratingKey}'
+            media.OBJ_BY_ID[series_key] = {'type': 'Series', 'id': series.ratingKey, 'title': series.title,
+                                           'library': 'library1', 'file': series.locations[0]}
+            files: dict[tuple[int, int], list[str]] = {}
+            for path in sorted(self.minutes):
+                if any(path.startswith(place + '/') for place in series.locations):
+                    stated = re.search(r'S(\d+)E(\d+)', os.path.basename(path))
+                    assert stated is not None
+                    files.setdefault((int(stated[1]), int(stated[2])), []).append(path)
+            for (season, number), paths in files.items():
+                rk = self.item_of.setdefault((series.ratingKey, season, number), 1000 + len(self.item_of))
+                count, _offset, last = self.watched.get((series.guid, season, number), (0, 0, 0))
+                episode: Any = _make_episode(rk, 'Pilot', paths[0], series_key, series.title, season, number, library='library1')
+                episode.update(viewCount=count, lastViewedAt=last or None, files={f'v{i}': {
+                    'filepath': path, 'filesize': 5, 'file_metadata': {'container_duration': int(self.minutes[path] * 60_000)}}
+                    for i, path in enumerate(paths)})
+                media.OBJ_BY_ID[f'Episode:{rk}'] = episode
+                for path in paths:
+                    media.OBJ_BY_FILEPATH.setdefault(path, []).append(f'Episode:{rk}')
+                media.OBJ_BY_SERIES_EPISODES.setdefault(series_key, {}).setdefault(f'S{season:02d}', {})[
+                    f'E{number:02d}'] = {'': [f'Episode:{rk}']}
+
+    # ---- the series
+    def _have(self, folders: Mapping[str, Mapping[int, float]], places: Sequence[str] = ()) -> None:
+        """One series of Plex with FOLDERS, each with its episodes of S01 and their minutes.  PLACES: what Plex's split
+        takes apart, the folders when none are given."""
+        for folder, episodes in folders.items():
+            os.makedirs(os.path.join(self.library_folder, folder, 's01'))
+            for number, minutes in episodes.items():
+                path = os.path.join(self.library_folder, folder, 's01', f'S01E{number:02d} - x.mkv')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write('x')
+                self.minutes[path] = minutes
+        self.series = [self.PlexSeries(5, 'plex://show/1', 'Tagesschau mit Gast',
+                                       [os.path.join(self.library_folder, place) for place in places or folders])]
+        self._scan()
+
+    def _have_the_two_shows(self) -> None:
+        """The real case's numbers and lengths: E02 only the yearly show's, E03 to E05 of both, E06 to E08 the daily's."""
+        self._have({self.DAILY: {number: 65.8 for number in range(3, 9)},
+                    self.YEARLY: {2: 196.0, 3: 205.8, 4: 210.8, 5: 210.8}})
+
+    def _found(self) -> dict[str, list[int]]:
+        """The title of each series -> the numbers of its files, as folder and episode, in the cache."""
+        found: dict[str, list[int]] = {}
+        for path, keys in self.mp.PLEX_Media.OBJ_BY_FILEPATH.items():
+            folder = os.path.relpath(path, self.library_folder).split('/')[0]
+            for key in keys:
+                episode = self.mp.PLEX_Media.OBJ_BY_ID[key]
+                found.setdefault(f"{episode['series']}: {folder}", []).append(episode['episode'])
+        return {name: sorted(numbers) for name, numbers in found.items()}
+
+    def _state_of(self, folder: str, number: int) -> 'TestTwoShowsInOneSeries.Watched':
+        path = os.path.join(self.library_folder, folder, 's01', f'S01E{number:02d} - x.mkv')
+        (key,) = self.mp.PLEX_Media.OBJ_BY_FILEPATH[path]
+        return self.watched.get(self._state_key(self.mp.PLEX_Media.OBJ_BY_ID[key]['id']), (0, 0, 0))
+
+    def _resolve(self, dry_run: bool = False) -> str:
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            self.mp.cmd_mismatched_resolve(dry_run=dry_run)
+        return said.getvalue()
+
+    TOGETHER: Final = {f'Tagesschau mit Gast: {DAILY}': [3, 4, 5, 6, 7, 8], f'Tagesschau mit Gast: {YEARLY}': [2, 3, 4, 5]}
+    APART: Final = {f'Tagesschau mit Gast: {DAILY}': [3, 4, 5, 6, 7, 8], f'Tagesschau: {YEARLY}': [2, 3, 4, 5]}
+
+    def test_the_two_shows_become_two_series_and_stay_so(self):
+        self._have_the_two_shows()
+        self.assertEqual(self._found(), self.TOGETHER)
+        said = self._resolve()
+        self.assertEqual(self._found(), self.APART, said)
+        self.assertIn('SUMMARY: 1 fixed', said)
+        self._scan()
+        self.assertEqual(self._found(), self.APART)
+        self.asked.clear()
+        self.assertIn('nothing to resolve', self._resolve())
+        self.assertEqual(self.asked, [])
+
+    def test_each_episode_keeps_what_was_watched_of_it(self):
+        """The new series has another guid, under which Plex knows of nothing watched."""
+        self._have_the_two_shows()
+        only_yearly, both, only_daily = (2, 0, 1_700_000_000), (1, 0, 1_710_000_000), (0, 90_000, 1_720_000_000)
+        self.watched = {('plex://show/1', 1, 2): only_yearly, ('plex://show/1', 1, 4): both, ('plex://show/1', 1, 7): only_daily}
+        self._scan()
+        said = self._resolve()
+        self.assertEqual(self._found(), self.APART, said)
+        self.assertEqual({(folder, number): state for folder, numbers in ((self.DAILY, range(3, 9)), (self.YEARLY, range(2, 6)))
+                          for number in numbers if any(state := self._state_of(folder, number))},
+                         {(self.YEARLY, 2): only_yearly, (self.YEARLY, 4): both, (self.DAILY, 4): both, (self.DAILY, 7): only_daily}, said)
+        self.assertEqual(glob.glob(os.path.join(self.root, 'state', '*')), [], said)
+
+    def _item_of(self, folder: str, number: int) -> int:
+        path = os.path.join(self.library_folder, folder, 's01', f'S01E{number:02d} - x.mkv')
+        (key,) = self.mp.PLEX_Media.OBJ_BY_FILEPATH[path]
+        return self.mp.PLEX_Media.OBJ_BY_ID[key]['id']
+
+    def test_labels_and_playlists_go_on_to_the_new_items(self):
+        """An episode of one show, one of the other, one that held a file of each, and the series itself."""
+        self._have_the_two_shows()
+        second = os.path.join(self.library_folder, self.DAILY, 's01', 'S01E07 - y.mkv')     # one more version
+        self.minutes[second] = 65.8
+        self._scan()
+        for folder, number in ((self.YEARLY, 2), (self.YEARLY, 4), (self.DAILY, 7)):
+            self.labels[self._item_of(folder, number)] = {f'label{number}'}
+            self.playlist.append(self._item_of(folder, number))
+        self.labels[5] = {'mine'}
+        said = self._resolve()
+        items = {self._item_of(folder, number): number for folder, number in (
+            (self.YEARLY, 2), (self.YEARLY, 4), (self.DAILY, 4), (self.DAILY, 7))}
+        self.assertEqual({item: self.labels.get(item) for item in items}, {item: {f'label{number}'} for item, number in items.items()}, said)
+        self.assertEqual(sorted(item for item in self.playlist if item in items), sorted(items), said)
+        self.assertEqual({series.title: self.labels.get(series.ratingKey) for series in self.series},
+                         {'Tagesschau mit Gast': {'mine'}, 'Tagesschau': set()}, said)
+        self.assertNotIn('WARNING', said)
+
+    def test_a_split_that_ends_halfway_keeps_what_was_watched(self):
+        """Plex splits, then does not answer: the episodes are new items, and their state is in the files alone."""
+        self._have_the_two_shows()
+        self.labels[self._item_of(self.DAILY, 7)] = {'label7'}
+        said = io.StringIO()
+        with mock.patch.object(self.mp, '_restore_plex_item_state', wraps=self.mp._restore_plex_item_state) as restore, \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            restore.side_effect = [self.mp.requests.exceptions.ReadTimeout('no answer'), *[mock.DEFAULT] * 20]
+            self.mp.cmd_mismatched_resolve()
+        self.assertIn('split, but not all of it was done: ReadTimeout: no answer', said.getvalue())
+        self.assertEqual(self.labels[self._item_of(self.DAILY, 7)], {'label7'}, said.getvalue())
+
+    def test_a_split_that_shows_late_is_waited_for(self):
+        self._have_the_two_shows()
+        self.busy = 2
+        said = self._resolve()
+        self.assertEqual(len(self._found()), 2, said)
+
+    def test_a_series_in_two_folders_stays_one(self):
+        """Two files of an episode with about its length are one show's, and folders without a shared episode say nothing."""
+        for folders in ({'tagesschau': {1: 43.0, 2: 43.0}, 'tagesschau.hd': {2: 44.5}},
+                        {'tagesschau': {1: 43.0, 2: 43.0}, 'tagesschau.hd': {3: 90.0}},
+                        {'tagesschau': {1: 43.0, 2: 43.0}, 'tagesschau.hd': {1: 90.0, 2: 43.1}}):
+            with self.subTest(folders=folders):
+                self.setUp()
+                self._have(folders)
+                self._resolve()
+                self.assertEqual((self.asked, len(self.series)), ([], 1))
+
+    def test_try_changes_nothing(self):
+        self._have_the_two_shows()
+        said = self._resolve(dry_run=True)
+        self.assertIn(f"would become 'Tagesschau': {self.library_folder}/{self.YEARLY}", said)
+        self.assertEqual((self.asked, self._found()), ([], self.TOGETHER), said)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'state')) and os.listdir(os.path.join(self.root, 'state')))
+
+    def test_a_split_that_leaves_them_together_is_an_error(self):
+        self._have_the_two_shows()
+        self.splits = False
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as ended:
+            self.mp.cmd_mismatched_resolve()
+        self.assertEqual(ended.exception.code, 1)
+        self.assertIn("ERROR 00083 [1]: Series:5 | Tagesschau mit Gast: not split: Plex's split left them together", said.getvalue())
+        self.assertIn('SUMMARY: 0 fixed', said.getvalue())
+        self.assertEqual(self._found(), self.TOGETHER)
+        self.assertEqual(glob.glob(os.path.join(self.root, 'state', '*')), [])
+
+    def test_a_scan_that_takes_them_together_again_is_an_error(self):
+        """Plex's word that it split them is not enough: what its scan makes of them counts."""
+        self._have_the_two_shows()
+
+        def scan(libraries: object = None) -> None:
+            for series in self.series:
+                series.guid = 'plex://show/1'
+            self._scan(libraries)
+        said = io.StringIO()
+        with mock.patch.object(self.mp, '_trigger_plex_scan_and_refresh_cache', scan), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            self.mp.cmd_mismatched_resolve()
+        self.assertIn("not split: Plex's scan put them together again", said.getvalue())
+
+    def test_a_show_that_the_split_takes_apart_too_is_one_again(self):
+        self._have({self.DAILY: {number: 65.8 for number in range(3, 9)}, self.YEARLY: {3: 205.8, 4: 210.8}},
+                   places=[self.YEARLY, f'{self.DAILY}/s01', f'{self.DAILY}/s02'])
+        said = self._resolve()
+        self.assertEqual(self._found(), {f'Tagesschau mit Gast: {self.DAILY}': [3, 4, 5, 6, 7, 8],
+                                         f'Tagesschau: {self.YEARLY}': [3, 4]}, said)
+        self.assertEqual(self.asked, ['split 5', 'merge [305] into 205', 'unmatch 105'])
+
+    def test_the_list_names_the_command_that_splits_them(self):
+        self._have_the_two_shows()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.mp.PLEX_Media._list_multi_version_mismatches(list(self.mp.PLEX_Media.OBJ_BY_ID), None)
+        self.assertEqual(said.getvalue().count(
+            "Two shows in one series, 'Tagesschau mit Gast': my-plex --mismatched Series:5 --resolve splits it."), 1)
+
+
 class TestJunk(unittest.TestCase):
     """Test --junk command + auto-detection helper."""
 
@@ -11522,7 +11878,7 @@ class TestPipelines(unittest.TestCase):
             with self.subTest(words):
                 r = self._run(conf, *words, '--resolve', '--yes')
                 out = r.stdout + r.stderr
-                self.assertIn('ERROR 00183', out)
+                self.assertIn('ERROR 00184', out)
                 self.assertNotEqual(r.returncode, 0, out)
                 self.assertEqual(self._on_disk(), before, out)
 
@@ -16128,7 +16484,7 @@ class TestPlexSave(unittest.TestCase):
                     db.execute(statement)
                 _, err, status = self._save(worse)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00193', err)
+                self.assertIn('ERROR 00194', err)
                 self.assertIn(named, err)
                 self.assertEqual(self._files(), good)
         self.assertEqual(self._save(self._database('fresh', 700))[2], 1)
@@ -16158,7 +16514,7 @@ class TestPlexSave(unittest.TestCase):
                 self.assertNotEqual(cut, self.mp._PLEX_SAVE_WRITE_SH)
                 _, err, status = self._save(used, _PLEX_SAVE_WRITE_SH=cut)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00194', err)
+                self.assertIn('ERROR 00195', err)
                 self.assertEqual(self._files(), good)
 
     def test_a_folder_it_may_not_write_is_named(self):
@@ -16168,7 +16524,7 @@ class TestPlexSave(unittest.TestCase):
         os.chmod(self.saved, 0o500)
         _, err, status = self._save(used, _plex_archive=mock.Mock(return_value=(bytes(1 << 20), [])))
         self.assertEqual(status, 1)
-        self.assertIn('ERROR 00194', err)
+        self.assertIn('ERROR 00195', err)
         self.assertIn('Permission denied', err)
 
     def test_files_only_their_owner_reads(self):
@@ -16181,8 +16537,8 @@ class TestPlexSave(unittest.TestCase):
         name = os.path.join(self.saved, ',plex.lists.json')
         with open(name) as f:
             text = f.read()
-        for changed, code in ((re.sub(r'"saved": "[^"]*"', '"saved": "2020-01-01T00:00:00"', text), '00197'),
-                              (text[:-200], '00195'), (text.replace('"playlists": 1', '"playlists": 2'), '00195')):
+        for changed, code in ((re.sub(r'"saved": "[^"]*"', '"saved": "2020-01-01T00:00:00"', text), '00198'),
+                              (text[:-200], '00196'), (text.replace('"playlists": 1', '"playlists": 2'), '00196')):
             with self.subTest(code):
                 with open(name, 'w') as f:
                     f.write(changed)
@@ -16198,7 +16554,7 @@ class TestPlexSave(unittest.TestCase):
                 with mock.patch.object(self.mp.subprocess, 'run', return_value=done):
                     _, err, status = self._run(new, self.mp.cmd_plex_restore, None)
                 self.assertEqual(status, 1)
-                self.assertIn('ERROR 00201', err)
+                self.assertIn('ERROR 00202', err)
                 self.assertIn(said, err)
 
     def test_where_it_saves_without_a_folder_set(self):
@@ -16214,7 +16570,7 @@ class TestPlexSave(unittest.TestCase):
             db.execute("UPDATE section_locations SET root_path = '/elsewhere/library2' WHERE library_section_id = 102")
         _, err, status = self._save(used, PLEX_SAVE_DIR='')
         self.assertEqual(status, 1)
-        self.assertIn('ERROR 00189', err)
+        self.assertIn('ERROR 00190', err)
         folders = ', '.join(sorted((self.saved, '/elsewhere')))
         self.assertIn(' '.join(f'the libraries lie in 2 folders ({folders})'.split()), ' '.join(err.split()))
 
@@ -16241,9 +16597,9 @@ class TestPlexSave(unittest.TestCase):
         with open(conf, 'a') as f:
             f.write(f'PLEX_DB_PATH = {self._used()!r}\nPLEX_SAVE_DIR = {self.saved!r}\n')
         for words, rc, said in ((['--plex-save', '--dry-run'], 0, 'WOULD SAVE ,plex.history.json: 3 views'),
-                                (['--plex-save', 'library1'], 1, 'ERROR 00285'),
-                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00285'),
-                                (['--offline', '--plex-save'], 1, 'ERROR 00286')):
+                                (['--plex-save', 'library1'], 1, 'ERROR 00286'),
+                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00286'),
+                                (['--offline', '--plex-save'], 1, 'ERROR 00287')):
             with self.subTest(' '.join(words)):
                 done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True)
                 self.assertEqual((done.returncode, self._files()), (rc, {}), done.stderr)
@@ -16316,7 +16672,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00281; Plex says unwatched, whoever wrote the marker."""
+        00282; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -16363,7 +16719,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00281; the movie is watched in Plex and has no marker."""
+        00282; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -17363,7 +17719,7 @@ class TestSyncCommands(unittest.TestCase):
                 r = self._run_tool(*argv, '--dry-run')
                 self.assertIn('=== Phase 2: Syncing Plex metadata', r.stdout, "control: runs without --force")
 
-    def test_the_help_and_error_00245_name_the_same_commands(self):
+    def test_the_help_and_error_00246_name_the_same_commands(self):
         def commands(what: str, text: str) -> set[str]:
             found = re.search(what, text, re.S)
             assert found is not None, text
@@ -20309,7 +20665,7 @@ class TestARenumberedFileKeepsWhatWasWatched(unittest.TestCase):
 
     def test_new_recordings_that_plex_lists_as_one_item_are_all_sorted_in_one_run(self):
         """Six recordings of six specials were one item in Plex: one moved, and the other five each printed 'stays for
-        the next run' and ERROR 00241, 'failed to move', so the nightly run ended with 1 every night."""
+        the next run' and ERROR 00242, 'failed to move', so the nightly run ended with 1 every night."""
         numbers = {'26.10.29': 746, '26.11.05': 747, '26.11.12': 748, '26.11.19': 749, '26.11.26': 750, '26.12.10': 751}
         names = {f'Show__Topic_{number}_{day}_20-15_ard_45_TVOON.mkv': (day, number) for day, number in numbers.items()}
         for state in (self.TWICE, self.HALF, self.NEVER):
@@ -20811,8 +21167,8 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00283'), (('--naming', 'library_fr', '--rename-list', path), '00261'),
-                           (('--naming', '--revert', '--rename-list', path), '00261')):
+        for argv, code in ((('--rename-list', path), '00284'), (('--naming', 'library_fr', '--rename-list', path), '00262'),
+                           (('--naming', '--revert', '--rename-list', path), '00262')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(code, r.stdout + r.stderr)
@@ -22148,12 +22504,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00281."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00282."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00281', r.stderr)
+                self.assertNotIn('00282', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -22161,7 +22517,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00281', r.stderr)
+                    self.assertIn('ERROR 00282', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -22641,7 +22997,7 @@ class TestPlexapiRecordsStoreEpochs(unittest.TestCase):
 
 class TestListLabel(unittest.TestCase):
     """--list-label LABEL: the main parser took LABEL as the item, so the command
-    reached its own parser without a value and every call was ERROR 00267."""
+    reached its own parser without a value and every call was ERROR 00268."""
 
     def _listed(self, *words: str) -> str:
         """What my-plex prints for these words, on the fixture library with labels."""
@@ -31771,7 +32127,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.mode('grow')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00216', errs)
+        self.assertIn('ERROR 00217', errs)
         self.assertEqual(open(other).read(), 'another film')
         self.assertEqual(os.path.getsize(src), 104 * 1024)
         self.assertEqual(self.cached_path('Episode:1'), src)
@@ -32044,7 +32400,7 @@ class TestReencodeResolve(unittest.TestCase):
         self.put('Taken (2012)/taken.mkv', text='another film')
         code, out, errs = self.resolve()
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00216', errs)
+        self.assertIn('ERROR 00217', errs)
         self.assertEqual(open(os.path.join(folder, 'taken.mkv')).read(), 'another film')
         self.assertIn('.taken [reencode].reencode.DONE.mkv', os.listdir(folder))
 
@@ -32079,7 +32435,7 @@ class TestReencodeResolve(unittest.TestCase):
     def test_an_original_that_cannot_be_removed_is_kept_and_its_encode_trashed(self):
         code, out, errs, folder = self.failed_removal(original_gone=False)
         self.assertEqual(code, 1, out + errs)
-        self.assertIn('ERROR 00215', errs)
+        self.assertIn('ERROR 00216', errs)
         self.assertEqual(os.listdir(folder), ['fail [reencode].mkv'])
         self.assertEqual(self.trashed(), ['.fail [reencode].reencode.DONE.mkv'])
 
@@ -33284,7 +33640,7 @@ class TestStrictTypingBugs(unittest.TestCase):
 
         self.assertEqual(add(21), '')
         self.assertEqual(add(21), '')
-        self.assertIn('ERROR 00095 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
+        self.assertIn('ERROR 00096 [1]: Series:10 S01: season Season:22 replaces Season:21', add(22))
         self.assertEqual(mp.PLEX_Media.OBJ_BY_SERIES, {'Series:10': {'S01': 'Season:22'}})
 
     def test_a_restored_episode_keeps_its_own_number(self):
@@ -33880,7 +34236,7 @@ class TestSortToken(unittest.TestCase):
     def test_an_unknown_field_is_an_error_naming_the_fields(self):
         r, out = self._run('genre:romance', 'sort:colour')
         self.assertNotEqual(r.returncode, 0, out)
-        self.assertIn("ERROR 00125 [1]: sort:colour: no field 'colour'", out)
+        self.assertIn("ERROR 00126 [1]: sort:colour: no field 'colour'", out)
         self.assertIn('rating', out)
 
     def test_help_scope_names_the_sort_token(self):
@@ -33944,7 +34300,7 @@ _UNITTEST_SCOPES = {
                    TestDeployedCopy,
                    TestWaitForPlexScanComplete, TestErrorOutputConventions,
                    TestBrokenCrossValidation, TestEndToEnd,
-                   TestShowInfoSeasonTable, TestMismatched, TestJunk,
+                   TestShowInfoSeasonTable, TestMismatched, TestTwoShowsInOneSeries, TestJunk,
                    TestShowDirDerivation, TestPlexConnectNotRequired],
     'renumber':   [TestRenumber, TestNameSaysItsBroadcast, TestARenumberedFileKeepsWhatWasWatched],
     'move':       [TestMove],
