@@ -6830,6 +6830,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       → a date not in the list: the episode after the last one, listed or held,")
             print("         when the list is complete and one finished season goes on past it;")
             print("         else skipped.  So is a file that may repeat the day before's episode.")
+            print("       → no source has a list of the series, and all it has is in season 1: the")
+            print("         episode after the last one, when the file is more than a day later than")
+            print("         every one there (a show of one broadcast a year); else skipped.")
             print("       my-plex --help get-episode-infos has the whole rule.")
             print("    3. Rename to 'S##E## - original_filename' and move to s##/ directory.")
             print("    Sidecars (.nfo / .srt / artwork) follow the renamed video; where its")
@@ -38674,7 +38677,9 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
     year -- keeps only its own broadcast from a number.
     A series of which NO_SOURCE_LISTS_IT -- the sources were asked, and none has a
     list, as for a show broadcast once -- has nothing to prove a number wrong:
-    while all it has is in season 1, its broadcasts without a date go on there."""
+    while all it has is in season 1, its broadcasts go on there: one without a date,
+    and one more than a day later than every one there, each of which shows its
+    day.  The day after one there it may be the repeat, earlier a missing one."""
     by_date = _guide_rows_by_date(guide)
     by_number: dict[tuple[int, int], list[EpisodeTsvRow]] = {}
     days_of: dict[tuple[int, int], set[str]] = {}     # number -> the days of what has it, '' unknown
@@ -38699,6 +38704,13 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
         highest[season] = max(highest.get(season, 0), episode)
 
     only_season_1 = no_source_lists_it and not guide and highest.keys() <= {0, 1}
+    days_there = {day for (season, _episode), days in days_of.items() if season == 1 for day in days}
+
+    def is_after_the_last(date: str) -> bool:
+        """Whether DATE is more than a day later than every broadcast in season 1"""
+        if not (date and days_there and '' not in days_there):
+            return False
+        return datetime.fromisoformat(date) - datetime.fromisoformat(max(days_there)) > timedelta(days=1)
 
     answers: dict[int, EpisodeAnswer] = {}
     given: set[tuple[int, int]] = set()
@@ -38737,8 +38749,9 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
         if index in answers:
             continue
         missed = f"{request.date} is not in the episode list" if request.date else "the broadcast has no date"
-        if only_season_1 and not request.date and request.season in (None, 1):
+        if only_season_1 and request.season in (None, 1) and (not request.date or is_after_the_last(request.date)):
             highest[1] = highest.get(1, 0) + 1
+            days_there.add(request.date)
             settle(index, EpisodeSpan(1, highest[1], highest[1]))
         elif state != 'complete' and not request.guide_yes:
             refuse(index, f"{missed}, and that proves nothing: {incomplete}")

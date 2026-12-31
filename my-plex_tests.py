@@ -16,6 +16,7 @@ import sys
 import ast
 import glob
 import re
+import select
 import inspect
 import itertools
 import pickle
@@ -7415,11 +7416,17 @@ class TestSortNewCreatesASeries(unittest.TestCase):
             if keys != '\x03':
                 run.stdin.write(f'{keys}\n'.encode() if keys else b'')
                 run.stdin.close()
-            while read := os.read(run.stdout.fileno(), 65536):
-                said += read
-                if keys == '\x03' and b'Create its folder' in said:
+            pressed = False
+            while True:
+                if came := select.select([run.stdout], [], [], 5 if pressed else None)[0]:
+                    if not (read := os.read(run.stdout.fileno(), 65536)):
+                        break
+                    said += read
+                # One that lands after the question is printed and before its answer is read
+                # leaves the read waiting: pressed again, as a person would, when nothing comes.
+                if keys == '\x03' and b'Create its folder' in said and not (pressed and came):
                     run.send_signal(signal.SIGINT)
-                    keys = ''
+                    pressed = True
             overdue.cancel()
         return run.returncode, said.decode()
 
@@ -7527,7 +7534,8 @@ class TestSortNewCreatesASeries(unittest.TestCase):
         mp = _main_module()
 
         def ask(text: str, held: 'Iterable[str]' = (), no_source: bool = True) -> list[str]:
-            files = [mp.HeldFile(f'/lib/{name}.mkv', tuple(mp._parse_episode_span(name).numbers()), '', '') for name in held]
+            files = [mp.HeldFile(f'/lib/{name}.mkv', tuple(mp._parse_episode_span(name).numbers()), day, '')
+                     for name, _, day in (each.partition(' ') for each in held)]
             answers = mp.assign_episodes([], files, mp._parse_episode_requests(text), no_source).answers
             return [' '.join((answer.state, ','.join(map(str, answer.spans)))).strip() for answer in answers]
         undated = 'a\t-\t-\t-\t-\nb\t-\t-\t-\t-\n'
@@ -7537,29 +7545,70 @@ class TestSortNewCreatesASeries(unittest.TestCase):
         self.assertEqual(ask(undated, no_source=False), ['unavailable'] * 2)
         self.assertEqual(ask('a\t2017-01-23\t-\t-\t-\n'), ['unavailable'])
 
-    def test_a_request_that_failed_gives_no_number(self):
-        """Only sources that answered can say that no list exists."""
+        # A show of one broadcast a year: the next one is later than every one there.
+        def on(*days: str) -> str:
+            return ''.join(f'{day}/{n}\t{day}\t-\t-\t-\n' for n, day in enumerate(days))
+        yearly = ['S01E04 2024-12-28', 'S01E05 2025-12-27', 'S00E01']
+        self.assertEqual(ask(on('2026-12-30'), yearly), ['next S01E06'])
+        self.assertEqual(ask(on('2027-12-29', '2026-12-30'), yearly), ['next S01E07', 'next S01E06'])
+        for case, days, held, no_source in (
+                ('between two there', ['2025-06-01'], yearly, True),
+                ('the day of one there', ['2025-12-27'], yearly, True),
+                ('the day after one there: the repeat of the night', ['2025-12-28'], yearly, True),
+                ('one there shows no day', ['2026-12-30'], [*yearly, 'S01E06'], True),
+                ('a later season is there', ['2026-12-30'], [*yearly, 'S02E01 2026-01-01'], True),
+                ('a source has a list, or was not asked', ['2026-12-30'], yearly, False)):
+            with self.subTest(case):
+                self.assertEqual(ask(on(*days), held, no_source), ['unavailable'])
+        for second in ('2026-12-30', '2026-12-31'):
+            self.assertEqual(ask(on('2026-12-30', second), yearly), ['next S01E06', 'unavailable'], second)
+
+    def _sort_with_no_list(self, metadata: dict[str, str] | None = None, offline: bool = False) -> tuple[int, str]:
+        """--sort-new of the series, of which the sources answered METADATA and no list"""
         from unittest import mock
         mp = _main_module()
+        said = io.StringIO()
+        series = mp._series_of_folder(self.root, self.TITLE, 'library_fr')
+        with mock.patch.multiple(
+                mp, _load_sort_new_episodes=mock.Mock(return_value=(metadata, None)), OFFLINE=offline,
+                _sort_new_movies=mock.Mock(return_value=(0, 0, 0)), _owe_scan=mock.Mock(),
+                _trigger_plex_scan_and_refresh_cache=mock.Mock(), get_all_series_in_series_libraries=mock.Mock(return_value=[]),
+                _series_that_fit=mock.Mock(return_value=[series]), PLEX_DB_REMOTE_HOST='',
+                SORT_NEW_SCAN_LOCATIONS=['.', ',new'], _SORT_NEW_LOCATIONS_COMPILED=None), \
+                mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            failed = mp._sort_new(mock.MagicMock(redo=False, yes=True, force=False), False, self.TITLE)
+        return failed, said.getvalue()
+
+    def _put(self, folder: str, name: str, content: str = 'video') -> None:
+        os.makedirs(os.path.join(self.folder, folder), exist_ok=True)
+        with open(os.path.join(self.folder, folder, name), 'w') as f:
+            f.write(content)
+
+    def test_a_request_that_failed_gives_no_number(self):
+        """Only sources that answered can say that no list exists."""
         for metadata, offline, number in ((None, False, True), ({'_request_failed': '1'}, False, False), (None, True, False)):
             with self.subTest(metadata=metadata, offline=offline):
-                said = io.StringIO()
                 shutil.rmtree(self.folder, True)
-                os.makedirs(os.path.join(self.folder, ',new'))
-                with open(os.path.join(self.folder, ',new', 'SxxExx - Quiz Night.mkv'), 'w') as f:
-                    f.write('video')
-                series = mp._series_of_folder(self.root, self.TITLE, 'library_fr')
-                with mock.patch.multiple(
-                        mp, _load_sort_new_episodes=mock.Mock(return_value=(metadata, None)), OFFLINE=offline,
-                        _sort_new_movies=mock.Mock(return_value=(0, 0, 0)), _owe_scan=mock.Mock(),
-                        _trigger_plex_scan_and_refresh_cache=mock.Mock(), get_all_series_in_series_libraries=mock.Mock(return_value=[]),
-                        _series_that_fit=mock.Mock(return_value=[series]), PLEX_DB_REMOTE_HOST='',
-                        SORT_NEW_SCAN_LOCATIONS=['.', ',new'], _SORT_NEW_LOCATIONS_COMPILED=None), \
-                        mock.patch.dict(os.environ, self.env), \
-                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-                    failed = mp._sort_new(mock.MagicMock(redo=False, yes=True, force=False), False, self.TITLE)
+                self._put(',new', 'SxxExx - Quiz Night.mkv')
+                failed, said = self._sort_with_no_list(metadata, offline)
                 sorted_to = os.path.join(self.folder, 's01', 'S01E01 - Quiz Night.mkv')
-                self.assertEqual((failed, os.path.exists(sorted_to)), (0 if number else 1, number), said.getvalue())
+                self.assertEqual((failed, os.path.exists(sorted_to)), (0 if number else 1, number), said)
+
+    def test_a_yearly_show_s_new_recording_gets_the_number_after_the_last(self):
+        """2026's recording of a show no source lists stayed in s0x, as its day
+        is in no list.  The first year's file is empty, a lost recording."""
+        def name(year: int, day: str) -> str:
+            return f'{year}_-_Das_Jahresendquiz_{day}_20-15_ard_195_TVOON_DE.mpg.HD.avi'
+        there = [name(2021, '21.12.28'), name(2022, '22.12.30'), name(2023, '23.12.30'),
+                 name(2024, '24.12.28'), name(2025, '25.12.27')]
+        for number, file in enumerate(there, start=1):
+            self._put('s01', f'S01E{number:02d} - {file}', 'video' if number > 1 else '')
+        new = name(2026, '26.12.30')
+        self._put(',new', new)
+        failed, said = self._sort_with_no_list()
+        self.assertEqual((failed, sorted(os.listdir(os.path.join(self.folder, 's01')))[5:]), (0, [f'S01E06 - {new}']), said)
+        self.assertIn('[next] 2026-12-30 -> ', said)
 
 
 class TestMissingOffline(unittest.TestCase):
