@@ -9219,6 +9219,95 @@ class TestUnmatched(unittest.TestCase):
         self.assertIn('--resolve', result.stdout)
 
 
+class TestNoMatchByChoice(unittest.TestCase):
+    """A series whose match was taken away (guid 'tv.plex.agents.none://', as the split of
+    two shows in one series leaves it) needs no page of the web: 2026-12-31 the nightly
+    refresh left an episodes.err in the folder of one, 'use Plex > Fix Match'."""
+
+    NONE = 'tv.plex.agents.none://10'
+    LOCAL = 'local://10'
+
+    def setUp(self) -> None:
+        self.mp = _main_module()
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+        self.err = os.path.join(self.dir, 'episodes.err')
+
+    def _records(self, guid: str) -> dict[str, Any]:
+        """One yearly series with GUID, its season and one episode."""
+        return {
+            'Series:10': {'id': 10, 'type': 'Series', 'title': 'Tagesschau', 'library': 'library1',
+                          'file': self.dir, 'guid': guid, 'external_ids': {}},
+            'Season:11': {'id': 11, 'type': 'Season', 'title': 'Season 1', 'library': 'library1',
+                          'series_key': 'Series:10'},
+            'Episode:12': {'id': 12, 'type': 'Episode', 'title': 'Episode 2', 'library': 'library1',
+                           'series_key': 'Series:10', 'file': os.path.join(self.dir, 's01', 'S01E02.mkv')},
+        }
+
+    def _refresh(self, guid: str, found: tuple[dict[str, Any], list[Any]] = ({}, [])) -> list[Any]:
+        """What --update-cache does for the series when the source answers FOUND: the
+        failures it counts."""
+        mp = self.mp
+        with mock.patch.object(mp, 'scrape_episodes', return_value=found), \
+             mock.patch.multiple(mp, PLEX_DB_REMOTE_HOST='', _TSV_FAILED_SHOWS=[], _TSV_STATS=dict(mp._TSV_STATS)), \
+             mock.patch.multiple(mp.PLEX_Media, OBJ_BY_ID=self._records(guid), OBJ_BY_SERIES_EPISODES={}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            mp._ensure_tsv_and_normalize_episodes({'10': {}}, 'library1')
+            return list(mp._TSV_FAILED_SHOWS)
+
+    def _unmatched(self, guid: str, *keys: str) -> tuple[int, str]:
+        """--unmatched over KEYS: the number it returns, and what it prints."""
+        out = io.StringIO()
+        with mock.patch.multiple(self.mp.PLEX_Media, OBJ_BY_ID=self._records(guid), _cache_missing_guid=False), \
+             contextlib.redirect_stdout(out):
+            return self.mp.PLEX_Media._list_unmatched(list(keys), None), out.getvalue()
+
+    def test_each_refresh_leaves_no_episodes_err(self):
+        with open(self.err, 'w', encoding='utf-8') as f:
+            f.write('error_type: no_external_ids\n')
+        for run in ('the first refresh', 'the next one'):
+            self.assertEqual(self._refresh(self.NONE), [], run)
+            self.assertFalse(os.path.exists(self.err), run)
+
+    def test_a_failed_request_is_still_recorded(self):
+        failed = self._refresh(self.NONE, ({'_request_failed': 'timed out'}, []))
+        self.assertEqual([f[1] for f in failed], ['scrape_failed'])
+        self.assertTrue(os.path.exists(self.err))
+
+    def test_a_series_plex_did_not_find_still_gets_its_episodes_err(self):
+        self.assertEqual([f[1] for f in self._refresh(self.LOCAL)], ['no_external_ids'])
+        self.assertTrue(os.path.exists(self.err))
+
+    def test_unmatched_leaves_it_out_and_says_so(self):
+        count, out = self._unmatched(self.NONE, 'Series:10')
+        self.assertEqual((count, out.strip()), (0, 'Nothing to match: 1 item(s) have no match by choice.'))
+
+    def test_unmatched_over_a_series_episodes_looks_at_the_series(self):
+        """A scope naming one series holds its episodes: --unmatched skipped them and
+        said 'All items are matched' of a series Plex had not matched."""
+        for keys in (['Episode:12'], ['Season:11'], ['Series:10', 'Season:11', 'Episode:12']):
+            count, out = self._unmatched(self.LOCAL, *keys)
+            self.assertEqual(count, 1, keys)
+            self.assertIn('Series:10', out)
+
+    def test_the_unmatched_filter_leaves_it_out(self):
+        _label, matches = self.mp.PLEX_Media._parse_filter_sub_expr('--unmatched')
+        self.assertFalse(matches(self._records(self.NONE)['Series:10'], {}))
+        self.assertTrue(matches(self._records(self.LOCAL)['Series:10'], {}))
+        self.assertTrue(matches(self._records('plex://show/1')['Series:10'], {}))
+
+    def test_info_advises_no_rematch(self):
+        records = self._records(self.NONE)
+        for fields, shown in (([], ''), (['Match'], f'Match:\tnone, by choice ({self.NONE})\n')):
+            out = io.StringIO()
+            with mock.patch.multiple(self.mp.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_SERIES={}, OBJ_BY_SERIES_EPISODES={}), \
+                 mock.patch.object(self.mp, 'INFO_FIELDS', {'series': fields}), \
+                 mock.patch.object(self.mp, 'resolve_cache_items', return_value=[('Series:10', records['Series:10'])]), \
+                 contextlib.redirect_stdout(out):
+                self.mp.show_item_info('Series:10')
+            self.assertEqual(''.join(line for line in out.getvalue().splitlines(True) if 'Match' in line), shown)
+
+
 class TestSortNewScanLocations(unittest.TestCase):
     """v2.58: SORT_NEW_SCAN_LOCATIONS config + _parse_sort_new_locations()."""
 
@@ -34278,7 +34367,7 @@ _UNITTEST_SCOPES = {
     'rename':     [TestRename, TestRenameShared],
     'commands':   [TestNearMissFlag, TestStrayWordRefused, TestRemoveCommand, TestRemoveWithTry, TestDeleteRequiresRemove, TestScan,
                    TestTrashNotRemove,
-                   TestSortNew, TestSortNewDatePrecedence, TestSortNewSeasonWrapper, TestSortNewScanLocations, TestUnmatched, TestUnsorted,
+                   TestSortNew, TestSortNewDatePrecedence, TestSortNewSeasonWrapper, TestSortNewScanLocations, TestUnmatched, TestNoMatchByChoice, TestUnsorted,
                    TestUncollectedResolveOutcome],
     'tools':      [TestSshOptions, TestRunToolLocally, TestRunToolOnPLEXServer, TestNoSshWithoutAHost],
     'quiet':      [TestQuiet],

@@ -897,6 +897,19 @@ def media_record(key: str) -> MediaRecord | None:
     return record
 
 
+# The agents that match nothing, by their name in a guid and in a library's settings.
+AGENTS_WITHOUT_A_MATCH: Final = ('com.plexapp.agents.none', 'tv.plex.agents.none')
+
+
+def has_no_match_by_choice(record: Mapping[str, object]) -> bool:
+    """True for an item somebody took the match away from (Plex > Unmatch, --mismatched
+    --resolve's split) or that lies in a personal-media library: no page of the web
+    describes it, and Fix Match has none to offer. An item Plex looked for and did not
+    find ('local://') is not one."""
+    agent = str(record.get('guid') or '').partition('://')[0]
+    return agent in AGENTS_WITHOUT_A_MATCH and not record.get('external_ids')
+
+
 class ScrapedEpisode(TypedDict):
     title: str
     date: str
@@ -5544,6 +5557,11 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("             or empty guid")
             print("             or Series with no external IDs")
             print("  Matched:   guid starts with 'plex://' (successfully identified)")
+            print("  Not listed: no match by choice -- taken away with Plex > Unmatch or by")
+            print("             --mismatched --resolve's split, or a personal-media library")
+            print("             (guid starts with 'tv.plex.agents.none://' or")
+            print("             'com.plexapp.agents.none://')")
+            print("  An episode or a season in SCOPE stands for its series.")
             print()
             print("  Requires --update-cache --force-plex once to populate guid.")
             print()
@@ -25894,6 +25912,9 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
                             print(f"    Fallback: {series_title} ({_meta['_fallback_from']} → {_meta.get('source', '?')})")
                     # Success — clear any previous error
                     clear_episodes_err(series_dir)
+                elif not tsv_episodes and has_no_match_by_choice(series_dict):
+                    # No source lists it, and none has to: --sort-new numbers it by its own files.
+                    clear_episodes_err(series_dir)
                 elif not tsv_episodes:
                     # Classify the failure
                     error_type, message = _classify_tsv_error(
@@ -26669,7 +26690,7 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                 PLEX_Library.OBJ_DICT[library_name] = lib_obj
                 PLEX_Library.OBJ_DICT_TYPE[library_name] = l_type
                 lib_agent = cached_library_stats.get('agent', {}).get(library_name, '')
-                is_personal = lib_agent in ('com.plexapp.agents.none', 'tv.plex.agents.none')
+                is_personal = lib_agent in AGENTS_WITHOUT_A_MATCH
                 if l_type in PLEX_Library.SUPPORTED_TYPES and not is_personal:
                     PLEX_Library.OBJ_DICT_SUPPORTED[library_name] = lib_obj
 
@@ -27413,7 +27434,7 @@ class PLEX_Library(PLEX_OBJ_TYPE_ABC):
                     PLEX_Library.OBJ_DICT_TYPE[lib_obj.title] = _plex_type(lib_obj.type)  # pyright: ignore[reportArgumentType] -- _plex_type returns a str; drop this once it is annotated
 
                     # Only add movie and series libraries with a real metadata agent to SUPPORTED
-                    is_personal = lib_obj.agent in ('com.plexapp.agents.none', 'tv.plex.agents.none')
+                    is_personal = lib_obj.agent in AGENTS_WITHOUT_A_MATCH
                     if lib_obj.type in ['movie', 'show'] and not is_personal:
                         PLEX_Library.OBJ_DICT_SUPPORTED[lib_obj.title] = lib_obj
 
@@ -30615,14 +30636,18 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
     def _list_unmatched(obj_keys: list[str], library_name: str | None) -> int:
         """List items needing rematch in Plex: local:// guid (never matched) or
         matched but missing external IDs (no TMDB/TVDB → can't scrape episodes).
-        Returns count of unmatched items."""
+        An episode or a season stands for its series. An item without a match by
+        choice needs none. Returns count of unmatched items."""
         if getattr(PLEX_Media, '_cache_missing_guid', False):
             print("  WARNING: Cache is missing 'guid' field — run: my-plex --update-cache --force-plex", file=sys.stderr)
             return 0
         unmatched: list[tuple[str, int | str, str, str, str, str]] = []       # (obj_type, plex_id, title, library, filepath, reason)
         missing_guid_count = 0
+        by_choice_count = 0
         seen_keys: set[str] = set()
-        for key in obj_keys:
+        for scope_key in obj_keys:
+            in_scope = media_record(scope_key)
+            key = (in_scope.get('series_key') if in_scope else None) or scope_key
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -30633,6 +30658,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if obj_type not in ('Movie', 'Series'):
                 continue
             if library_name and obj.get('library') != library_name:
+                continue
+            if has_no_match_by_choice(obj):
+                by_choice_count += 1
                 continue
             guid = obj.get('guid', '')
             title = obj.get('title', '?')
@@ -30656,7 +30684,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         if not unmatched:
             scope = f" in '{library_name}'" if library_name else ""
-            if missing_guid_count == 0:
+            if missing_guid_count == 0 and by_choice_count:
+                print(f"  Nothing to match{scope}: {by_choice_count} item(s) have no match by choice.")
+            elif missing_guid_count == 0:
                 print(f"  All items{scope} are matched — every item was identified by a Plex metadata agent.")
             return 0
 
@@ -33161,6 +33191,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         return True
                     if g.startswith('local://'):
                         return True
+                    if has_no_match_by_choice(obj):
+                        return False
                     if obj.get('type') == 'Series' and not (obj.get('external_ids') or {}):
                         return True
                     return False
@@ -51208,6 +51240,9 @@ def show_item_info(identifier: str | None, table_only: bool = False) -> None:
         elif not guid:
             # Empty/missing guid: pre-v1.x cache OR Plex DB has no guid row.
             print(f"Match:\t⚠ no guid in cache — run --update-cache --force-plex to refresh")
+        elif has_no_match_by_choice(obj):
+            if 'Match' in visible:
+                print(f"Match:\tnone, by choice ({guid})")
         elif not ext_ids:
             print(f"Match:\t⚠ Matched ({guid}) but no external IDs — rematch in Plex recommended")
         elif 'Match' in visible:
