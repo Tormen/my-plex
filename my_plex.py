@@ -93,7 +93,7 @@ SCRIPT_LICENSE_URL   = "https://www.gnu.org/licenses/gpl-3.0.html"
 import os
 import subprocess
 import sys
-from typing import IO, Any, Callable, Final, Literal, NoReturn, TYPE_CHECKING, TypedDict, cast, get_args
+from typing import IO, Any, Callable, Final, Literal, NoReturn, TextIO, TYPE_CHECKING, TypedDict, cast, get_args
 
 import my_plex_boot as _boot
 import my_term  # every key prompt: the house key line (my-term's; in a checkout a link to it)
@@ -4644,7 +4644,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  Interactive wizard to fix missing audio language tags:")
             print("  - For each item, one key: a language (E=English, D=German, F=French, etc.),")
-            print("    [w] a custom ISO 639-2 code, [s]kip, [u]ndo the last pending choice,")
+            print("    [3] another language by its 3-letter ISO 639-2 code, [w]rite a note,")
+            print("    [b]ack with your words (skips it), [s]kip, [u]ndo the last pending choice,")
             print("    [A] apply the pending choices and continue, [q]uit applying them,")
             print("    [Q] cancel discarding them (asks first when any are pending)")
             print("  - A file that needs a remux first: [r]emux it, [s]kip, [q]uit, [Q] cancel")
@@ -5496,10 +5497,12 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  Interactive picker per item:")
             print("    1-N     pick candidate N")
+            print("    Y       type the year by hand")
+            print("    w       write a note; the question is asked again")
+            print("    b       send the question back with your words; skips this item")
             print("    s       skip this item")
-            print("    yYYYY   enter year manually (e.g. 'y2019')")
+            print("    v       view the wrapper's contents ('ls' via SSH)")
             print("    q       quit and process queued renames so far")
-            print("    ?       'ls' the wrapper contents via SSH")
             print()
             print("  --auto    Skip the picker when the top candidate is")
             print("            confident enough — see auto-pick rule below.")
@@ -5691,13 +5694,17 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  For each title-vs-directory mismatched Series, queries Plex's own")
             print("  metadata agent (series.matches) for candidates matching the directory")
             print("  name, then offers a picker:")
-            print("    1-N) pick a candidate")
-            print("    t<title>) re-query Plex with a new title")
-            print("    id:tvdb:NNNNN | id:tmdb:NNNNN | id:imdb:ttNNNNN")
-            print("       Look up the ID on TVDB / TMDB / IMDB, fetch real title+year,")
-            print("       synthesize a searchResult guid, feed to fixMatch.")
-            print("       Use this when Plex's agent doesn't know the show.")
-            print("    s) skip   q) quit & process so far")
+            print("    1-N     pick candidate N")
+            print("    t       type another title, for Plex's agent")
+            print("    T       type another title, for the online engines")
+            print("    i       type its id: tvdb:NNNNN, tmdb:NNNNN or imdb:ttNNNNN.")
+            print("            Looks the ID up on TVDB / TMDB / IMDB, fetches the real title+year,")
+            print("            synthesizes a searchResult guid and feeds it to fixMatch.")
+            print("            Use this when Plex's agent doesn't know the show.")
+            print("    w       write a note; the question is asked again")
+            print("    b       send the question back with your words; skips this series")
+            print("    s       skip this series")
+            print("    q       quit and process so far")
             print()
             print("  With --auto, top hit is picked silently when conf >= "
                   f"{UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT}% and clearly")
@@ -8681,22 +8688,132 @@ def stop_requested() -> bool:
     """A Ctrl-C came: a loop under ctrl_c_stops_between_items stops here."""
     return _interrupted
 
+def _notes_folder() -> str | None:
+    """Where the words written at a question are kept, made 0700 when missing;
+    my-plex never sends, reads or deletes them.  None, after a warning, when
+    it cannot be made."""
+    folder = os.path.join(_data_home(), '.my-plex', 'notes')
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    except OSError as e:
+        print(f"WARNING: no note can be written: {folder}: {e.strerror or e}", file=sys.stderr)
+        return None
+    return folder
+
+
+def _keep_words(words: my_term.Edited, folder: str, question: str, *, back: bool) -> bool:
+    """WORDS, written at QUESTION, as a file in FOLDER; one that cannot be
+    written is shown instead, so they are not lost.  False when there are none.
+    Said on stderr: stdout may be piped away."""
+    if not (words.text.strip() or words.images):
+        print("nothing written -- no note kept", file=sys.stderr, flush=True)
+        return False
+    ns = time.time_ns()
+    stamp = time.strftime('%Y-%m-%d_%H%M%S', time.localtime(ns // 10**9))
+    path = os.path.join(folder, f"{stamp}.{ns % 10**9:09d}.txt")
+    images = ''.join(f"[image {n}]: {image}\n" for n, image in enumerate(words.images, 1))
+    try:
+        _write_atomically(path, f"{'sent back' if back else 'a note'}, at my-plex's question: {question}\n\n"
+                                f"{words.text}\n{images}")
+    except OSError as e:
+        print(f"WARNING: your words could not be kept ({e.strerror or e}):\n{words.text}", file=sys.stderr, flush=True)
+    else:
+        print(f"your words are kept in {path}", file=sys.stderr, flush=True)
+    return True
+
+
+def _write_words(question: str, *, back: bool, out: TextIO | None = None) -> bool:
+    """The person's words at QUESTION, a note or (BACK) sending it back,
+    written in the editor (on OUT, default stdout) and kept.  False when there
+    are none."""
+    folder = _notes_folder()
+    if folder is None:
+        return False
+    words = my_term.edit("your words sending it back" if back else "your note", folder, info=question,
+                         stdout=out)
+    return _keep_words(words or my_term.Edited("", ()), folder, question, back=back)
+
+
 def ask_key(question: str, keys: Sequence[str], labels: Mapping[str, str] | None = None, *,
-            quiet: Sequence[str] = (), mark: Mapping[str, str] | None = None,
+            sent_back: str, about: str = "", quiet: Sequence[str] = (), mark: Mapping[str, str] | None = None,
             submenu: bool = False, discards: Callable[[], int] | None = None) -> str:
     """One of KEYS, read without Enter on the house key line (my_term.Prompt:
     shared labels for the house keys, LABELS for the others), QUESTION first on
     the same line; the key read is echoed so the line ends.  q quits applying
     what is pending, Q cancels: DISCARDS counts what Q would throw away, and
-    with more than none Q asks 'are you sure' first.  Input that is no
-    terminal gives one key per line.  Ctrl-C raises KeyboardInterrupt, the end
-    of the input EOFError -- the caller decides what either means."""
-    if question:
-        print(question, end=' ', flush=True)
-    key = my_term.Prompt(keys, labels, quiet=quiet, mark=mark, submenu=submenu, discards=discards).read()
-    assert key is not None  # read() without a wait returns a key
-    print(key, flush=True)
-    return key
+    with more than none Q asks 'are you sure' first.
+
+    At a terminal w and b are offered too: w writes a note and QUESTION is
+    asked again; b sends it back with the person's words and counts as
+    SENT_BACK, the one of KEYS that does nothing.  ABOUT names in a kept note
+    what QUESTION alone does not say, the film asked about.
+
+    Input that is no terminal gives one key per line.  Ctrl-C raises
+    KeyboardInterrupt, the end of the input EOFError -- the caller decides
+    what either means."""
+    assert sent_back in keys, sent_back
+    offered, marks = list(keys), dict(mark or {})
+    if sys.stdin.isatty():
+        # in the house order: behind y n and the caller's own keys, before s q Q
+        at = next((i for i, k in enumerate(keys) if k in my_term.KEY_LABELS and k not in 'yno'), len(keys))
+        offered[at:at] = ['w', 'b']
+        if sent_back != my_term.KEY_ESC:
+            marks['b'] = f"({(labels or {}).get(sent_back) or my_term.KEY_LABELS[sent_back]})"
+    while True:
+        print(question, end='' if question.endswith('\n') else ' ', flush=True)
+        key = my_term.Prompt(offered, labels, quiet=quiet, mark=marks, submenu=submenu, discards=discards).read()
+        assert key is not None  # read() without a wait returns a key
+        print(key, flush=True)
+        if key not in ('w', 'b'):
+            return key
+        if _write_words(f"{about}\n{question.strip()}".strip(), back=key == 'b') and key == 'b':
+            return sent_back
+
+
+def ask_line(question: str, *, choices: Sequence[str] = (), about: str = "", submenu: bool = False) -> str | None:
+    """A line typed at QUESTION ('' for a bare Enter), edited in place; Tab
+    completes from CHOICES.  None when it was not answered.
+
+    At a terminal Ctrl+W writes a note, and QUESTION is asked again with what
+    was typed so far; Esc sends it back with the person's words (ABOUT: as in
+    ask_key).  In a SUBMENU, a line a key of ask_key opened, Esc goes back to
+    that prompt, which has its own b.  Ctrl-C raises KeyboardInterrupt, the
+    end of the input EOFError."""
+    prompt = ''.join(c if c.isprintable() else '?' for c in question) + ': '
+    typed = ''
+    while True:
+        answer, how = my_term.line(prompt, typed, choices, write_key=True)
+        if how == 'eof':
+            raise EOFError
+        if how == 'enter':
+            return answer.strip()
+        if how == 'esc' and (submenu or not sys.stdin.isatty()):
+            return None
+        if _write_words(f"{about}\n{question}".strip(), back=how == 'esc') and how == 'esc':
+            return None
+        typed = answer
+
+
+def ask_secret(what: str) -> str | None:
+    """WHAT, a secret typed hidden, never part of a note; asked on stderr when
+    stdout is piped away.  At a terminal Ctrl+W writes a note and it is asked
+    again; Esc sends it back with the person's words: None, as is the end of
+    the input."""
+    out = sys.stdout if sys.stdout.isatty() else sys.stderr
+    folder = _notes_folder()
+    write = None if folder is None else my_term.Write("your note", folder, info=what)
+    while True:
+        try:
+            got = my_term.secret(f"{what} (not echoed): ", stdout=out, write=write)
+        except EOFError:
+            return None
+        if isinstance(got, str):
+            return got.strip()
+        if got is None:
+            if _write_words(what, back=True, out=out):
+                return None
+        elif folder is not None:
+            _keep_words(got, folder, what, back=False)
 
 
 def _nobody_answers() -> bool:
@@ -8705,8 +8822,8 @@ def _nobody_answers() -> bool:
 
 
 def confirmed(question: str) -> bool:
-    """QUESTION answered [y]es or [n]o; Enter is no (the old [y/N])."""
-    return ask_key(question, ['y', 'n', my_term.KEY_RETURN], {my_term.KEY_RETURN: 'no'},
+    """QUESTION answered [y]es or [n]o; Enter and sent [b]ack are no."""
+    return ask_key(question, ['y', 'n', my_term.KEY_RETURN], {my_term.KEY_RETURN: 'no'}, sent_back='n',
                    quiet=[my_term.KEY_RETURN], mark={'n': '(Enter)'}) == 'y'
 
 
@@ -16865,7 +16982,8 @@ def cmd_bad_structure_resolve(scope: str | list[str] | None = None, auto: bool =
                 print("  flatten = move src_dir's contents up into the wrapper (aborts on a filename collision);")
                 print("  view = ls -la of the wrapper")
                 while True:
-                    pick = ask_key("  Flatten it?", ['f', 's', 'v', 'q'], {'f': 'flatten anyway'})
+                    pick = ask_key("  Flatten it?", ['f', 's', 'v', 'q'], {'f': 'flatten anyway'},
+                                   sent_back='s', about=wrapper)
                     if pick == 'v':
                         _host, _, _ = determine_remote_host(filepath)
                         _ls = _shlex.quote(wrapper)
@@ -17388,8 +17506,8 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
          in cascade order.
       2. In --auto mode, silently pick the top candidate if its score >=
          UNMATCHED_RESOLVE_AUTO_CONFIDENCE_PCT AND it's clearly ahead of #2.
-      3. Otherwise show a numbered picker.  Keys: 1-N pick, s skip,
-         yYYYY manual year, q quit, ? show on-disk contents.
+      3. Otherwise show a numbered picker.  Keys: 1-N pick, Y the year by
+         hand, s skip, v view the wrapper's contents, q quit.
       4. Queue (src_wrapper, dest_wrapper) rename pairs.
       5. At end, print a confirmation table and execute all renames in one
          SSH session (using ControlMaster multiplexing — see v2.5).
@@ -17585,22 +17703,24 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
         # Interactive picker
         for idx, (cand, score) in enumerate(scored, 1):
             _print_candidate_row(idx, cand, score)
-        print(f"  s) skip   yYYYY) enter year manually   q) quit & process renames so far   ?) ls wrapper contents")
+        picks = {str(n): 'pick' for n in range(1, len(scored) + 1)}
         while True:
+            by_hand: str | None = None
             try:
-                choice = input("  pick> ").strip()
+                choice = ask_key("  Which one is it?", [*picks, 'Y', 's', 'v', 'q'], {**picks, 'Y': 'year by hand'},
+                                 sent_back='s', about=f"{key} {title}", mark={'v': "(the wrapper's contents)"})
+                if choice == 'Y':
+                    by_hand = ask_line("Its year, 4 digits", about=f"{key} {title}", submenu=True)
             except (EOFError, KeyboardInterrupt) as e:
                 wizard_stopped("00081", e, "--unmatched --resolve",
                                f"{len(rename_queue)} queued rename(s) discarded, none applied")
-            if not choice:
-                continue
-            if choice.lower() == 'q':
+            if choice == 'q':
                 quit_early = True
                 break
-            if choice.lower() == 's':
+            if choice == 's':
                 skipped.append((key, 'user-skipped'))
                 break
-            if choice == '?':
+            if choice == 'v':
                 # Show wrapper contents via SSH so user knows what's there
                 try:
                     cmd = [*_ssh_args(PLEX_DB_REMOTE_HOST), f"ls -1 {shlex.quote(wrapper)}"]
@@ -17610,9 +17730,13 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
                 except (OSError, subprocess.SubprocessError) as e:
                     print(f"      (ls failed: {e})")
                 continue
-            m = re.match(r'^y(\d{4})$', choice, re.IGNORECASE)
-            if m:
-                year = int(m.group(1))
+            if choice == 'Y':
+                if not by_hand:
+                    continue
+                if re.fullmatch(r'[0-9]{4}', by_hand) is None:
+                    print(f"  ⚠ not a year of 4 digits: {by_hand!r}")
+                    continue
+                year = int(by_hand)
                 # No candidate title here; keep original head, just add year
                 # (+ optional audio-lang marker if inferred from filenames).
                 new_wrapper = _add_year_to_wrapper(wrapper, year,
@@ -17620,27 +17744,25 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
                 print(f"  ✓ manual year {year}  → rename to: {os.path.basename(new_wrapper)}")
                 rename_queue.append((key, obj, wrapper, new_wrapper, year, None))
                 break
-            if choice.isdigit() and 1 <= int(choice) <= len(scored):
-                cand, score = scored[int(choice) - 1]
-                year = cand.get('year')
-                if not year:
-                    print(f"  ⚠ candidate has no year — enter manually with yYYYY")
-                    continue
-                # Always rebuild from candidate's canonical title — same
-                # reasoning as the auto-pick branch above.
-                new_wrapper = _add_year_to_wrapper(
-                    wrapper, year,
-                    canonical_title=cand.get('title'),
-                    audio_lang_marker=_lang_marker,
-                )
-                if new_wrapper == wrapper:
-                    print(f"  ⚠ no rename needed (already canonical) — skipping")
-                    skipped.append((key, 'already-canonical'))
-                    break
-                print(f"  ✓ #{choice} [{cand['engine']}] {cand['title']} ({year})  conf={score}  → rename to: {os.path.basename(new_wrapper)}")
-                rename_queue.append((key, obj, wrapper, new_wrapper, year, cand.get('tmdb_id')))
+            cand, score = scored[int(choice) - 1]
+            year = cand.get('year')
+            if not year:
+                print(f"  ⚠ candidate has no year — Y takes one by hand")
+                continue
+            # Always rebuild from candidate's canonical title — same
+            # reasoning as the auto-pick branch above.
+            new_wrapper = _add_year_to_wrapper(
+                wrapper, year,
+                canonical_title=cand.get('title'),
+                audio_lang_marker=_lang_marker,
+            )
+            if new_wrapper == wrapper:
+                print(f"  ⚠ no rename needed (already canonical) — skipping")
+                skipped.append((key, 'already-canonical'))
                 break
-            print(f"  (unrecognized — use 1-{len(scored)}, s, yYYYY, q, or ?)")
+            print(f"  ✓ #{choice} [{cand['engine']}] {cand['title']} ({year})  conf={score}  → rename to: {os.path.basename(new_wrapper)}")
+            rename_queue.append((key, obj, wrapper, new_wrapper, year, cand.get('tmdb_id')))
+            break
         if quit_early:
             break
 
@@ -17733,7 +17855,7 @@ def cmd_unmatched_resolve(scope: str | list[str] | None = None, auto: bool = Fal
         # the run without a rename, as no finished one.
         while True:
             try:
-                confirm = ask_key(f"Execute {len(rename_queue)} rename(s) via SSH?", ['y', 'n', 'e'])
+                confirm = ask_key(f"Execute {len(rename_queue)} rename(s) via SSH?", ['y', 'n', 'e'], sent_back='n')
             except (EOFError, KeyboardInterrupt) as e:
                 wizard_stopped("00082", e, "--unmatched --resolve",
                                f"{len(rename_queue)} queued rename(s) discarded, none applied")
@@ -18325,34 +18447,39 @@ def cmd_mismatched_resolve(scope: str | list[str] | None = None, auto: bool = Fa
             # 5. Interactive picker.
             for idx, (cand, score) in enumerate(scored, 1):
                 _print_candidate_row(idx, cand, score)
-            print(f"  1-{len(scored)}) pick   t<title>) re-query Plex agent   T<title>) re-query online engines")
-            print(f"  id:tvdb:NNNNN | id:tmdb:NNNNN | id:imdb:ttNNNNN) force-match an external ID")
-            print(f"  s) skip   q) quit & process so far")
+            picks = {str(n): 'pick' for n in range(1, len(scored) + 1)}
+            typed: str | None = None
+            about = f"{key} {dir_name}"
             try:
-                choice = input("  pick> ").strip()
+                choice = ask_key("  Which one is it?", [*picks, 't', 'T', 'i', 's', 'q'],
+                                 {**picks, 't': 'new title for the Plex agent', 'T': 'new title for the online engines',
+                                  'i': 'external id'}, sent_back='s', about=about)
+                if choice in ('t', 'T'):
+                    typed = ask_line("The title to look for", about=about, submenu=True)
+                elif choice == 'i':
+                    typed = ask_line("Its id, as tvdb:NNNNN, tmdb:NNNNN or imdb:ttNNNNN", about=about, submenu=True)
             except (EOFError, KeyboardInterrupt) as e:
                 stop = e   # the fixMatches done stay: scan, log and summary below, then the stop
                 quit_early = True
                 break
-            if not choice:
-                continue
-            if choice.lower() == 'q':
+            if choice == 'q':
                 quit_early = True
                 break
-            if choice.lower() == 's':
+            if choice == 's':
                 skipped += 1
                 skipped_this = True
                 log_payload['actions'].append({'key': key, 'dir': dir_name, 'status': 'skip', 'reason': 'user-skipped'})
                 break
-            # (a) t<title> — re-query Plex agent.
-            #     T<title> — re-query online engines (TMDB/TVDB/fernsehserien.de).
-            if choice[:1] in ('t', 'T') and len(choice) > 1 and choice[1] in (' ', ':', '='):
-                new_q = choice[2:].strip()
-                if not new_q:
-                    print(f"  ? empty title after {choice[:1]!r} — try again")
-                    continue
-                _clean_q = new_q
-                if choice[:1] == 't':
+            if choice in picks:
+                chosen = scored[int(choice) - 1][0]
+                break
+            if not typed:
+                continue    # no title, no id: the picker again
+            # (a) t — re-query Plex agent with another title.
+            #     T — re-query online engines (TMDB/TVDB/fernsehserien.de).
+            if choice in ('t', 'T'):
+                _clean_q = typed
+                if choice == 't':
                     raw_results, err = _query_agent(_clean_q)
                     if err:
                         print(f"  ⚠ series.matches() failed: {err}")
@@ -18402,10 +18529,10 @@ def cmd_mismatched_resolve(scope: str | list[str] | None = None, auto: bool = Fa
                     for idx, (cand, score) in enumerate(scored, 1):
                         _print_candidate_row(idx, cand, score)
                 continue
-            # (b) id:<provider>:<id> — look up the ID on the real engine
+            # (b) i, <provider>:<id> — look up the ID on the real engine
             # (TMDB / TVDB / IMDB), fetch real title/year, then construct
             # a synthetic searchResult Plex's fixMatch can consume.
-            m_id = re.match(r'^id:(tvdb|tmdb|imdb):([A-Za-z0-9]+)\s*$', choice, re.IGNORECASE)
+            m_id = re.fullmatch(r'(tvdb|tmdb|imdb):([A-Za-z0-9]+)', typed, re.IGNORECASE)
             if m_id:
                 provider = m_id.group(1).lower()
                 ext_id   = m_id.group(2)
@@ -18432,10 +18559,7 @@ def cmd_mismatched_resolve(scope: str | list[str] | None = None, auto: bool = Fa
                 chosen = rec
                 print(f"  ✓ MANUAL pick → guid {msr.guid}")
                 break
-            if choice.isdigit() and 1 <= int(choice) <= len(scored):
-                chosen = scored[int(choice) - 1][0]
-                break
-            print(f"  ? unrecognised input: {choice!r}")
+            print(f"  ? not an id of tvdb, tmdb or imdb: {typed!r}")
 
         if quit_early:
             break
@@ -18734,36 +18858,34 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
             # otherwise prompt for retry / proceed-anyway / skip.
             if movie_hits and not tv_hits:
                 break
-            print(f"  T<title>) retry with new query")
+            _keys = {'t': 'another title'}
             if movie_hits:
-                print(f"  p) proceed with the {len(movie_hits)} movie hit(s) above (ignore TV noise)")
-            print(f"  s) skip this Series   q) quit")
+                _keys['p'] = f"proceed with the {len(movie_hits)} movie hit(s), not the TV ones"
+            _new_title: str | None = None
             try:
-                _c = input("  pick> ").strip()
+                _c = ask_key("  How to go on with this series?", [*_keys, 's', 'q'], _keys,
+                             sent_back='s', about=f"{key} {_clean_q}")
+                if _c == 't':
+                    _new_title = ask_line("The title to look for", about=f"{key} {_clean_q}", submenu=True)
             except (EOFError, KeyboardInterrupt) as e:
                 stop = e   # what is done stays: log and summary below, then the stop
                 quit_early = True
                 break
-            if not _c:
-                continue
-            if _c.lower() == 'q':
+            if _c == 'q':
                 quit_early = True
                 break
-            if _c.lower() == 's':
+            if _c == 's':
                 _confirmation_skip = True
                 log_payload['actions'].append({'key': key, 'status': 'skip',
                                                'reason': 'tmdb-tv-hits-present' if tv_hits else 'tmdb-empty',
                                                'tv_count': len(tv_hits), 'movie_count': len(movie_hits)})
                 break
-            if _c.lower() == 'p' and movie_hits:
+            if _c == 'p':
                 # Operator overrides the TV-noise gate.  Clear TV hits so the
                 # downstream logic treats this as confident Series-of-Movies.
                 tv_hits = []
                 break
-            if _c[:1] in ('t', 'T') and len(_c) > 1 and _c[1] in (' ', ':', '='):
-                _clean_q = _c[2:].strip() or _clean_q
-                continue
-            print(f"  ? unrecognised input: {_c!r}")
+            _clean_q = _new_title or _clean_q
         if quit_early:
             break
         if _confirmation_skip:
@@ -18773,14 +18895,16 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
         # 3. Target library selection.
         default_target = target_map.get(lib_name) or ''
         print()
-        print(f"  Target Movie library (default: {default_target or '(none — type below)'}): ", end='')
         try:
-            chosen_target = input().strip() or default_target
+            chosen_target = ask_line(f"Target Movie library (default: {default_target or 'none'})",
+                                     choices=list(PLEX_Library.OBJ_DICT), about=f"{key} {_clean_q}")
         except (EOFError, KeyboardInterrupt) as e:
             stop = e   # what is done stays: log and summary below, then the stop
             quit_early = True
             break
-        if not chosen_target:
+        if chosen_target == '':
+            chosen_target = default_target
+        if not chosen_target:       # none, or the question sent back
             print("  ⚠ no target library — skipping")
             skipped += 1
             log_payload['actions'].append({'key': key, 'status': 'skip', 'reason': 'no-target-library'})
@@ -19069,14 +19193,16 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 if _v == lib_name:
                     _b_default = _k
                     break
-            print(f"  Target Series library name (default: {_b_default or '(none — type below)'}): ", end='')
             try:
-                target_series_lib = (input().strip() or _b_default)
+                target_series_lib = ask_line(f"Target Series library (default: {_b_default or 'none'})",
+                                             choices=list(PLEX_Library.OBJ_DICT), about=f"{key} {title}")
             except (EOFError, KeyboardInterrupt) as e:
                 stop = e   # what is done stays: log and summary below, then the stop
                 quit_early = True
                 break
-            if not target_series_lib:
+            if target_series_lib == '':
+                target_series_lib = _b_default
+            if not target_series_lib:       # none, or the question sent back
                 print("  ⚠ no target library — skipping")
                 skipped += 1
                 continue
@@ -19093,9 +19219,8 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                 continue
             t_root = t_roots[0].rstrip('/')
 
-            print(f"  Target series directory name (under {t_root}): ", end='')
             try:
-                series_dir = input().strip()
+                series_dir = ask_line(f"Target series directory name (under {t_root})", about=f"{key} {title}")
             except (EOFError, KeyboardInterrupt) as e:
                 stop = e   # what is done stays: log and summary below, then the stop
                 quit_early = True
@@ -19202,11 +19327,11 @@ def cmd_misplaced_resolve(scope: str | list[str] | None = None, dry_run: bool = 
                     print(f"  → Plex Collection name (--yes): {_coll_name!r}")
             else:
                 try:
-                    _input = input(f"  Plex Collection name (default: {_coll_suggest!r}, 's' to skip): ").strip()
+                    _input = ask_line(f"Plex Collection name (default: {_coll_suggest!r}, 's' to skip)")
                 except (EOFError, KeyboardInterrupt) as e:
                     stop = e   # no collection on an answer nobody gave: the moves stay, log and summary below
                     break
-                if _input.lower() == 's':
+                if _input is None or _input.lower() == 's':
                     print(f"  → skipping Plex Collection creation for this action")
                     continue
                 _coll_name = _input or _coll_suggest
@@ -19444,12 +19569,12 @@ def cmd_uncollected_resolve(scope: str | list[str] | bool | None = None, auto: b
         coll_name = tmdb_name
         if not (auto or yes or dry_run):
             try:
-                _in = input(f"  Plex Collection name (default: {tmdb_name!r}, 's' to skip): ").strip()
+                _in = ask_line(f"Plex Collection name (default: {tmdb_name!r}, 's' to skip)")
             except (EOFError, KeyboardInterrupt) as e:
                 stop = e   # what is done stays: log and summary below, then the stop
                 quit_early = True
                 break
-            if _in.lower() == 's':
+            if _in is None or _in.lower() == 's':
                 print("  → skipped")
                 skipped += 1
                 log_payload['actions'].append({'tmdb_id': cid, 'tmdb_name': tmdb_name, 'library': lib_name, 'status': 'skip', 'reason': 'user-skipped'})
@@ -22748,7 +22873,7 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
                     print(f"\n[{item_idx}/{total_items}] {title} — unsupported container '{container}' for in-place tagging,")
                     print(f"   but qualifies for --remux to .{REMUX_TARGET_CONTAINER} (codecs OK; lang '{_lang_3}' from {_resolve_source}).")
                     _choice = ask_key("   Remux it?", ['r', 's', 'q', 'Q'], {'r': 'remux this file'},
-                                      discards=lambda: len(pending_operations))
+                                      sent_back='s', about=f"{key} {title}", discards=lambda: len(pending_operations))
                     if _choice == 'r':
                         cmd_remux(key, yes=True)
                     elif _choice in ('q', 'Q'):
@@ -22800,14 +22925,12 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
             # Interactive prompt
             language_labels = {key_char: f"{desc} ({ISO_639_1_TO_2.get(code, code)})"
                                for key_char, (code, desc) in LANGUAGE_CHOICES.items()}
+            language_labels['3'] = 'another 3-letter code'
             while True:
-                keys = [*LANGUAGE_CHOICES, 'w', 's', *(('u', 'A') if pending_operations else ()), 'q', 'Q']
-                mark = {'w': '(custom ISO 639-2 code)'}
-                if pending_operations:
-                    mark['u'] = f"({len(pending_operations)} pending)"
-                print("\nSet audio language to:")
-                choice = ask_key("", keys, language_labels, mark=mark,
-                                 discards=lambda: len(pending_operations))
+                keys = [*language_labels, 's', *(('u', 'A') if pending_operations else ()), 'q', 'Q']
+                mark = {'u': f"({len(pending_operations)} pending)"} if pending_operations else {}
+                choice = ask_key("\nSet audio language to:\n", keys, language_labels, mark=mark,
+                                 sent_back='s', about=f"{key} {title}", discards=lambda: len(pending_operations))
 
                 if choice in ('q', 'Q'):
                     _quit_audio_language(choice, pending_operations, resolution_log_data)
@@ -22826,9 +22949,12 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
                     print(f"  Undone: {removed['lang_code_3']} on {os.path.basename(removed['filepath'])}")
                     continue
 
-                if choice == 'w':
-                    print("Enter 3-letter ISO 639-2 language code (e.g. 'kor', 'zho', 'por'): ", end='', flush=True)
-                    lang_3 = input().strip().lower()
+                if choice == '3':
+                    typed = ask_line("3-letter ISO 639-2 language code (e.g. 'kor', 'zho', 'por')",
+                                     about=f"{key} {title}", submenu=True)
+                    if typed is None:
+                        continue
+                    lang_3 = typed.lower()
                     if len(lang_3) != 3 or not lang_3.isalpha():
                         print("  Invalid code. Must be exactly 3 letters.")
                         continue
@@ -22857,7 +22983,7 @@ def resolve_no_audio_language(obj_keys: list[str], args: argparse.Namespace) -> 
             n = len(pending_operations)
             print(f"\n{'='*76}")
             print(f"All items reviewed. {n} operation(s) pending: q applies them and quits, Q discards them.")
-            final = ask_key("Apply them?", ['q', 'Q'], discards=lambda: len(pending_operations))
+            final = ask_key("Apply them?", ['q', 'Q'], sent_back='Q', discards=lambda: len(pending_operations))
             _quit_audio_language(final, pending_operations, resolution_log_data)
         else:
             print("\nNo operations to apply.")
@@ -35489,7 +35615,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         print()
                         choice = ask_key("Your choice:",
                                          [*digit_labels, 's', *(('u', 'A') if pending_operations else ()), 'q', 'Q'],
-                                         digit_labels, discards=lambda: len(pending_operations))
+                                         digit_labels, sent_back='s', about=' '.join(keys),
+                                         discards=lambda: len(pending_operations))
 
                         if choice in ('q', 'Q'):
                             # Synthetic objects are temporary and must never reach the cache a save writes
@@ -35569,7 +35696,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                             file_labels = {str(i + 1): os.path.basename(PLEX_Media.OBJ_BY_ID[keys[i]].get('file', 'N/A'))
                                            for i in range(shown)}
                             file_choice = ask_key(f"\nSelect file to {action}:",
-                                                  [*file_labels, my_term.KEY_ESC], file_labels, submenu=True)
+                                                  [*file_labels, my_term.KEY_ESC], file_labels,
+                                                  sent_back=my_term.KEY_ESC, about=' '.join(keys), submenu=True)
                             if file_choice == my_term.KEY_ESC:
                                 continue
 
@@ -35741,7 +35869,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 print(f"  q = Quit, applying the {len(pending_operations)} pending operation(s)")
                 print(f"  Q = Cancel, discarding the {len(pending_operations)} pending operation(s)")
 
-                final_choice = ask_key("\nYour choice:", ['q', 'Q'], discards=lambda: len(pending_operations))
+                final_choice = ask_key("\nYour choice:", ['q', 'Q'], sent_back='Q',
+                                       about=f"{len(pending_operations)} pending operation(s)",
+                                       discards=lambda: len(pending_operations))
                 if final_choice == 'q':
                     print(f"\n{'='*76}")
                     print(f"APPLYING {len(pending_operations)} PENDING OPERATION(S)")
@@ -46354,7 +46484,8 @@ def cmd_move(args_list: list[str], dry_run: bool = False, force: bool = False,
                     try:
                         with ctrl_c_stops_now():
                             ch = ask_key("    Replace the duplicate?", ['r', 's', 'R', 'S', 'q'],
-                                         {'r': 'replace this', 'R': 'replace all', 'S': 'skip all'})
+                                         {'r': 'replace this', 'R': 'replace all', 'S': 'skip all'},
+                                         sent_back='s', about=f"{title_disp} in {dest_lib}")
                     except (KeyboardInterrupt, EOFError) as e:
                         # what moved stays, and is saved and logged below;
                         # nothing more moves, and the run ends as no finished one
@@ -46931,7 +47062,8 @@ def _sort_new_movies(dry_run: bool = False, target: str | None = None, yes: bool
     if not yes:
         while True:
             try:
-                confirm = ask_key(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch?", ['y', 'n', 'e'])
+                confirm = ask_key(f"\nExecute {len(plan)} cross-library move(s) in ONE SSH batch?", ['y', 'n', 'e'],
+                                  sent_back='n')
             except (EOFError, KeyboardInterrupt) as e:
                 wizard_stopped("00232", e, "--sort-new", f"{len(plan)} move(s) not executed")
             if confirm == 'y':
@@ -47942,7 +48074,8 @@ def _create_series(title: str, dry_run: bool) -> tuple[str, MediaRecord, str] | 
                     return 1
             else:
                 digits = {str(number): library for number, library in enumerate(libraries, 1)}
-                key = ask_key(f"Create its folder '{folder}' in which library?", [*digits, 'n'], digits)
+                key = ask_key(f"Create its folder '{folder}' in which library?", [*digits, 'n'], digits,
+                              sent_back='n')
                 if key == 'n':
                     print("Not created.")
                     return 1
@@ -52661,17 +52794,19 @@ def _resolve_secret_arg(flag: str, value: str | None) -> str | None:
     if value is None or not _flag_on_command_line(flag):
         return value            # it came from the config, not from a terminal
     if value == '-':
-        if sys.stdin.isatty():
-            import getpass
-            return getpass.getpass(f"{flag} (not echoed): ").strip()
-        return sys.stdin.readline().strip()
+        if not sys.stdin.isatty():
+            return sys.stdin.readline().strip()
+        typed = ask_secret(flag)
+        if typed is None:
+            err("00272", f"{flag} -: no value given -- nothing was done")
+        return typed
     if value.startswith('@'):
         path = os.path.expanduser(value[1:])
         try:
             with open(path) as f:
                 return f.readline().strip()
         except OSError as e:
-            err("00272", f"{flag} @{path}: cannot read it -- {e}")
+            err("00273", f"{flag} @{path}: cannot read it -- {e}")
     print(f"\n\u26a0  WARNING: {flag} was given its value on the command line.\n"
           f"   It is now in your shell history, and `ps auxww` showed it to every\n"
           f"   user on this machine while my-plex ran.\n"
@@ -52716,7 +52851,7 @@ def refuse_legacy_keys(loaded_config: dict[str, object]) -> None:
     msg = ("Legacy config key(s) found:\n" + "\n".join(lines) +
            "\n  Delete each from the file that sets it to continue.")
     if _config_must_stop(msg):
-        err("00273", msg)
+        err("00274", msg)
 
 
 def main():
@@ -52822,7 +52957,7 @@ def main():
     # config its old twin --config-file names is not read first.
     _before_dashdash = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
     if any(a.split('=', 1)[0] == '--create' for a in _before_dashdash):
-        err("00274", "Invalid flag '--create'." + _flag_hint('--create'))
+        err("00275", "Invalid flag '--create'." + _flag_hint('--create'))
     # No abbreviations, as in every other parser of the tool: here a prefix of
     # --create-config ('--creat FILE') would write a config nobody asked for.
     config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -52865,7 +53000,7 @@ def main():
             if any(w in _CREATE_CONFIG_QUIET for w in _beside):
                 _hint += ("\n  Without a FILE the template on stdout is this run's only output:"
                           " -Q would silence it.")
-            err("00275", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
+            err("00276", f"Invalid parameter{'s' if len(_beside) > 1 else ''} "
                          + ", ".join(f"'{w}'" for w in _beside)
                          + " beside --create-config, which takes only its FILE, -V, -VV, -D, -DD,"
                            " and -Q only with a FILE."
@@ -52884,16 +53019,16 @@ def main():
             # the link first: isdir and isfile look through it
             _kind = ('a link' if os.path.islink(target) else 'a directory' if os.path.isdir(target)
                      else 'a file' if os.path.isfile(target) else 'something else')
-            err("00276", f"refusing to write the config: {target} exists ({_kind})")
+            err("00277", f"refusing to write the config: {target} exists ({_kind})")
         except OSError as e:
-            err("00277", f"cannot create the config {target}: {e.strerror}")
+            err("00278", f"cannot create the config {target}: {e.strerror}")
         try:
             os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask took away
             with os.fdopen(fd, 'w') as f:
                 f.write(config_content)
         except OSError as e:
             os.unlink(target)  # created by this run a moment ago: no half config left
-            err("00278", f"cannot write the config {target}: {e.strerror}")
+            err("00279", f"cannot write the config {target}: {e.strerror}")
         print(f"Created config file: {target} (mode 0600)")
         print(f"Please edit this file to set your PLEX_URL and PLEX_TOKEN (or PLEX_XML_URL)")
         sys.exit(0)
@@ -53737,7 +53872,7 @@ def main():
     try:
         (args, remaining_args) = main_parser.parse_known_args()
     except (argparse.ArgumentError, SystemExit) as e:
-        err("00279", f"{e}\nUse --help to see available options.")
+        err("00280", f"{e}\nUse --help to see available options.")
     # A near-miss is answered by the flag it misses, before any positional
     # word is judged: otherwise `--creat FILE` is refused for its FILE.
     _known = {o for p in (main_parser, GLOBAL_CMD_PARSER)
@@ -53745,14 +53880,14 @@ def main():
     for _w in remaining_args:
         _m = _meant_flag(_w, _known)
         if _m is not None:
-            err("00280", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
+            err("00281", f"Invalid flag '{_w}'.\n  You mean '{_m}' -- no option of my-plex takes a shortened name.")
     # The second root check.  The first one, in my_plex_boot.main(), judged
     # argv before any parser existed; whether this run IS a help request is
     # the parser's answer, so a root run it misjudged as print-only stops
     # here, before any command runs.  (The bare run is the usage, and
     # --version was answered at import.)
     if _AS_ROOT and args.help is None and len(sys.argv) > 1:
-        err("00281", _boot.root_refusal())
+        err("00282", _boot.root_refusal())
     DBG = args.debug
     DEEPDBG = args.deepdebug
     VRB = args.verbose
@@ -53790,21 +53925,21 @@ def main():
             or args.sync is not None or args.plex_disk_sync is not None    # refused by ERROR 00257 / 00266
             or (args.unsorted and args.fix)
             or any(safe_getattr(args, flag.lstrip('-').replace('-', '_'), False) for flag in PIPELINES)):
-        err("00282", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
+        err("00283", "--force can only be used together with --update-cache, --sort-new, --mv-to, --reencode,"
             " --plex2disk, --disk2plex or a pipeline (--help pipelines).\nExample: my-plex --update-cache --force")
 
     # Check if --force-plex is used without --update-cache
     if args.from_scratch and not args.update_cache and not args.help:
-        err("00283", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
+        err("00284", "--force-plex can only be used together with --update-cache.\nExample: my-plex --update-cache --force-plex")
 
     # Check if --rename-list is used without --naming
     if args.rename_list and args.naming is None and not args.help:
-        err("00284", "--rename-list can only be used together with --naming.\n"
+        err("00285", "--rename-list can only be used together with --naming.\n"
                      "Example: my-plex --naming --rename-list renames.tsv")
 
     # Before the confirmations below: nobody is asked about an update that cannot run
     if args.offline and (args.update_cache or args.scan) and not args.help:
-        err("00285", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
+        err("00286", f"{'--scan' if args.scan else '--update-cache'} reads from the Plex server, "
             "but --offline is active (-O, or OFFLINE in the config): nothing was updated.")
 
     # Confirm --force-plex operation (deletes cache and rebuilds)
@@ -54052,10 +54187,10 @@ def main():
         _refuse_words_rewritten_beside('--plex-save, --plex-restore', 'no other word')
         beside = [w for w in (args.CMD_OR_PLEXOBJECT, *remaining_args) if w]
         if beside or (args.plex_save and args.plex_restore is not None):
-            err("00286", "--plex-save and --plex-restore hold for the whole Plex server: each runs alone, without"
+            err("00287", "--plex-save and --plex-restore hold for the whole Plex server: each runs alone, without"
                          f" a scope {' '.join(beside)}".rstrip())
         if OFFLINE:
-            err("00287", "--plex-save and --plex-restore read Plex's database: not with --offline")
+            err("00288", "--plex-save and --plex-restore read Plex's database: not with --offline")
         if args.plex_save:
             cmd_plex_save(args.dry_run)
         else:
@@ -54073,7 +54208,7 @@ def main():
         _refuse_words_rewritten_beside('--intro-credits-detection', 'one value after it')
         beside = [w for w in (args.CMD_OR_PLEXOBJECT, '--update-cache' if args.update_cache else '', *remaining_args) if w]
         if beside:
-            err("00288", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
+            err("00289", f"--intro-credits-detection holds for the whole Plex server and takes no scope and no "
                          f"other command: {' '.join(beside)}")
         cmd_intro_credits_detection(args.intro_credits_detection, args.dry_run)    # exits, always
 
@@ -54083,7 +54218,7 @@ def main():
         own = [a for a in given_args if a.split('=')[0] in ('--list-labels', '--list-label', '--list-libraries', '--libraries')]
         items = [a for a in given_args if a.split('=')[0] in ('--list', '--filter')] + [f"'{w}'" for w, _ in _ARGV_REWRITTEN]
         if own and items:
-            err("00289", f"{own[0]} cannot be used together with {' '.join(items)}: each is a listing of its own, "
+            err("00290", f"{own[0]} cannot be used together with {' '.join(items)}: each is a listing of its own, "
                          "and one run prints one: run them one after the other.\n"
                          "The items of one label or library: my-plex --list label:NAME, my-plex LIBRARY --list")
 
@@ -54318,7 +54453,7 @@ def main():
         try:
             _request_text = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8')
         except UnicodeDecodeError as e:
-            err("00290", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
+            err("00291", f"--get-episode-infos: standard input is not UTF-8 text: {e}")
         cmd_get_episode_infos(args.get_episode_infos, _request_text)
         sys.exit(0)
 
@@ -54419,7 +54554,7 @@ def run() -> None:
 def _fail_suite_temp_dir(tried: list[str]) -> NoReturn:
     """Stop a test run when no private, writable temp directory is available."""
     lines = "\n".join(f"    {item}" for item in tried)
-    err("00291",
+    err("00292",
         "my-plex --run-tests needs a writable temp directory that only root or this\n"
         "  user can write (including every parent directory up to /) -- tried:\n"
         f"{lines}\n"
@@ -54434,7 +54569,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
     fixes the bug, it is just not the user's screen -- and exit 70
     (EX_SOFTWARE).  Called from inside an `except`, for every run: run()'s,
     and the root half of --install, which runs outside run()."""
-    err("00292",
+    err("00293",
         f"my-plex stopped on a bug -- this is not something you did wrong.\n"
         f"  what happened: {type(unexpected).__name__}: {unexpected}\n"
         f"  full trace:    {_write_crash_trace()}\n"
@@ -54448,7 +54583,7 @@ def report_bug(unexpected: Exception) -> NoReturn:
 def _fail_remote_file_check(remote_host: str, filepath: str, reason: str) -> NoReturn:
     """Stop --rm when checking FILEPATH on REMOTE_HOST fails without a clear server answer."""
     host_label = remote_host or '<PLEX_DB_REMOTE_HOST unset>'
-    err("00293",
+    err("00294",
         f"cannot reach Plex server '{host_label}' to check {filepath}: {reason}\n"
         "Nothing was trashed and the cache was left unchanged.\n"
         "Possible reasons:\n"

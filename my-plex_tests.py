@@ -22,6 +22,9 @@ import itertools
 import pickle
 import io
 import contextlib
+import fcntl
+import struct
+import termios
 import copy
 import json
 import shlex
@@ -7340,7 +7343,7 @@ class TestGetEpisodeInfos(unittest.TestCase):
                 self.assertIn(f'ERROR {code}', r.stderr)
         fails('00169', 'Une')
         fails('00171', requests=b'a\t2020-01-27\n')
-        fails('00290', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
+        fails('00291', requests=b'\xff\t2020-01-27\t-\t-\t-\n')
         if os.geteuid():     # root reads any folder
             os.chmod(os.path.join(self.series, 's26'), 0)
             try:
@@ -7843,7 +7846,7 @@ class TestMissingOffline(unittest.TestCase):
             self.assertFalse(os.path.exists(log), 'ssh was started')
 
     def test_the_source_may_be_named_like_a_column(self):
-        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00279,
+        """`my-plex -O --missing 'A Series' --source tmdb` ended in ERROR 00280,
         argument --source: expected one argument: tmdb and tvdb are columns to
         show too, and were taken out of the command line as such."""
         with tempfile.TemporaryDirectory() as d:
@@ -16686,9 +16689,9 @@ class TestPlexSave(unittest.TestCase):
         with open(conf, 'a') as f:
             f.write(f'PLEX_DB_PATH = {self._used()!r}\nPLEX_SAVE_DIR = {self.saved!r}\n')
         for words, rc, said in ((['--plex-save', '--dry-run'], 0, 'WOULD SAVE ,plex.history.json: 3 views'),
-                                (['--plex-save', 'library1'], 1, 'ERROR 00286'),
-                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00286'),
-                                (['--offline', '--plex-save'], 1, 'ERROR 00287')):
+                                (['--plex-save', 'library1'], 1, 'ERROR 00287'),
+                                (['--plex-save', '--plex-restore'], 1, 'ERROR 00287'),
+                                (['--offline', '--plex-save'], 1, 'ERROR 00288')):
             with self.subTest(' '.join(words)):
                 done = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', conf, *words], capture_output=True, text=True)
                 self.assertEqual((done.returncode, self._files()), (rc, {}), done.stderr)
@@ -16761,7 +16764,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_plex2disk_force_previews_the_markers_it_removes(self):
         """`my-plex --offline --plex2disk --dry-run --force` died on ERROR
-        00282; Plex says unwatched, whoever wrote the marker."""
+        00283; Plex says unwatched, whoever wrote the marker."""
         rename = f'library1|Movie:1| Rename: /lib/library1/Some Movie (2001)/{self.MARKED_MOVIE} → {self.MOVIE}\n'
         for markers, why in ((None, 'not written by my-plex'), ({'WATCHED': 'vu'}, 'was vu'),
                              ({'WATCHED': 'True'}, 'was True')):    # as --disk2plex records it
@@ -16808,7 +16811,7 @@ class TestSyncCommands(unittest.TestCase):
 
     def test_disk2plex_force_previews_what_it_clears(self):
         """`my-plex --offline --disk2plex --dry-run --force` died on ERROR
-        00282; the movie is watched in Plex and has no marker."""
+        00283; the movie is watched in Plex and has no marker."""
         r = self._run_tool('--disk2plex', '--dry-run', '--force', watched=('Movie:1',))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('ERROR', r.stderr)
@@ -21256,7 +21259,7 @@ class TestRenameList(unittest.TestCase):
 
     def test_the_option_where_it_does_not_belong(self):
         path = self._list()
-        for argv, code in ((('--rename-list', path), '00284'), (('--naming', 'library_fr', '--rename-list', path), '00262'),
+        for argv, code in ((('--rename-list', path), '00285'), (('--naming', 'library_fr', '--rename-list', path), '00262'),
                            (('--naming', '--revert', '--rename-list', path), '00262')):
             r = self._typed(*argv)
             self.assertNotEqual(r.returncode, 0, r.stdout)
@@ -22593,12 +22596,12 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                     self.assertEqual((there.trash, there.blocked), ((), "it is no movie's own place in a library"))
 
     def test_force_is_accepted_by_the_commands_that_document_it(self):
-        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00282."""
+        """`--sort-new --force` and `--mv-to ... --force` died on ERROR 00283."""
         for argv in (['--sort-new', '--dry-run', '--force'], ['--mv-to', 'nowhere', 'Movie:1', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
                                    capture_output=True, text=True, timeout=60)
-                self.assertNotIn('00282', r.stderr)
+                self.assertNotIn('00283', r.stderr)
         for argv in (['--force'], ['--sort-new', '--help', '--force']):
             with self.subTest(argv=argv):
                 r = subprocess.run([sys.executable, MAIN_SCRIPT, '--config', _fixture_conf(), '--offline', *argv],
@@ -22606,7 +22609,7 @@ class TestFilepathIndexKeepsTheOtherKeys(unittest.TestCase):
                 if '--help' in argv:
                     self.assertIn('A movie route whose place is taken replaces what is there', r.stdout)
                 else:
-                    self.assertIn('ERROR 00282', r.stderr)
+                    self.assertIn('ERROR 00283', r.stderr)
 
     def _assert_not_replaced(self, root: str, key: str, why: str) -> None:
         """--force moves KEY nowhere, trashes nothing, and its error says WHY."""
@@ -23188,6 +23191,215 @@ class TestDuplicateResolverAutoTrash(unittest.TestCase):
         self.assertEqual(len(applied), 1)
 
 
+class TestWordsAtAQuestion(unittest.TestCase):
+    """At a terminal every question takes the person's own words: w writes a
+    note and the question is asked again, b sends the question back with
+    them, and it counts as not answered.  Run on a real terminal (a pty),
+    fed only once what is waited for is on the screen."""
+
+    SAVE = b'\x13'          # Ctrl+S, the editor's
+    EDITOR = 'Ctrl+S saves'
+
+    def setUp(self):
+        from unittest import mock
+        self.mp = _main_module()
+        home = tempfile.mkdtemp(prefix='my-plex-words-')
+        self.addCleanup(shutil.rmtree, home, True)
+        self.folder = os.path.join(home, '.my-plex', 'notes')
+        patch = mock.patch.object(self.mp, '_data_home', return_value=home)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _typed(self, feed: 'list[tuple[str, bytes]]', call: 'Callable[[], object]') -> 'tuple[object, str]':
+        """CALL's result, or the exception it ended with, and the screen;
+        each of FEED's keys typed once its text is shown anew."""
+        from unittest import mock
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 200, 0, 0))
+        seen = bytearray()
+        done = threading.Event()
+
+        def person() -> None:
+            left, at, gave_up = list(feed), 0, time.monotonic() + 20
+            while not done.is_set():
+                if select.select([master], [], [], 0.02)[0]:
+                    seen.extend(os.read(master, 65536))
+                elif left and seen.find(left[0][0].encode(), at) >= 0:
+                    at = len(seen)
+                    os.write(master, left.pop(0)[1])
+                    gave_up = time.monotonic() + 20
+                elif time.monotonic() > gave_up:
+                    os.write(master, b'\x03')        # what is waited for never came: Ctrl-C ends the question
+                    gave_up = time.monotonic() + 1
+            while select.select([master], [], [], 0.05)[0]:
+                seen.extend(os.read(master, 65536))
+
+        typist = threading.Thread(target=person, daemon=True)
+        got: object
+        with os.fdopen(os.dup(slave), 'r') as stdin, os.fdopen(os.dup(slave), 'w') as stdout, \
+             mock.patch.object(sys, 'stdin', stdin), mock.patch.object(sys, 'stdout', stdout), \
+             mock.patch.object(sys, 'stderr', stdout):
+            typist.start()
+            try:
+                got = call()
+            except (KeyboardInterrupt, EOFError, SystemExit) as e:
+                got = e
+            finally:
+                stdout.flush()
+                done.set()
+                typist.join(5)
+        os.close(slave)
+        os.close(master)
+        return got, seen.decode('utf-8', 'replace')
+
+    def _notes(self) -> list[str]:
+        """The notes kept, oldest first."""
+        if not os.path.isdir(self.folder):
+            return []
+        notes: list[str] = []
+        for name in sorted(os.listdir(self.folder)):
+            path = os.path.join(self.folder, name)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, name)
+            with open(path, encoding='utf-8') as f:
+                notes.append(f.read())
+        return notes
+
+    def _unmatched(self, feed: 'list[tuple[str, bytes]]') -> 'tuple[object, str, Any]':
+        """--unmatched --resolve on one film with two candidates."""
+        from unittest import mock
+        film = _make_movie(1, 'Film', '/lib/film/film.mkv', version='v1')
+        film['guid'] = 'local://1'
+        candidates = [{'title': 'Film', 'year': 2020, 'engine': 'tmdb', 'popularity': 5.0},
+                      {'title': 'Film Two', 'year': 2021, 'engine': 'tmdb', 'popularity': 4.0}]
+        with mock.patch.object(self.mp.PLEX_Media, 'OBJ_BY_ID', {'Movie:1': film}), \
+             mock.patch.object(self.mp, '_derive_wrapper_path', return_value='/lib/film'), \
+             mock.patch.object(self.mp, '_search_unmatched_candidates', return_value=candidates), \
+             mock.patch.object(self.mp, '_write_resolve_log', return_value=None), \
+             mock.patch.object(self.mp, '_run_unmatched_renames') as renames:
+            got, screen = self._typed(feed, lambda: self.mp.cmd_unmatched_resolve(scope=None))
+        return got, screen, renames
+
+    def test_w_at_the_unmatched_picker_writes_a_note_and_asks_again(self):
+        got, screen, renames = self._unmatched([
+            ('Which one is it?', b'w'), (self.EDITOR, b'neither is the film' + self.SAVE),
+            ('Which one is it?', b's')])
+        self.assertNotIsInstance(got, BaseException, screen[-900:])
+        self.assertEqual(screen.count('Which one is it?'), 3, "asked, shown in the editor, asked again")
+        [note] = self._notes()
+        self.assertTrue(note.startswith("a note, at my-plex's question: Movie:1 Film\nWhich one is it?\n"), note)
+        self.assertIn('neither is the film', note)
+        renames.assert_not_called()
+
+    def test_b_at_the_unmatched_picker_skips_the_film(self):
+        got, screen, renames = self._unmatched([
+            ('Which one is it?', b'b'), (self.EDITOR, b'ask me tomorrow' + self.SAVE)])
+        self.assertNotIsInstance(got, BaseException, screen[-900:])
+        [note] = self._notes()
+        self.assertTrue(note.startswith('sent back, at '), note)
+        self.assertIn('ask me tomorrow', note)
+        renames.assert_not_called()
+
+    def test_the_year_is_typed_behind_its_key(self):
+        """Y opens the line; Esc there is back at the picker, nothing written."""
+        got, screen, renames = self._unmatched([
+            ('Which one is it?', b'Y'), ('Its year, 4 digits', b'\x1b'),
+            ('Which one is it?', b'Y'), ('Its year, 4 digits', b'2019\r'),
+            ('Execute 1 rename(s)', b'n')])
+        self.assertNotIsInstance(got, BaseException, screen[-900:])
+        self.assertIn('manual year 2019', screen)
+        self.assertEqual(self._notes(), [])
+        renames.assert_not_called()
+
+    def test_sent_back_without_words_is_asked_again(self):
+        """b and an empty note: nobody decided, so it is not taken for a no."""
+        got, screen = self._typed([('Go?', b'b'), (self.EDITOR, self.SAVE), ('Go?', b'y')],
+                                  lambda: self.mp.confirmed('Go?'))
+        self.assertIs(got, True, screen[-900:])
+        self.assertIn('no note kept', screen)
+        self.assertEqual(self._notes(), [])
+
+    def test_sent_back_is_a_no(self):
+        got, _screen = self._typed([('Go?', b'b'), (self.EDITOR, b'not today' + self.SAVE)],
+                                   lambda: self.mp.confirmed('Go?'))
+        self.assertIs(got, False)
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_a_line_keeps_what_was_typed_while_a_note_is_written(self):
+        got, _screen = self._typed([('Name', b'libr\x17'), (self.EDITOR, b'which one?' + self.SAVE),
+                                    ('Name', b'ary1\r')], lambda: self.mp.ask_line('Name'))
+        self.assertEqual(got, 'library1')
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_a_line_sent_back_is_no_answer(self):
+        """None, never '': '' takes the default."""
+        got, _screen = self._typed([('Name', b'\x1b'), (self.EDITOR, b'neither' + self.SAVE)],
+                                   lambda: self.mp.ask_line('Name'))
+        self.assertIsNone(got)
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_words_that_cannot_be_kept_are_shown(self):
+        from unittest import mock
+        with mock.patch.object(self.mp, '_write_atomically', side_effect=OSError(28, 'No space left on device')):
+            _got, screen = self._typed([('Go?', b'b'), (self.EDITOR, b'not today' + self.SAVE)],
+                                       lambda: self.mp.confirmed('Go?'))
+        self.assertIn('could not be kept (No space left on device)', screen)
+        self.assertIn('not today', screen.rpartition('could not be kept')[2])
+
+    def _token(self, feed: 'list[tuple[str, bytes]]') -> 'tuple[object, str]':
+        from unittest import mock
+        with mock.patch.object(sys, 'argv', ['my-plex', '--plex-token', '-']):
+            return self._typed(feed, lambda: self.mp._resolve_secret_arg('--plex-token', '-'))
+
+    def test_a_note_at_the_hidden_question_holds_no_secret(self):
+        got, screen = self._token([('--plex-token', b'half-a-tok\x17'), (self.EDITOR, b'where is it?' + self.SAVE),
+                                   ('--plex-token', b'the-token\r')])
+        self.assertEqual(got, 'the-token')
+        self.assertNotIn('the-token', screen)
+        [note] = self._notes()
+        self.assertIn('where is it?', note)
+        self.assertNotIn('half-a-tok', note + screen)
+
+    def test_a_secret_sent_back_ends_the_run(self):
+        """Never the value of the config in its place, nor an empty one."""
+        got, screen = self._token([('--plex-token', b'\x1b'), (self.EDITOR, b'no idea' + self.SAVE)])
+        self.assertIsInstance(got, SystemExit, screen[-900:])
+        self.assertIn('00272', screen)
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_a_piped_output_gets_nothing_of_a_secrets_question(self):
+        """`my-plex ... | less`: question and editor are on stderr, the terminal."""
+        from unittest import mock
+        piped = io.StringIO()
+
+        def asked() -> 'str | None':
+            with mock.patch.object(sys, 'stdout', piped):
+                return self.mp.ask_secret('the token')
+        got, screen = self._typed([('the token', b'\x1b'), (self.EDITOR, b'no idea' + self.SAVE)], asked)
+        self.assertIsNone(got, screen[-900:])
+        self.assertEqual(piped.getvalue(), '')
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_piped_input_is_offered_neither(self):
+        """A script's 'w' must not open an editor on the rest of its input."""
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(sys, 'stdin', io.StringIO('w\ny\n')), contextlib.redirect_stdout(out):
+            self.assertIs(self.mp.confirmed('Go?'), True)
+        self.assertIn("'w' is no key here", out.getvalue())
+        self.assertEqual(self._notes(), [])
+
+    def test_no_line_of_the_source_waits_for_the_person_itself(self):
+        """input() and getpass() know neither w nor b."""
+        import ast
+        for path in (TOOL_SOURCE, BOOT_SOURCE):
+            with open(path, encoding='utf-8') as f:
+                tree = ast.parse(f.read())
+            waits = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call)
+                     and (isinstance(node.func, ast.Name) and node.func.id == 'input'
+                          or isinstance(node.func, ast.Attribute) and node.func.attr == 'getpass')]
+            self.assertEqual(waits, [], os.path.basename(path))
+
+
 class TestKeyPrompts(unittest.TestCase):
     """Every key prompt is my_term.Prompt (py/my-term), with the house keys:
     s skip, u undo, A apply and continue, q quit applying what is pending,
@@ -23224,21 +23436,23 @@ class TestKeyPrompts(unittest.TestCase):
     def test_nothing_to_discard_cancels_without_asking(self):
         """Q with nothing pending cancels at once: no second line is read (an
         empty rest would raise EOFError if one were)."""
-        got, _out = self._answer("Q\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 0))
+        got, _out = self._answer("Q\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], sent_back='Q', discards=lambda: 0))
         self.assertEqual(got, 'Q')
 
     def test_discarding_asks_with_the_count(self):
-        got, out = self._answer("Q\nn\nq\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 2))
+        got, out = self._answer("Q\nn\nq\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], sent_back='Q',
+                                                                         discards=lambda: 2))
         self.assertEqual(got, 'q')
         self.assertIn("discard 2 changes and quit?", out)
-        got, _out = self._answer("Q\ny\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], discards=lambda: 2))
+        got, _out = self._answer("Q\ny\n", lambda: self.mp.ask_key("Go?", ['q', 'Q'], sent_back='Q',
+                                                                       discards=lambda: 2))
         self.assertEqual(got, 'Q')
 
     def test_c_is_no_key_any_more(self):
         """The house keys dropped C: Q cancels.  A prompt still offering C
         is refused by my_term (no shared label for it)."""
         with self.assertRaises(ValueError):
-            self._answer("q\n", lambda: self.mp.ask_key("Go?", ['q', 'C']))
+            self._answer("q\n", lambda: self.mp.ask_key("Go?", ['q', 'C'], sent_back='q'))
 
     # --no-audio-language --resolve, one key per line on stdin
     def _audio(self, lines: str, ask_key: 'Callable[..., str] | None' = None) -> 'tuple[list[Any], str, int | str | None]':
@@ -25088,7 +25302,7 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
         return code, out.getvalue()
 
     def test_ctrl_c_at_the_unmatched_pick_prompt_exits_130(self):
-        """The real case: `my-plex --unmatched --resolve`, Ctrl-C at 'pick>'."""
+        """The real case: `my-plex --unmatched --resolve`, Ctrl-C at the picker."""
         from unittest import mock
         media = self.mp.PLEX_Media
         saved = media.OBJ_BY_ID
@@ -27161,7 +27375,7 @@ class TestEveryMoveKeepsWhatIsThere(_RealFiles):
                 mock.patch.object(mp, '_write_resolve_log', return_value=None) as log, \
                 mock.patch.object(mp, 'wait_for_plex_scan_complete'), \
                 mock.patch.object(mp, 'update_cache_for_library') as refreshed, \
-                mock.patch('builtins.input', side_effect=answers):
+                mock.patch.object(sys, 'stdin', io.StringIO(''.join(f'{answer}\n' for answer in answers))):
             _nothing, said = self._said(lambda mp: mp.cmd_misplaced_resolve(None, yes=True))
         self.logged = log.call_args.args[1]
         return said, plex, trashed, [call.args[0] for call in refreshed.call_args_list]
@@ -34344,7 +34558,7 @@ _UNITTEST_SCOPES = {
                    TestUpdateCacheSplit, TestCacheUpdateLog,
                    TestObjByLibraryDedup, TestFilepathIndexIsAList,
                    TestFilepathIndexKeepsTheOtherKeys, TestFilepathIndexReaders, TestPlexapiRecordsStoreEpochs],
-    'prompts':    [TestKeyPrompts],
+    'prompts':    [TestKeyPrompts, TestWordsAtAQuestion],
     'detection':  [TestIntroCreditsDetection],
     'pipelines':  [TestPipelines],
     'duplicates': [TestDuplicateResolverAutoTrash, TestMultiVersionMerge, TestDuplicateKeyGeneration,
