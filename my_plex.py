@@ -4526,9 +4526,10 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("Usage: my-plex --update-cache [MODIFIERS]")
             print()
-            print("Updates the cache by comparing with Plex server: adds missing items, takes a")
-            print("file replaced under its old name (its size in Plex is another: its metadata")
-            print("is collected again), and removes items Plex no longer has.")
+            print("Updates the cache by comparing with Plex server: adds missing items, takes")
+            print("changed metadata (title, original title, year, summary) and files replaced")
+            print("under their old name (their ffmpeg metadata is collected again), and removes")
+            print("items Plex no longer has.")
             print()
             print("NOTE: By default, --update-cache does NOT trigger a Plex library scan.")
             print("Use --scan to explicitly trigger a scan before updating the cache.")
@@ -24438,15 +24439,23 @@ def _is_of_another_file(file_metadata: dict[str, Any], filesize: int | None) -> 
 
 
 def _is_unchanged(new: MediaRecord, cached: MediaRecord) -> bool:
-    """Whether Plex's record NEW holds the files CACHED holds, at the same
-    place in its series. A path alone does not tell: a file replaced in place
-    keeps it, and has another size, codec or duration (the version's name
-    carries those) or another part in Plex."""
+    """Whether Plex's record NEW matches CACHED: its files, its place in its
+    series, and its title, original title, year, summary and match. A path
+    alone does not tell: a file replaced in place keeps it, and has another
+    size, codec or duration (the version's name carries those) or another
+    part in Plex. A title Plex leaves empty is not compared, so a title
+    filled from episodes.tsv stays and a second run changes none."""
     def held(record: MediaRecord) -> tuple[object, ...]:
         return (record.get('file'), record.get('filesize'), record.get('version'),
                 record.get('series_key'), record.get('S_str'), record.get('E_str'),
+                record.get('originalTitle') or '', record.get('year') or 0,
+                record.get('summary') or '', record.get('series') or '',
+                record.get('external_ids') or {}, record.get('guid') or '',
                 {version: (entry.get('filepath'), entry.get('filesize'), str(entry.get('part_id')))
                  for version, entry in record.get('files', {}).items()})
+    title = new.get('title') or ''
+    if title and title != (cached.get('title') or ''):
+        return False
     return held(new) == held(cached)
 
 
@@ -25195,7 +25204,7 @@ def _process_movies_from_database(all_movies: list[MediaRecord], library_name: s
         PLEX_Media.OBJ_BY_MOVIE[movie_key] = {ver: file_info.get('filepath', '')
                                               for ver, file_info in movie_dict.get('files', {}).items()}
 
-        # Skip if already cached (resume mode) — but update if its files changed
+        # Skip if already cached (resume mode) — but update if it changed in Plex
         cached = media_record(movie_key)
         if FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
             if cached is not None:
@@ -25203,7 +25212,7 @@ def _process_movies_from_database(all_movies: list[MediaRecord], library_name: s
                     if DBG: print(f"{DBGPFX}update_movie_library_objs_db(): SKIPPING movie '{movie_dict['title']}' - already in cache ({len(cached.get('files', {}))} files)")
                     _collect_missing_file_metadata(cached, display_title)
                     continue
-                if VRB: print(f"{VRBPFX}Updating '{movie_dict['title']}': file change detected")
+                if VRB: print(f"{VRBPFX}Updating '{movie_dict['title']}': changed in Plex")
 
         processed_count += 1
 
@@ -25637,7 +25646,7 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
 
                 _file_episode_in_index(episode_key, episode_dict, series_key, s_str)
 
-                # Skip if already cached (resume mode) — but update if its files changed
+                # Skip if already cached (resume mode) — but update if it changed in Plex
                 cached = media_record(episode_key)
                 if FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
                     if cached is not None:
@@ -25645,7 +25654,7 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
                             if DBG: print(f"{DBGPFX}_process_series_from_database(): SKIPPING episode '{episode_dict['S0XE0X']}' - already cached ({len(cached.get('files', {}))} files)")
                             _collect_missing_file_metadata(cached, display_title)
                             continue
-                        if VRB: print(f"{VRBPFX}Updating episode '{episode_dict['S0XE0X']}': file change detected")
+                        if VRB: print(f"{VRBPFX}Updating episode '{episode_dict['S0XE0X']}': changed in Plex")
 
                 processed_count += 1
 
@@ -25817,6 +25826,9 @@ def _process_series_from_database(series_data_all: dict[str, DbSeries], library_
         if cached_series_obj is not None and FORCE_CACHE_UPDATE and not FORCE_PLEXDATA:
             # Skip tracking if series data hasn't changed
             changed = (cached_series_obj.get('title') != series_dict['title']
+                       or (cached_series_obj.get('originalTitle') or '') != (series_dict.get('originalTitle') or '')
+                       or (cached_series_obj.get('year') or 0) != (series_dict.get('year') or 0)
+                       or (cached_series_obj.get('summary') or '') != (series_dict.get('summary') or '')
                        or cached_series_obj.get('file') != series_dict['file']
                        or cached_series_obj.get('external_ids') != series_dict.get('external_ids')
                        or cached_series_obj.get('guid') != series_dict.get('guid'))

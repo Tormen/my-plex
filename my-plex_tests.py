@@ -15709,6 +15709,168 @@ class TestUpdateTakesAFileReplacedInPlace(unittest.TestCase):
                 self.assertEqual({name: record[name] for name in fields if name in record}, fields if kept else {})
 
 
+class TestUpdateTakesMetadataChangedInPlex(unittest.TestCase):
+    """An incremental --update-cache takes a title, original title, year,
+    summary or match changed in Plex while the file stays the same, keeps its
+    probed file_metadata, and changes nothing on a second run. An empty title
+    in Plex leaves a title filled from episodes.tsv in place."""
+
+    PATH = '/library1/Tagesschau/Season 03/S03E07.mkv'
+    SIZE = 401122334
+
+    def setUp(self) -> None:
+        mp = _main_module()
+        self.mp = mp
+        pm = mp.PLEX_Media
+        for name in ('OBJ_BY_ID', 'OBJ_BY_LIBRARY', 'OBJ_BY_MOVIE', 'OBJ_BY_SERIES',
+                     'OBJ_BY_SERIES_EPISODES', 'OBJ_BY_FILEPATH'):
+            self.addCleanup(setattr, pm, name, getattr(pm, name))
+            setattr(pm, name, {})
+        for name in ('library_server_ids', 'library_delta_counters'):
+            if hasattr(pm, name):
+                self.addCleanup(setattr, pm, name, getattr(pm, name))
+            setattr(pm, name, {})
+        self.addCleanup(setattr, mp.PLEX_Library, 'PATHS_DICT', mp.PLEX_Library.PATHS_DICT)
+        mp.PLEX_Library.PATHS_DICT = {'/library1': 'library1'}
+        settings: dict[str, Any] = {'FORCE_CACHE_UPDATE': True, 'FORCE_PLEXDATA': False,
+                                    'FORCE_METADATA': False, 'RESCAN_BROKEN': False,
+                                    '_metadata_batch_queue': []}
+        for name, value in settings.items():
+            self.addCleanup(setattr, mp, name, getattr(mp, name))
+            setattr(mp, name, value)
+        for owner, name in ((mp, '_ensure_tsv_and_normalize_episodes'), (pm, 'save_checkpoint')):
+            patcher = mock.patch.object(owner, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _record(self, kind: str, number: int, **fields: Any) -> dict[str, Any]:
+        entries: dict[str, Any] = {}
+        version, _full = self.mp._build_version_string(
+            3648000, 720, 576, 'h264', 'aac', self.SIZE, '900', entries)
+        entries[version] = {'filepath': self.PATH, 'filesize': self.SIZE, 'part_id': '900',
+                            'audio_languages': [], 'subtitle_languages': []}
+        record: dict[str, Any] = {
+            'type': kind, 'type_str': kind, 'id': str(number), 'title': 'Episode 7', 'originalTitle': '',
+            'year': 2025, 'summary': 'Old summary', 'library': 'library1',
+            'file': self.PATH, 'filesize': self.SIZE, 'part_id': '900', 'version': version, 'files': entries}
+        if kind == 'Episode':
+            record.update({'series': 'Tagesschau', 'series_key': 'Series:7', 'S_str': 'S03', 'S_idx': 3,
+                           'E_str': f'E{number:02d}', 'E_idx': number, 'S0XE0X': f'S03E{number:02d}'})
+        else:
+            record.update({'external_ids': {'tmdb': '84234'}, 'guid': 'plex://movie/tagesschau'})
+        record.update(fields)
+        return record
+
+    def _update(self, *records: dict[str, Any]) -> dict[str, int]:
+        """One --update-cache on RECORDS; returns the run's updated counts."""
+        pm = self.mp.PLEX_Media
+        pm.library_delta_counters['library1'] = {
+            'added': {'series': 0, 'seasons': 0, 'episodes': 0, 'movies': 0},
+            'updated': {'series': 0, 'seasons': 0, 'episodes': 0, 'movies': 0},
+            'removed': {'series': 0, 'seasons': 0, 'episodes': 0, 'movies': 0},
+            'metadata_probed': 0,
+        }
+        self.mp._metadata_batch_queue = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            copied = copy.deepcopy(records)
+            if copied[0]['type'] == 'Movie':
+                self.assertTrue(self.mp._process_movies_from_database(list(copied), 'library1'))
+            else:
+                series_title = copied[0].get('series', 'Tagesschau')
+                self.assertTrue(self.mp._process_series_from_database({'7': {
+                    'series_info': {'title': series_title},
+                    'seasons': {3: {'season_info': {'id': '70', 'index': 3}, 'episodes': list(copied)}}}}, 'library1'))
+        return dict(pm.library_delta_counters['library1']['updated'])
+
+    def _probe(self, key: str) -> None:
+        for entry in self.mp.PLEX_Media.OBJ_BY_ID[key]['files'].values():
+            entry['file_metadata'] = {'container_duration': 3648.0, 'filesize': entry['filesize']}
+
+    def _only_file(self, key: str) -> dict[str, Any]:
+        return next(iter(self.mp.PLEX_Media.OBJ_BY_ID[key]['files'].values()))
+
+    def test_title_changed_in_plex_updates_without_reprobing(self):
+        pm = self.mp.PLEX_Media
+        for kind, bucket in (('Episode', 'episodes'), ('Movie', 'movies')):
+            with self.subTest(kind=kind):
+                key = f'{kind}:7'
+                self._update(self._record(kind, 7, title='Episode 7'))
+                self._probe(key)
+                if kind == 'Movie':
+                    pm.OBJ_BY_ID[key]['original_language'] = 'de'
+                now = self._record(kind, 7, title='Guests of the Evening')
+                updated = self._update(now)
+                self.assertEqual(pm.OBJ_BY_ID[key]['title'], 'Guests of the Evening')
+                self.assertEqual(updated[bucket], 1)
+                self.assertEqual(self._only_file(key).get('file_metadata'),
+                                 {'container_duration': 3648.0, 'filesize': self.SIZE})
+                self.assertEqual(self.mp._metadata_batch_queue, [])
+                if kind == 'Movie':
+                    self.assertEqual(pm.OBJ_BY_ID[key].get('original_language'), 'de')
+
+                held = pm.OBJ_BY_ID[key]
+                second = self._update(now)
+                self.assertIs(pm.OBJ_BY_ID[key], held, "second run rewrote an unchanged record")
+                self.assertEqual(second[bucket], 0)
+
+    def test_year_summary_and_original_title_changed_in_plex(self):
+        pm = self.mp.PLEX_Media
+        for kind, bucket in (('Episode', 'episodes'), ('Movie', 'movies')):
+            for field, value in (('year', 2026), ('summary', 'Updated summary'), ('originalTitle', 'Original Name')):
+                with self.subTest(kind=kind, field=field):
+                    key = f'{kind}:7'
+                    self._update(self._record(kind, 7))
+                    self._probe(key)
+                    now = self._record(kind, 7, **{field: value})
+                    updated = self._update(now)
+                    self.assertEqual(pm.OBJ_BY_ID[key][field], value)
+                    self.assertEqual(updated[bucket], 1)
+                    self.assertIn('file_metadata', self._only_file(key))
+                    held = pm.OBJ_BY_ID[key]
+                    self.assertEqual(self._update(now)[bucket], 0)
+                    self.assertIs(pm.OBJ_BY_ID[key], held)
+
+    def test_series_title_change_updates_episode_series_field(self):
+        pm = self.mp.PLEX_Media
+        self._update(self._record('Episode', 7, series='Tagesschau'))
+        self._probe('Episode:7')
+        now = self._record('Episode', 7, series='Tagesschau 20 Uhr')
+        self.assertEqual(self._update(now)['episodes'], 1)
+        self.assertEqual(pm.OBJ_BY_ID['Episode:7']['series'], 'Tagesschau 20 Uhr')
+        self.assertIn('file_metadata', self._only_file('Episode:7'))
+        self.assertEqual(self._update(now)['episodes'], 0)
+
+    def test_movie_rematch_updates_guid_and_drops_stale_tmdb_fields(self):
+        pm = self.mp.PLEX_Media
+        self._update(self._record('Movie', 5))
+        self._probe('Movie:5')
+        pm.OBJ_BY_ID['Movie:5']['original_language'] = 'de'
+        now = self._record('Movie', 5, external_ids={'tmdb': '99999'}, guid='plex://movie/other')
+        self.assertEqual(self._update(now)['movies'], 1)
+        self.assertEqual(pm.OBJ_BY_ID['Movie:5']['guid'], 'plex://movie/other')
+        self.assertNotIn('original_language', pm.OBJ_BY_ID['Movie:5'])
+        self.assertIn('file_metadata', self._only_file('Movie:5'))
+        self.assertEqual(self._update(now)['movies'], 0)
+
+    def test_empty_title_in_plex_keeps_tsv_title_and_second_run_changes_none(self):
+        pm = self.mp.PLEX_Media
+        empty_in_plex = self._record('Episode', 7, title='')
+        self._update(empty_in_plex)
+        self._probe('Episode:7')
+        # As _ensure_tsv_and_normalize_episodes fills a missing Plex title from episodes.tsv:
+        pm.OBJ_BY_ID['Episode:7']['title'] = 'Title From TSV'
+        held = pm.OBJ_BY_ID['Episode:7']
+        self.assertEqual(self._update(empty_in_plex)['episodes'], 0)
+        self.assertIs(pm.OBJ_BY_ID['Episode:7'], held)
+        self.assertEqual(pm.OBJ_BY_ID['Episode:7']['title'], 'Title From TSV')
+
+        # Once Plex later gets a real title, the cache takes it over the TSV title:
+        titled_in_plex = self._record('Episode', 7, title='Official Plex Title')
+        self.assertEqual(self._update(titled_in_plex)['episodes'], 1)
+        self.assertEqual(pm.OBJ_BY_ID['Episode:7']['title'], 'Official Plex Title')
+        self.assertEqual(self._update(titled_in_plex)['episodes'], 0)
+
+
 class TestUnmatchedResolve(unittest.TestCase):
     """v2.12-v2.15: --unmatched --resolve helpers — pure-Python primitives
     that don't need a Plex connection.  Exercised by importing the main
@@ -34612,7 +34774,7 @@ class TestSortToken(unittest.TestCase):
 
 _UNITTEST_SCOPES = {
     'coverage': [TestCoverage],
-    'cache':      [TestUpdateTakesAFileReplacedInPlace, TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
+    'cache':      [TestUpdateTakesAFileReplacedInPlace, TestUpdateTakesMetadataChangedInPlex, TestStaleCheckpointIsNotResumed, TestReadingTheCacheTakesNoLock, TestCacheLock, TestAtomicPickleWrites, TestForcePlexAsksBeforeItWrites,
                    TestObjTypeHandling, TestCacheResumeWithMultiVersion,
                    TestPlexUpdatedAtTracking, TestCacheSkipLogic,
                    TestVerifyCacheIntegrity, TestCacheFormatValidation,
