@@ -6326,7 +6326,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print()
             print("  --reencode --mark    Write on-disk labels for the same files, via SSH rename.")
             print("                       Warns about labeled files that need no re-encode.")
-            print("                       Always prints a SUMMARY.")
+            print("                       Prints a SUMMARY at the end. Ctrl-C finishes the rename in")
+            print("                       hand, saves those done to the cache, and exits 130.")
             print()
             print("  --reencode --mark --try")
             print("                       Dry-run of --mark: show what WOULD be labeled/renamed,")
@@ -40016,7 +40017,8 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
     cache with the new paths and labels, and have Plex scan each folder a
     rename changed: until then it plays none of them.  DRY_RUN only prints it.
     Returns the paths renamed, or with DRY_RUN those that would be; a rename
-    that failed is said on stderr."""
+    that failed is said on stderr.  A Ctrl-C ends the loop between two renames,
+    and the run as interrupted once those done are saved and scanned."""
     pfx = "[DRY-RUN] " if dry_run else ""
     remote_host = PLEX_DB_REMOTE_HOST   # a rename is a write: over ssh on the Plex server, never a local mount
     renamed: set[str] = set()
@@ -40028,31 +40030,37 @@ def _rename_for_label(new_names: dict[str, str], file_paths: set[str], dry_run: 
             if place in new_names:
                 items_in.setdefault(place, []).extend(PLEX_Media.OBJ_BY_FILEPATH.get(file_path, []))
             place = os.path.dirname(place)
-    for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):    # deepest first: the paths above stay valid
-        old_name, new_name = os.path.basename(path), new_names[path]
-        new_path = os.path.join(os.path.dirname(path), new_name)
-        beside = files_beside(path, new_path, remote_host) if path in file_paths else []
-        if beside is None:
-            continue
-        if dry_run:
-            print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
-        elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
-            print(f"  Renamed: {old_name}\n        → {new_name}")
-        else:
-            print(f"  WARNING: rename failed: {path}", file=sys.stderr)
-            continue
-        renamed.add(path)
-        rename_file_siblings(path, new_path, beside, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
-        if not dry_run:
-            _update_cache_child_paths(path, new_path)
-            for library in PLEX_Media._libraries_of(path, items_in.get(path, [])):
-                _note_moved(folders, library, path, new_path)
-    if renamed and not dry_run:
-        refresh_ondisk_labels_from_cache()
-        update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
-                               'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
-                               'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
-        _rescan_folders(folders)
+    with ctrl_c_stops_now() if dry_run else ctrl_c_stops_between_items():
+        for path in sorted(new_names, key=lambda p: (-p.count(os.sep), p)):    # deepest first: the paths above stay valid
+            if stop_requested():
+                break
+            old_name, new_name = os.path.basename(path), new_names[path]
+            new_path = os.path.join(os.path.dirname(path), new_name)
+            beside = files_beside(path, new_path, remote_host) if path in file_paths else []
+            if beside is None:
+                continue
+            if dry_run:
+                print(f"  {pfx}Would rename: {old_name}\n              → {new_name}")
+            elif my_plex_file_operation('RENAME', path, remote_host, new_filename=new_name)[0]:
+                print(f"  Renamed: {old_name}\n        → {new_name}")
+            else:
+                print(f"  WARNING: rename failed: {path}", file=sys.stderr)
+                continue
+            renamed.add(path)
+            rename_file_siblings(path, new_path, beside, remote_host=remote_host, dry_run=dry_run, log_prefix=f"  {pfx}")
+            if not dry_run:
+                _update_cache_child_paths(path, new_path)
+                for library in PLEX_Media._libraries_of(path, items_in.get(path, [])):
+                    _note_moved(folders, library, path, new_path)
+        if renamed and not dry_run:
+            refresh_ondisk_labels_from_cache()
+            update_and_save_cache({'obj_by_id': PLEX_Media.OBJ_BY_ID,
+                                   'obj_by_filepath': PLEX_Media.OBJ_BY_FILEPATH,
+                                   'ondisk_labels_index': PLEX_Media.OBJ_BY_ONDISK_LABEL})
+            _rescan_folders(folders)
+    if stop_requested():
+        ctrl_c_stopped("--reencode --mark", f"{len(renamed)} of {len(new_names)} path(s) renamed and saved to the cache, "
+                       f"{len(new_names) - len(renamed)} not renamed")
     return renamed
 
 

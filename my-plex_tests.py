@@ -25411,6 +25411,68 @@ class TestCtrlCInAWritingCommand(unittest.TestCase):
         self.assertIn('my-plex: interrupted (Ctrl-C) -- --naming --resolve: 1 rename(s) done '
                       'are saved and logged, 1 not applied', out)
 
+    def test_ctrl_c_in_reencode_mark_saves_the_renames_done_then_exits_130(self):
+        """`my-plex --reencode --mark` on 3 files, Ctrl-C during the first
+        rename: that one has its label on disk and in the SAVED cache, Plex
+        scans its folder, and the other two keep their names.  The run died in
+        the loop, so the cache and Plex kept a name no longer on disk."""
+        import pickle
+        from unittest import mock
+        mp, media = self.mp, self.mp.PLEX_Media
+        root = os.path.realpath(tempfile.mkdtemp(prefix='my-plex-mark-ctrl-c-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        season = os.path.join(root, 'library1', 'tagesschau', 'Season 1')
+        os.makedirs(season)
+        paths = [os.path.join(season, f'e{n}.mkv') for n in (1, 2, 3, 4)]
+        objs: 'dict[str, MediaRecord]' = {}
+        for n, path in enumerate(paths, 1):
+            with open(path, 'w') as f:
+                f.write(f'e{n}')
+            mbps = 1 if n == 4 else 8       # the 4th needs none: so the files get the label, not their folder
+            objs[f'Episode:{n}'] = _make_episode(n, f'e{n}', path, 'Series:9', 'tagesschau', 1, n, version='orig',
+                                                 filesize=int(mbps * 1_000_000 / 8 * 1320))
+            objs[f'Episode:{n}']['ondisk_labels'] = []
+        cache_file = os.path.join(root, 'cache.pkl')
+        real_operation = mp.my_plex_file_operation
+        renames: list[str] = []
+
+        def _operation(op: str, path: str, *a: Any, **k: Any) -> Any:
+            if op == 'RENAME':
+                renames.append(path)
+                if len(renames) == 1:
+                    self._press_ctrl_c()
+            return real_operation(op, path, *a, **k)
+
+        plex, scans = _watching_plex()
+        seasons = {'Series:9': {'S01': {f'E{n:02d}': {'orig': [f'Episode:{n}']} for n in (1, 2, 3, 4)}}}
+        cache = {'library_stats': {'locations': {'library1': [os.path.join(root, 'library1')]}}}
+        stand_ins: 'list[tuple[object, str, object]]' = [
+            (media, 'OBJ_BY_ID', objs), (media, 'OBJ_BY_SERIES_EPISODES', seasons),
+            (media, 'OBJ_BY_SERIES', {}), (media, 'OBJ_BY_ONDISK_LABEL', {}),
+            (media, 'OBJ_BY_FILEPATH', {path: [key] for path, key in zip(paths, objs)}),
+            (mp, 'CACHE', cache), (mp, 'CACHE_FILE', cache_file), (mp, 'LOCK_FILE', cache_file + '.lock'),
+            (mp, 'READ_ONLY_MODE', False), (mp, 'PLEX_DB_REMOTE_HOST', None),
+            (mp, 'REENCODE_THRESHOLD_MBPS', 2.0), (mp, 'REENCODE_EXCLUDE_FILEPATH_CONTAINS', []),
+            (mp, 'my_plex_file_operation', _operation), (mp, 'ensure_plex_api', plex)]
+        with contextlib.ExitStack() as patches:
+            for owner, name, value in stand_ins:
+                patches.enter_context(mock.patch.object(owner, name, value))
+            code, out = self._run(lambda: media._mark_reencode_candidates_on_disk(
+                list(objs), None, 'reencode', False, dry_run=False, force=False))
+        self.assertEqual(sorted(os.listdir(season)), ['e1 [reencode].mkv', 'e2.mkv', 'e3.mkv', 'e4.mkv'], out[-900:])
+        self.assertEqual(code, 130, out[-900:])
+        self.assertTrue(os.path.exists(cache_file), "the rename done is in no saved cache")
+        with open(cache_file, 'rb') as f:
+            saved = pickle.load(f)
+        labelled = os.path.join(season, 'e1 [reencode].mkv')
+        self.assertEqual(saved['obj_by_filepath'], {labelled: ['Episode:1'], **{
+            path: [f'Episode:{n}'] for n, path in enumerate(paths[1:], 2)}})
+        self.assertEqual(saved['obj_by_id']['Episode:1']['file'], labelled)
+        self.assertEqual(list(saved['ondisk_labels_index'].get('reencode', [])), ['Episode:1'])
+        self.assertEqual([path for _library, path in scans], [season])
+        self.assertIn('my-plex: interrupted (Ctrl-C) -- --reencode --mark: 1 of 3 path(s) renamed and saved '
+                      'to the cache, 2 not renamed', out)
+
     def test_a_second_ctrl_c_stops_at_once_with_130(self):
         """Inside a held loop the first Ctrl-C only asks it to stop; a second
         one, while the loop still runs, ends the run at once -- 130, not 0."""
