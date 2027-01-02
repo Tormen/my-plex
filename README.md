@@ -1105,6 +1105,12 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2027-01-02 20:45  #FROM:Epson's user's guides and data sheets for the projectors EH-LS800W and EF-62N (PDF; the EF-62N's guide is the one of the EF-72/71/62/61)
+
+- EH-LS800W: Android TV with Google Play, HDR10 and HLG. EF-62N: Google TV, HDR10, Dolby Audio. No document states the Android version; the projector shows it in its settings, and an update may change it.
+- EH-LS800W: what an app on its own Android TV plays leaves the HDMI (ARC) port as stereo ("2 ch (PCM)"); 5.1 sound (AC-3, DTS) passes only from a device on its HDMI input. So surround sound there needs a box of its own, whichever player is chosen.
+- EF-62N: its one HDMI port does ARC and eARC; its guide names no such limit and leaves the formats to a separate Epson document.
+
 ### 2027-01-02 20:38  #FROM:https://rayplayer.com/en
 
 - Ray (by TechSpecs) is a media player whose point is subtitles: it generates, translates and dubs them by AI. Playing is free; the AI costs money, on the computer itself (Ray Local) or on Ray's servers (Ray Cloud).
