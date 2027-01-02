@@ -7603,6 +7603,31 @@ class TestSortNewCreatesASeries(unittest.TestCase):
         self.assertEqual((rc, os.path.exists(os.path.join(self.dir, 'not mounted'))), (1, False), said)
         self.assertIn('Is its disk mounted?', said)
 
+    def test_an_unreachable_ssh_host_says_ssh_failed_never_the_disk(self):
+        """When PLEX_DB_REMOTE_HOST is unreachable over ssh, --sort-new --dry-run
+        of a new title must name the host and ssh's error, never ask about the disk;
+        a reachable host answering NOTFOUND still asks about the disk."""
+        ssh = os.path.join(self.dir, 'bin', 'ssh')
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/dash\n'
+                    'echo "ssh: Could not resolve hostname no-such-plex-host: nodename nor servname provided, or not known" >&2\n'
+                    'exit 255\n')
+        os.chmod(ssh, 0o755)
+        self._config("PLEX_DB_REMOTE_HOST = 'no-such-plex-host'")
+        rc, said = self._run(self.TITLE, '--sort-new', '--dry-run')
+        self.assertEqual(rc, 1, said)
+        self.assertIn('no-such-plex-host', said)
+        self.assertIn('Could not resolve hostname no-such-plex-host', said)
+        self.assertNotIn('Is its disk mounted?', said)
+
+        # Control: reachable host answering NOTFOUND genuinely means the folder is absent.
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/dash\necho NOTFOUND\nexit 0\n')
+        os.chmod(ssh, 0o755)
+        rc2, said2 = self._run(self.TITLE, '--sort-new', '--dry-run')
+        self.assertEqual(rc2, 1, said2)
+        self.assertIn('Is its disk mounted?', said2)
+
     def test_a_title_no_folder_can_carry_is_found_again(self):
         title = 'Quiz: Das Finale'
         rc, said = self._run(title, '--sort-new', '--yes')

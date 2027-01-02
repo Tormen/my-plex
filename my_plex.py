@@ -11217,12 +11217,24 @@ def get_alternative_paths(path: str, including_path: bool = False, path_2nd: str
     return res
 
 
+class SshCheckFailed(OSError):
+    """ssh did not answer a path check on HOST; carries host, returncode and stderr."""
+    def __init__(self, host: str, returncode: int, stderr: str) -> None:
+        self.host = host
+        self.returncode = returncode
+        self.stderr = stderr.strip()
+        detail = f" (ssh exit {returncode}: {self.stderr})" if self.stderr else f" (ssh exit {returncode})"
+        super().__init__(f"ssh to '{host}' failed{detail}")
+
+
 def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'file') -> tuple[str, bool]:
     """Resolve a path by checking all ALTERNATIVE_ROOTPATHS and returning the first existing one.
 
     When remote_host is given, checks remote_host only via SSH (never local
-    mounts, whose paths are not the server's); when remote_host is None, checks
-    the local filesystem.
+    mounts, whose paths are not the server's); raises SshCheckFailed if ssh
+    fails or returns an unexpected answer so a dead connection is never
+    mistaken for a missing path.  When remote_host is None, checks the local
+    filesystem.
 
     Args:
         filepath: Original path to resolve
@@ -11244,10 +11256,16 @@ def resolve_path(filepath: str, remote_host: str | None = None, check: str = 'fi
             escaped_path = shlex.quote(check_path)
             cmd = [*_ssh_args(remote_host), f'[ -e {escaped_path} ] && echo EXISTS || echo NOTFOUND']
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
-            if result.returncode == 0 and result.stdout.strip() == 'EXISTS':
+            if result.returncode != 0:
+                raise SshCheckFailed(remote_host, result.returncode, result.stderr)
+            answer = result.stdout.strip()
+            if answer == 'EXISTS':
                 if DEEPDBG: print(f"{DBGPFX}  -> FOUND on remote {remote_host}: {check_path}")
                 return (check_path, True)
-            elif DEEPDBG:
+            if answer != 'NOTFOUND':
+                raise SshCheckFailed(remote_host, result.returncode,
+                                     result.stderr or f"unexpected output from ssh: {answer!r}")
+            if DEEPDBG:
                 print(f"{DBGPFX}  -> not found on remote {remote_host}: {check_path}")
     else:
         local_check = {'file': os.path.isfile, 'dir': os.path.isdir, 'any': os.path.exists}.get(check, os.path.isfile)
@@ -12215,7 +12233,12 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
     # Resolve filepath using alternative paths (unless explicitly disabled)
     skip_alternatives = kwargs.get('skip_alternatives', False)
     if not skip_alternatives:
-        resolved_filepath, exists = resolve_path(filepath, remote_host, check='any')
+        try:
+            resolved_filepath, exists = resolve_path(filepath, remote_host, check='any')
+        except SshCheckFailed as e:
+            print_ssh_error(e.host, "check file existence", stderr=e.stderr,
+                            extra_context={'file': filepath})
+            return (False, None)
         if operation == 'CHECK':
             # For CHECK operation, return the resolved path if it exists
             return (exists, resolved_filepath if exists else None)
@@ -13465,7 +13488,12 @@ def check_file_exists_with_path(filepath: str, remote_host: str | None = None) -
         if exists:
             print(f"File found at: {path}")  # Might print: /Volumes/2/watch.v/movie.mp4
     """
-    resolved_path, exists = resolve_path(filepath, remote_host, check='file')
+    try:
+        resolved_path, exists = resolve_path(filepath, remote_host, check='file')
+    except SshCheckFailed as e:
+        print_ssh_error(e.host, "check file existence", stderr=e.stderr,
+                        extra_context={'file': filepath})
+        return (False, None)
     return (exists, resolved_path if exists else None)
 
 
@@ -46491,27 +46519,39 @@ def _plan_replacement(dup_keys: list[str], moving: list[str], targets: list[str]
             if others:
                 return Replacement(blocked=f"{fp} is also the file of {', '.join(others)}")
         is_movie = (obj.get('type_str') or obj.get('type') or '').rstrip('*') == 'Movie'
-        whole = _own_folder(files, keys, roots, remote_host) if is_movie and files else ''
+        try:
+            whole = _own_folder(files, keys, roots, remote_host) if is_movie and files else ''
+        except SshCheckFailed as e:
+            return Replacement(blocked=str(e))
         for fp in files:
-            video, exists = resolve_path(fp, remote_host)
+            try:
+                video, exists = resolve_path(fp, remote_host)
+            except SshCheckFailed as e:
+                return Replacement(blocked=str(e))
             if exists:
                 there.add(video)
             else:
                 gone.append(fp)
-            own = whole or (_own_folder([fp], keys, roots, remote_host) if is_movie else '')
+            try:
+                own = whole or (_own_folder([fp], keys, roots, remote_host) if is_movie else '')
+            except SshCheckFailed as e:
+                return Replacement(blocked=str(e))
             if own:
                 folders.add(own)
                 trash.append(own)
                 continue
             if exists:
                 trash.append(video)
-            folder, folder_exists = resolve_path(os.path.dirname(fp), remote_host, check='any')
-            if not folder_exists:
-                # a disk that is not mounted hides the file, it does not remove it
-                if not any(fp.startswith(root + '/') and resolve_path(root, remote_host, check='any')[1]
-                           for root in roots):
-                    return Replacement(blocked=f"the library folder of {fp} is not there (disk not mounted?)")
-                continue
+            try:
+                folder, folder_exists = resolve_path(os.path.dirname(fp), remote_host, check='any')
+                if not folder_exists:
+                    # a disk that is not mounted hides the file, it does not remove it
+                    if not any(fp.startswith(root + '/') and resolve_path(root, remote_host, check='any')[1]
+                               for root in roots):
+                        return Replacement(blocked=f"the library folder of {fp} is not there (disk not mounted?)")
+                    continue
+            except SshCheckFailed as e:
+                return Replacement(blocked=str(e))
             listed, listing = my_plex_file_operation('LIST_DIR', folder, remote_host, maxdepth=1)
             if not listed:
                 return Replacement(blocked=f"cannot list {folder}")
@@ -46529,7 +46569,10 @@ def _plan_replacement(dup_keys: list[str], moving: list[str], targets: list[str]
     trash = [p for p in dict.fromkeys(trash) if not _is_below(p, folders)]
 
     for target in targets:
-        taken, exists = resolve_path(target, remote_host, check='any')
+        try:
+            taken, exists = resolve_path(target, remote_host, check='any')
+        except SshCheckFailed as e:
+            return Replacement(blocked=str(e))
         if not exists:
             continue
         part_of = [taken]
@@ -46544,7 +46587,13 @@ def _remove_emptied_folders(folders: list[str], roots: set[str], remote_host: st
     """Remove each folder that holds no file any more, and those above it, up
     to ROOTS, which stay.  One left with files but no video is named."""
     for folder in dict.fromkeys(folders):
-        while _is_below(folder, roots) and resolve_path(folder, remote_host, check='any')[1]:
+        while _is_below(folder, roots):
+            try:
+                if not resolve_path(folder, remote_host, check='any')[1]:
+                    break
+            except SshCheckFailed as e:
+                print_ssh_error(e.host, "check folder", stderr=e.stderr, extra_context={'folder': folder})
+                break
             listed, files = my_plex_file_operation('LIST_DIR', folder, remote_host)
             if not listed:
                 break
@@ -46591,7 +46640,11 @@ def _move_along(src: str, dst: str, remote_host: str | None) -> None:
 def _move_rest_of_folder(folder: str, dest: str, roots: set[str], remote_host: str | None) -> None:
     """Move what is left in FOLDER to the same places in DEST, which is there
     already, and remove the folders below ROOTS that this empties."""
-    folder, there = resolve_path(folder, remote_host, check='any')
+    try:
+        folder, there = resolve_path(folder, remote_host, check='any')
+    except SshCheckFailed as e:
+        print_ssh_error(e.host, "check folder", stderr=e.stderr, extra_context={'folder': folder})
+        return
     if not there:
         return
     listed, files = my_plex_file_operation('LIST_DIR', folder, remote_host, skip_alternatives=True)
@@ -47352,7 +47405,11 @@ def _route_command(src: str, dst: str, beside: list[str]) -> str:
     DST, and with a file its siblings among BESIDE, what files_beside() found.
     Prints one line, MOVED or FAILED; what was in the way goes to stderr.
     _MOVE_SHELL stands before it, once for all the commands of a session."""
-    there = resolve_path(src, PLEX_DB_REMOTE_HOST, check='any')[0]
+    try:
+        there = resolve_path(src, PLEX_DB_REMOTE_HOST, check='any')[0]
+    except SshCheckFailed as e:
+        print_ssh_error(e.host, "check path", stderr=e.stderr, extra_context={'path': src})
+        there = src
     s, d = shlex.quote(there), shlex.quote(dst)
     along = ''
     for sib, name in siblings_that_follow(src, dst, beside):
@@ -48485,11 +48542,21 @@ def _create_series(title: str, dry_run: bool) -> tuple[str, MediaRecord, str] | 
     places: dict[str, tuple[str, str]] = {}     # library -> its folder as Plex names it, and as it is there
     for library, roots in _locations_of_series_libraries().items():
         for root in roots:
-            there, found_at = my_plex_file_operation('CHECK', root, host)
+            try:
+                found_at, there = resolve_path(root, host or None, check='any')
+            except SshCheckFailed as e:
+                print_ssh_error(e.host, "check library folder", stderr=e.stderr,
+                                extra_context={'folder': root})
+                return 1
             if not there:
                 continue
-            if my_plex_file_operation('CHECK', os.path.join(root, folder), host)[0]:
-                return _series_of_folder(root, folder, library)     # its disk is mounted there only
+            try:
+                if resolve_path(os.path.join(root, folder), host or None, check='any')[1]:
+                    return _series_of_folder(root, folder, library)     # its disk is mounted there only
+            except SshCheckFailed as e:
+                print_ssh_error(e.host, "check series folder", stderr=e.stderr,
+                                extra_context={'folder': os.path.join(root, folder)})
+                return 1
             places.setdefault(library, (root, found_at or root))
 
     if LIBRARY_FOR_NEW_SERIES and LIBRARY_FOR_NEW_SERIES not in _locations_of_series_libraries():
