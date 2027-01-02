@@ -38366,14 +38366,21 @@ def _split_title_year(title: str) -> tuple[str, int | None]:
     return (m.group(1), int(m.group(2))) if m else (title.strip(), None)
 
 
-def _page_year_of(page_name: str) -> int | None:
+def _page_year_of(page_name: str, slug: str = '', wanted_slug: str = '') -> int | None:
     """The release year stated in parentheses in a fernsehserien.de page title
-    ('Tagesschau (1952)' or 'Tagesschau (1952) unsortiert' -> 1952; None without one)."""
+    ('Tagesschau (1952)' or 'Tagesschau (1952) unsortiert' -> 1952), or as a
+    trailing '-YYYY' disambiguation suffix in SLUG when WANTED_SLUG does not
+    end with that year ('einstein-2027' titled 'Einstein' -> 2027; None otherwise)."""
     _name, year = _split_title_year(page_name)
     if year is not None:
         return year
     m = re.search(r'\((\d{4})\)', page_name)
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    m_slug = re.search(r'-(\d{4})$', slug)
+    if m_slug and not wanted_slug.endswith('-' + m_slug.group(1)):
+        return int(m_slug.group(1))
+    return None
 
 
 def _title_parts(name: str) -> tuple[str, ...]:
@@ -38443,13 +38450,17 @@ def _is_fernsehserien_page_titled(series_title: str, year: int | None, slug: str
     raw_page_name = _fernsehserien_series_name(page_title)
     page_name, page_year = _split_title_year(raw_page_name)
     if page_year is None:
-        page_year = _page_year_of(raw_page_name)
+        m_mid_year = re.match(r'(.+?)\s*\((\d{4})\)\s+\S', raw_page_name)
+        if m_mid_year:
+            page_name, page_year = m_mid_year.group(1), int(m_mid_year.group(2))
     own_name, own_year = _split_title_year(series_title)
     if year and year > 0:
         own_year = year
+    found, wanted = _fernsehserien_slug(page_name), _fernsehserien_slug(own_name)
+    if page_year is None:
+        page_year = _page_year_of(raw_page_name, slug, wanted)
     if page_year and own_year and abs(page_year - own_year) > 1:
         return False
-    found, wanted = _fernsehserien_slug(page_name), _fernsehserien_slug(own_name)
     if not wanted:      # a title without one Latin letter or digit
         return page_name.casefold() == own_name.casefold()
     if found == wanted:
@@ -38599,7 +38610,7 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
                 metadata['series_title'] = other_name
                 return None
             refused.append(f"'{other_name}' ({slug})")
-            alt_year = _page_year_of(other_name)
+            alt_year = _page_year_of(other_name, slug, _fernsehserien_slug(_split_title_year(titles[0])[0]))
             if alt_year and _is_fernsehserien_page_of(titles, None, slug, other_name):
                 year_mismatched.append((slug, series_id, other_name, alt_year))
             continue
@@ -38626,7 +38637,7 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
                     continue
                 page_title = m_t.group(1).rpartition('–')[0] if '–' in m_t.group(1) else m_t.group(1)
                 page_name = _fernsehserien_series_name(page_title)
-                alt_year = _page_year_of(page_name)
+                alt_year = _page_year_of(page_name, own_slug, _fernsehserien_slug(_split_title_year(titles[0])[0]))
                 if alt_year and _is_fernsehserien_page_of(titles, None, own_slug, page_name) and not _is_fernsehserien_page_of(titles, effective_year, own_slug, page_name):
                     year_mismatched.append((own_slug, _extract_fernsehserien_series_id(html), page_name, alt_year))
 

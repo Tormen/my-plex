@@ -10693,7 +10693,8 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
             self.assertEqual(self._titles('Arztserie', 2008), ['Pilot'])
         self.assertNotIn('WARNING', out.getvalue())
 
-        # Negative controls: two single words ('Gefragt - Gejagt'), shared subtitle, middle year '(2007) unsortiert'
+        # Negative controls: two single words ('Gefragt - Gejagt'), shared subtitle,
+        # middle year '(2007) unsortiert', and slug-only year suffix ('tagesschau-2027' titled 'Tagesschau')
         self.assertTrue(is_episodes_list_of_another_series(
             {'source': 'fernsehserien.de', 'slug': 'gejagt', 'series_title': 'Gejagt'}, ('Gefragt - Gejagt',), 2012))
         self.assertTrue(is_episodes_list_of_another_series(
@@ -10702,6 +10703,13 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
         self.assertTrue(is_episodes_list_of_another_series(
             {'source': 'fernsehserien.de', 'slug': 'einstein', 'series_title': 'Einstein (2007) unsortiert'},
             ('Einstein',), 2017))
+        self.assertTrue(is_episodes_list_of_another_series(
+            {'source': 'fernsehserien.de', 'slug': 'tagesschau-2027', 'series_title': 'Tagesschau'},
+            ('Tagesschau',), 2017))
+        # A '(YYYY) Pilotfilm' suffix strips down to the series name + year YYYY
+        self.assertFalse(is_episodes_list_of_another_series(
+            {'source': 'fernsehserien.de', 'slug': 'tagesschau-2015', 'series_title': 'Tagesschau (2015) Pilotfilm'},
+            ('Tagesschau',), 2015))
 
     def test_saved_slug_wins_over_search(self):
         """A list already carrying a valid slug refreshes from that slug and
