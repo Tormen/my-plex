@@ -1105,6 +1105,14 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2027-01-02 20:38  #FROM:https://rayplayer.com/en
+
+- Ray (by TechSpecs) is a media player whose point is subtitles: it generates, translates and dubs them by AI. Playing is free; the AI costs money, on the computer itself (Ray Local) or on Ray's servers (Ray Cloud).
+- Apps for Windows, macOS, Linux, iOS and Android. Android TV stands in the page's list of platforms, but so do consoles its FAQ calls "on the roadmap", and the FAQ says TV processors are too weak for Ray's work: an app for Android TV is not proven.
+- It goes beside a server, in two ways: Plex, Jellyfin and Emby tell Ray's servers of each new file by a webhook, and subtitles are generated there; in Kodi and Stremio a Ray add-on notices what plays and "sends the media to our server".
+- What it makes is a standard SRT file, which any player shows.
+- The page names no add-ons for Ray's own screen. Its API sells the subtitle, dubbing and picture work, not a way into the player.
+
 ### 2027-01-02 20:25  #FROM:the Plex database (`devices`, `media_items`, `media_streams`; Plex Media Server v1.43.6.11212-fa660d0cd), read only
 
 - A replacement player hardly needs 4K or HDR for this library: 9 of 42,274 files are 3000 pixels wide or more, 6 video streams are marked HDR.
@@ -1134,7 +1142,7 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ### 2027-01-02 20:12  #FROM:https://kodi.tv/download/, https://kodi.wiki/view/Add-on_development, https://kodi.wiki/view/HOW-TO:Install_Kodi_for_iOS, https://html.duckduckgo.com/html/?q=rayplayer
 
-- None was read: Kodi's two sites refuse a program (403), the search engine asks for a human. So Kodi's devices and add-ons, and what rayplayer is, are not known from these.
+- None was read: Kodi's two sites refuse a program (403), the search engine asks for a human. So Kodi's devices and add-ons are not known from these.
 
 ### 2026-12-30 00:20  #FROM:the Plex database (a copy of 2026-12-27; Plex Media Server v1.43.6.11212-fa660d0cd)
 
