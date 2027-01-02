@@ -17402,7 +17402,9 @@ class TestSyncCommands(unittest.TestCase):
                     self.assertEqual([op['result'] for op in log['operations']], ['success'])
 
     def test_identity_is_the_same_after_a_rename_and_over_ssh(self):
-        """The remote end's own command, run by this machine's shell."""
+        """Local os.stat and remote stat agree to the nanosecond; renaming a
+        file changes its ctime (and therefore IDENTITY), while renaming a
+        folder keeps its inode + birthtime."""
         from unittest import mock
         m = _main_module()
         real_run = subprocess.run
@@ -17414,17 +17416,93 @@ class TestSyncCommands(unittest.TestCase):
             movie, folder = os.path.join(d, "It's a [vu] movie.mkv"), os.path.join(d, "It's a folder")
             with open(movie, 'wb') as f:
                 f.write(b'12345')
-            os.utime(movie, (1700000000.75, 1700000000.75))
+            os.utime(movie, ns=(1700000000_123456789, 1700000000_123456789))
             os.mkdir(folder)
             with mock.patch.object(m.subprocess, 'run', far_end):
+                movie_before = m.my_plex_file_operation('IDENTITY', movie)
+                self.assertTrue(movie_before[0])
+                self.assertEqual(m.my_plex_file_operation('IDENTITY', movie, 'host'), movie_before)
+                os.rename(movie, movie + ' 2')
+                movie_after = m.my_plex_file_operation('IDENTITY', movie + ' 2')
+                self.assertNotEqual(movie_after, movie_before, "a file rename must change its ctime-based IDENTITY")
+                self.assertEqual(m.my_plex_file_operation('IDENTITY', movie + ' 2', 'host'), movie_after)
+
+                folder_before = m.my_plex_file_operation('IDENTITY', folder)
+                self.assertTrue(folder_before[0])
+                self.assertEqual(m.my_plex_file_operation('IDENTITY', folder, 'host'), folder_before)
+                os.rename(folder, folder + ' 2')
+                self.assertEqual(m.my_plex_file_operation('IDENTITY', folder + ' 2'), folder_before)
+                self.assertEqual(m.my_plex_file_operation('IDENTITY', folder + ' 2', 'host'), folder_before)
+
                 for path in (movie, folder):
-                    here = m.my_plex_file_operation('IDENTITY', path)
-                    self.assertEqual(m.my_plex_file_operation('IDENTITY', path, 'host'), here)
-                    os.rename(path, path + ' 2')
-                    self.assertEqual(m.my_plex_file_operation('IDENTITY', path + ' 2'), here)
                     for host in (None, 'host'):
                         self.assertEqual(m.my_plex_file_operation('IDENTITY', path, host), (False, None), "nothing there")
-            self.assertEqual(m.my_plex_file_operation('IDENTITY', movie + ' 2'), (True, 'file 5 1700000000'))
+            st = os.stat(movie + ' 2')
+            c_sec, c_nsec = divmod(st.st_ctime_ns, 1_000_000_000)
+            expected = f'file {st.st_ino} 5 1700000000.123456789 {c_sec}.{c_nsec:09d}'
+            self.assertEqual(m.my_plex_file_operation('IDENTITY', movie + ' 2'), (True, expected))
+            gnu_raw = (f'gnu {st.st_ino} 5 1700000000 2023-11-14 22:13:20.123456789 +0000 '
+                       f'{c_sec} 2027-01-02 01:23:45.{c_nsec:09d} +0000')
+            self.assertEqual(m._parse_remote_identity(gnu_raw), expected)
+            self.assertIsNone(m._parse_remote_identity('folder 42 0'))
+
+    def test_strip_keeps_hand_retyped_and_equal_size_equal_mtime_replacement(self):
+        """A [vu] removed and retyped by hand (same size, mtime, inode) or on an
+        equal-size equal-mtime replacement must stay through both --plex2disk --strip
+        and --naming (preserve_markers=False); an untouched file is the control."""
+        def hand_retype(path: str, _entry: 'dict[str, Any]') -> None:
+            without_vu = path.replace(' [vu]', '')
+            st_before = os.stat(path)
+            os.rename(path, without_vu)
+            os.rename(without_vu, path)
+            st_after = os.stat(path)
+            self.assertEqual((st_after.st_ino, st_after.st_size, st_after.st_mtime_ns),
+                             (st_before.st_ino, st_before.st_size, st_before.st_mtime_ns))
+
+        def equal_size_equal_mtime_replace(path: str, _entry: 'dict[str, Any]') -> None:
+            st_before = os.stat(path)
+            tmp = path + '.replacement'
+            with open(tmp, 'wb') as f:
+                f.write(b'Z' * st_before.st_size)
+            os.utime(tmp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            os.replace(tmp, path)
+            st_after = os.stat(path)
+            self.assertEqual((st_after.st_size, st_after.st_mtime_ns),
+                             (st_before.st_size, st_before.st_mtime_ns))
+            self.assertNotEqual(st_after.st_ino, st_before.st_ino)
+
+        def legacy_size_mtime_only(_path: str, entry: 'dict[str, Any]') -> None:
+            entry['watched_written_on'] = 'file 5 1700000000'
+
+        def nothing(_path: str, _entry: 'dict[str, Any]') -> None:
+            pass
+
+        naming_rules = {'MOVIE_FILE': {'template': '{{TITLE.lower.dots}}.{{YEAR}}',
+                                       'preserve_labels': True, 'preserve_markers': False}}
+        for case, mutate, expect_stripped, expect_naming in (
+                ('hand-retyped [vu]', hand_retype,
+                 'Some Movie (2020) [vu].mkv', 'some.movie.2020 [vu].mkv'),
+                ('equal-size equal-mtime replacement', equal_size_equal_mtime_replace,
+                 'Some Movie (2020) [vu].mkv', 'some.movie.2020 [vu].mkv'),
+                ('legacy size+mtime entry', legacy_size_mtime_only,
+                 'Some Movie (2020) [vu].mkv', 'some.movie.2020 [vu].mkv'),
+                ('control: untouched file my-plex marked', nothing,
+                 'Some Movie (2020).mkv', 'some.movie.2020.mkv')):
+            with self.subTest(case=case, path='plex2disk_strip'), \
+                    self._movie_marked_by_plex2disk('Some Movie (2020) [de].mkv') as (m, path, _record, entry):
+                mutate(path, entry)
+                m.save_disk_map_sidecar({path: entry})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    m.cmd_plex2disk_clean('library1')
+                self.assertEqual(os.listdir(os.path.dirname(path)), [expect_stripped], out.getvalue())
+                self.assertEqual(out.getvalue().count(self.KEPT), int('[vu]' in expect_stripped), out.getvalue())
+            with self.subTest(case=case, path='naming_strip'), \
+                    self._movie_marked_by_plex2disk('Some Movie (2020) [de].mkv') as (m, path, record, entry):
+                mutate(path, entry)
+                plan = m.build_naming_plan([('Movie:7', {**record, 'year': 2020})],
+                                           naming_rules, {path: entry}, {os.path.dirname(os.path.dirname(path))})
+                self.assertEqual(os.path.basename(plan[0]['new_path']), expect_naming)
 
     def test_map_from_filename_alias_series_dir_and_help_claims(self):
         """Standalone --map-from-filename routes through cmd_plex2disk_clean, handles Series/Episode

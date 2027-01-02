@@ -12121,6 +12121,20 @@ def _report_path_taken(refused: str, src_path: str, there: str) -> None:
     print(f"ERROR: {refused}: {src_path} -- there is a {there} already, both stay as they are", file=sys.stderr)
 
 
+_GNU_FILE_IDENTITY_RE: Final = re.compile(
+    r'^gnu (\d+) (\d+) (\d+) \S+ \S+\.(\d{9}) \S+ (\d+) \S+ \S+\.(\d{9}) \S+$')
+_IDENTITY_RE: Final = re.compile(r'file \d+ \d+ \d+\.\d{9} \d+\.\d{9}|folder \d+ [1-9]\d*')
+
+
+def _parse_remote_identity(raw: str) -> str | None:
+    """Normalize remote stat output (GNU or BSD) into IDENTITY's string, or None."""
+    m = _GNU_FILE_IDENTITY_RE.fullmatch(raw)
+    if m:
+        ino, size, m_sec, m_nsec, c_sec, c_nsec = m.groups()
+        return f'file {ino} {size} {m_sec}.{m_nsec} {c_sec}.{c_nsec}'
+    return raw if _IDENTITY_RE.fullmatch(raw) else None
+
+
 def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED', 'RENAME', 'MOVE', 'MKDIR', 'RMDIR', 'LIST_DIR', 'IDENTITY'],
                            filepath: str, remote_host: str | None = None,
                            **kwargs: Any) -> tuple[bool, Any]:
@@ -12171,10 +12185,10 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
         For TRASH/RENAME/MOVE: (success: bool, result_path: str or None)
         For REMOVE_REPLACED/MKDIR/RMDIR: (success: bool, None)
         For LIST_DIR: (success: bool, list_of_files: list or None)
-        For IDENTITY: (success: bool, a str or None) -- the str stays the same
-            when the file or folder is renamed or moved, and differs for another
-            one at the same path: a file's size and time of change, a folder's
-            inode and time of birth
+        For IDENTITY: (success: bool, a str or None) -- for a file, its inode,
+            size, mtime and ctime (nanoseconds), so both a replacement (even
+            with the same size and mtime) and a manual rename change it; for a
+            folder, its inode and time of birth
         With remote_host, when no alternative path exists on remote_host (even
         if one exists on a local mount), CHECK returns (False, None) and other
         operations run against the original filepath on remote_host and fail
@@ -12360,12 +12374,12 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                    f"if [ -d {escaped_src} ]; then"
                    f" stat -L -c 'folder %i %W' {escaped_src} 2>/dev/null || stat -L -f 'folder %i %B' {escaped_src};"
                    f" else"
-                   f" stat -L -c 'file %s %Y' {escaped_src} 2>/dev/null || stat -L -f 'file %z %m' {escaped_src};"
+                   f" stat -L -c 'gnu %i %s %Y %y %Z %z' {escaped_src} 2>/dev/null || stat -L -f 'file %i %z %.9Fm %.9Fc' {escaped_src};"
                    f" fi"]
             result = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)
-            identity = result.stdout.strip()
+            identity = _parse_remote_identity(result.stdout.strip())
             # A birth time of 0 is a file system that keeps none.
-            if result.returncode == 0 and re.fullmatch(r'file \d+ \d+|folder \d+ [1-9]\d*', identity):
+            if result.returncode == 0 and identity is not None:
                 return (True, identity)
             if VRB:
                 print_ssh_error(remote_host, "identify file or folder", cmd=cmd, stderr=result.stderr,
@@ -12491,7 +12505,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                     print(f"{VRBPFX}Warning: Could not identify {filepath}: {e}")
                 return (False, None)
             if not os.path.isdir(filepath):
-                return (True, f'file {status.st_size} {int(status.st_mtime)}')
+                m_sec, m_nsec = divmod(status.st_mtime_ns, 1_000_000_000)
+                c_sec, c_nsec = divmod(status.st_ctime_ns, 1_000_000_000)
+                return (True, f'file {status.st_ino} {status.st_size} {m_sec}.{m_nsec:09d} {c_sec}.{c_nsec:09d}')
             born = int(getattr(status, 'st_birthtime', 0))    # not kept by every file system
             return (True, f'folder {status.st_ino} {born}') if born else (False, None)
 
@@ -15230,8 +15246,13 @@ def build_naming_plan(scope_items: Iterable[tuple[str, Mapping[str, Any]]],
         existing = entries_by_old_path.get(old_path)
         basename = os.path.basename(old_path)
         sidecar_entry = sidecar.get(old_path)
+        preserve_markers = rule.get('preserve_markers', True)
+        # Stripping tracked markers (--naming with preserve_markers=False) keeps
+        # any WATCHED marker not proven written by my-plex on this file/folder.
+        split_entry = (sidecar_entry if preserve_markers
+                       else _without_unproven_watched(sidecar_entry, old_path, PLEX_DB_REMOTE_HOST))
         clean_stem, labels, extension = split_name_for_naming(
-            basename, sidecar_entry, is_dir=is_dir)
+            basename, split_entry, is_dir=is_dir)
         if not rule.get('preserve_ext', True):
             extension = ''
         entry: dict[str, str] = {'key': cache_key, 'rule': rule_type,
@@ -41117,14 +41138,17 @@ def _plex2disk_process_scope_dpm(scope: DpmScope, items_with_paths: list[tuple[s
                                  dry_run=True, log_prefix=prefix)
         else:
             # A marker the name had already is ours only if we wrote it here before.
-            watched, written_on = sidecar_shape.get('WATCHED'), None
-            if watched and (f'[{watched}]' not in name
-                            or _wrote_watched_marker_here(sidecar_entry, path, PLEX_DB_REMOTE_HOST)):
-                written_on = my_plex_file_operation('IDENTITY', path, PLEX_DB_REMOTE_HOST)[1]
+            # Record IDENTITY *after* our rename so a file's ctime reflects our own
+            # rename; any later manual rename or replacement then changes it.
+            watched = sidecar_shape.get('WATCHED')
+            owns_watched = bool(watched) and (f'[{watched}]' not in name
+                                              or _wrote_watched_marker_here(sidecar_entry, path, PLEX_DB_REMOTE_HOST))
             success, _ = rename_file(path, new_name, PLEX_DB_REMOTE_HOST)
             if success:
                 renamed_count += 1
                 renames[path] = new_path
+                written_on = (my_plex_file_operation('IDENTITY', new_path, PLEX_DB_REMOTE_HOST)[1]
+                              if owns_watched else None)
                 update_sidecar_entry(sidecar, path, new_path, sidecar_shape, clean, is_dir=is_dir,
                                      watched_written_on=written_on)
                 if is_dir:
