@@ -1105,6 +1105,37 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 
 ## Learned
 
+### 2027-01-02 20:25  #FROM:the Plex database (`devices`, `media_items`, `media_streams`; Plex Media Server v1.43.6.11212-fa660d0cd), read only
+
+- A replacement player hardly needs 4K or HDR for this library: 9 of 42,274 files are 3000 pixels wide or more, 6 video streams are marked HDR.
+- The sound is mostly AAC and MP3; AC3, E-AC3 and DTS (`dca`) are in about 1,500 files, AV1 video in about 60.
+- `devices` names each player by the name it gives itself and its platform (`Android`, `iOS`, `macos`), never its model.
+
+### 2027-01-02 20:12  #FROM:https://github.com/croneter/PlexKodiConnect (README, branch python3-beta)
+
+- PlexKodiConnect is an add-on that puts Kodi in front of a Plex server: it copies the server's library into Kodi's own database, so "virtually any other Kodi add-on" and any skin work on it.
+- It supports Kodi 19, 20 and 21; 22 (alpha) only in a first form. It plays by direct path (`\\server\...`) or through Plex, and syncs playlists both ways.
+- It asks that Plex alone manages the videos: what stood in Kodi's database before may be lost.
+- The add-on holds `context_menu.py` and `service.py`: a menu entry on an item and a process in the background are both ways in for code of one's own.
+
+### 2027-01-02 20:12  #FROM:https://jellyfin.org/docs/general/server/plugins/ and https://jellyfin.org/downloads/clients/
+
+- Jellyfin's plugins run in its SERVER (a template repository starts one; kinds: metadata, notifications, channels, sign-in, live TV, general). The page names none that adds a button to a player's screen.
+- Official apps: Android TV and Fire TV, iOS and iPadOS, macOS ("Jellyfin Media Player"), and JellyCon, an add-on for Kodi.
+
+### 2027-01-02 20:12  #FROM:https://emby.media/download.html
+
+- Emby's server runs on macOS; its apps on Android TV, iOS, macOS, the web, and in Kodi. The page says nothing of extensions.
+
+### 2027-01-02 20:12  #FROM:https://firecore.com/infuse
+
+- Infuse runs on Apple's devices only (iPadOS 18, macOS 15, tvOS 18.5 or newer), so not on Android TV.
+- It plays from a Plex, Emby or Jellyfin server and keeps "watched history and ratings in sync". The page names no add-ons.
+
+### 2027-01-02 20:12  #FROM:https://kodi.tv/download/, https://kodi.wiki/view/Add-on_development, https://kodi.wiki/view/HOW-TO:Install_Kodi_for_iOS, https://html.duckduckgo.com/html/?q=rayplayer
+
+- None was read: Kodi's two sites refuse a program (403), the search engine asks for a human. So Kodi's devices and add-ons, and what rayplayer is, are not known from these.
+
 ### 2026-12-30 00:20  #FROM:the Plex database (a copy of 2026-12-27; Plex Media Server v1.43.6.11212-fa660d0cd)
 
 - Only Plex's own `Plex SQLite` can write `metadata_items`: its collation and full-text triggers are not in the system's `sqlite3`.
