@@ -380,8 +380,8 @@ _my-plex-filter-token() {
         'originaltitle:add ORIGINAL-TITLE column (display only)'
         'library:add LIBRARY column (display only)'
         'country:add COUNTRY column (display only)'
-        'writer:add WRITER column (display only)'
-        'actor:add ACTORS column (display only)'
+        'writer:filter by writer (substring)'
+        'actor:filter by actor (substring)'
         'contentrating:add RATED column (display only)'
         'imdb:add IMDB URL column (display only)'
         'tmdb:add TMDB URL column (display only)'
@@ -4324,6 +4324,8 @@ SCOPE SELECTORS  (for commands marked with [SCOPE])
     year>2015                   by release year
     genre:action                by genre (substring)
     director:woody              by director (substring)
+    writer:nolan                by writer (substring)
+    actor:depp                  by actor (substring)
     size>1gb                    by file size
     duration>2h                 by duration (min / h / s)
     stars>3.5                   by personal Plex star rating (0–5, half-star)
@@ -5255,6 +5257,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  Label:      'label:reencode'  (Plex / on-disk label, exact match)")
             print("  Genre:      'genre:action'  (substring match)")
             print("  Director:   'director:scorsese'  'director:\"woody allen\"'  (substring)")
+            print("  Writer:     'writer:nolan'  (substring)")
+            print("  Actor:      'actor:depp'  (substring)")
             print("  Size:       'size>1gb'  'size>500mb'  (file size on disk)")
             print("  Duration:   'duration>2h'  'duration>120min'  'duration>7200s'")
             print("  Stars:      'stars>3.5'  'stars>=4'  (personal Plex rating, 0–5 half-star)")
@@ -33343,7 +33347,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         return total
 
     @staticmethod
-    def _parse_filter_sub_expr(sub_expr: str) -> tuple[str, Callable[..., bool]] | None:
+    def _parse_filter_sub_expr(sub_expr: str, *, series_as_episodes: bool = False
+                               ) -> tuple[str, Callable[..., bool]] | None:
         """Parse a single filter sub-expression into a (field_label, fn(obj)->bool) pair.
 
         Supported sub-expressions:
@@ -33354,6 +33359,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
           Label:      'label:reencode'
           Genre:      'genre:action'
           Director:   'director:scorsese'  'director:"woody allen"'
+          Writer:     'writer:nolan'
+          Actor:      'actor:depp'
           Size:       'size>1gb'  'size>500mb'  (filesize in bytes)
           Duration:   'duration>2h'  'duration>120min'  'duration>7200s'
           Stars:      'stars>3.5'  'stars>=4'  (your Plex star rating, 0–5 with half-star)
@@ -33476,7 +33483,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
             if _text_re.group('op') != '!=':
                 return None
             _text_field, _text_val = _text_re.group('field').lower(), _text_re.group('val').strip()
-            _is = PLEX_Media._parse_filter_sub_expr(f"{_text_field}={_text_val}")
+            _is = PLEX_Media._parse_filter_sub_expr(f"{_text_field}={_text_val}",
+                                                    series_as_episodes=series_as_episodes)
             if _is is None:
                 return None
             _is_fn = _is[1]
@@ -33658,7 +33666,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
 
         # --- Field:value or field OP value patterns ---
         _field_re = re.match(
-            r'^(?P<field>resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|country|countries|original_language|originallang|original_lang|type|layout|library)'
+            r'^(?P<field>resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|writer|writers|actor|actors|country|countries|original_language|originallang|original_lang|type|layout|library)'
             r'(?P<op>[<>]=?|[:=!]=?)(?P<val>.+)$',
             sub, re.IGNORECASE
         )
@@ -33724,21 +33732,32 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 return any(_n in str(g).lower() for g in (obj.get('genres') or ()))
             return label_str, _genre_fn
 
-        # --- Director (case-insensitive substring match against directors list) ---
-        if field in ('director', 'directors'):
+        # --- Director / Writer / Actor (case-insensitive substring match) ---
+        _PEOPLE_FIELDS: dict[str, tuple[str, str, Callable[[MediaRecord], list[str]]]] = {
+            'director':  ('director', 'directors', lambda r: r.get('directors') or []),
+            'directors': ('director', 'directors', lambda r: r.get('directors') or []),
+            'writer':    ('writer',   'writers',   lambda r: r.get('writers') or []),
+            'writers':   ('writer',   'writers',   lambda r: r.get('writers') or []),
+            'actor':     ('actor',    'actors',    lambda r: r.get('actors') or []),
+            'actors':    ('actor',    'actors',    lambda r: r.get('actors') or []),
+        }
+        if field in _PEOPLE_FIELDS:
+            label_prefix, cache_key_name, series_people = _PEOPLE_FIELDS[field]
             needle = val.lower()
-            label_str = f"director:{val}"
-            # For episodes, also match the parent series' directors
-            def _director_fn(obj: dict[str, Any], fi: dict[str, Any], _n: str = needle) -> bool:
-                if any(_n in str(d).lower() for d in (obj.get('directors') or ())):
+            label_str = f"{label_prefix}:{val}"
+            # For episodes, also match the parent series' list
+            def _person_fn(obj: dict[str, Any], fi: dict[str, Any],
+                           _n: str = needle, _k: str = cache_key_name,
+                           _sp: Callable[[MediaRecord], list[str]] = series_people) -> bool:
+                if any(_n in str(p).lower() for p in (obj.get(_k) or ())):
                     return True
                 _sk = obj.get('series_key', '')
                 if _sk:
                     _so = media_record(_sk)
-                    if any(_n in str(d).lower() for d in ((_so.get('directors') if _so else None) or [])):
+                    if _so and any(_n in str(p).lower() for p in _sp(_so)):
                         return True
                 return False
-            return label_str, _director_fn
+            return label_str, _person_fn
 
         # --- Size ---
         if field == 'size':
@@ -33912,6 +33931,8 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 target_types = {'Movie', 'Movie*'}
             elif needle in _SERIES_ALIASES:
                 target_types = {'Series', 'Series*'}
+                if series_as_episodes:
+                    target_types = {'Episode', 'Episode*'}
             elif needle in _SEASON_ALIASES:
                 target_types = {'Season', 'Season*'}
             elif needle in _EPISODE_ALIASES:
@@ -34181,14 +34202,14 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         # parens with precedence — AND > OR; parens override).  The parser
         # returns a single combined fn + a list of leaf-atom strings (used
         # below for smart-column detection).
-        combined_label, combined_fn, leaf_atoms = _parse_compound_filter(expr or '')
+        combined_label, combined_fn, leaf_atoms = _parse_compound_filter(expr or '', series_as_episodes=True)
 
         # Build a per-leaf (label, fn) list — needed only for legacy code
         # paths that still iterate `filters`.  Smart-column extraction reads
         # leaf_atoms; row evaluation uses combined_fn.
         filters: list[tuple[str, Callable[..., bool]]] = []
         for atom in leaf_atoms:
-            _p = PLEX_Media._parse_filter_sub_expr(atom)
+            _p = PLEX_Media._parse_filter_sub_expr(atom, series_as_episodes=True)
             if _p:
                 filters.append(_p)
 
@@ -40622,7 +40643,8 @@ if TYPE_CHECKING:
                               | tuple[Literal["AND", "OR"], list["_FilterNode"]])
 
 
-def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
+def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None], *,
+                           series_as_episodes: bool = False
                            ) -> tuple[str | None, Callable[..., bool] | None, list[str]]:
     """Parse a compound filter expression with AND / OR / parens precedence.
 
@@ -40733,7 +40755,7 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
     def _compile(node: _FilterNode) -> "tuple[str, Callable[..., bool]]":
         if node[0] == 'LEAF':
             atom = node[1]
-            parsed = PLEX_Media._parse_filter_sub_expr(atom)
+            parsed = PLEX_Media._parse_filter_sub_expr(atom, series_as_episodes=series_as_episodes)
             if parsed:
                 return parsed
             # v2.1 ergonomics: auto-promote bare library names to library:NAME
@@ -40742,7 +40764,7 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
             # instead of
             #   library:lib1 ( country:france OR country:italy )
             if is_library_name(atom):
-                parsed = PLEX_Media._parse_filter_sub_expr(f'library:{atom}')
+                parsed = PLEX_Media._parse_filter_sub_expr(f'library:{atom}', series_as_episodes=series_as_episodes)
                 if parsed:
                     return parsed
             _odd_op = _TEXT_FILTER_ODD_OP_RE.match(atom)
@@ -40753,8 +40775,8 @@ def _parse_compound_filter(expr_or_tokens: str | list[str] | list[str | None]
                       f"  {' / '.join(_NUMBER_FILTER_FIELDS)}\n"
                       f"  Supported fields: bitrate / resolution / codec / year / label /\n"
                       f"  genre / size / duration / rating / stars / critics / added /\n"
-                      f"  watched / lang / subs / director / country / original_lang /\n"
-                      f"  type / layout / library / title / originaltitle\n"
+                      f"  watched / lang / subs / director / writer / actor / country /\n"
+                      f"  original_lang / type / layout / library / title / originaltitle\n"
                       f"  Bare library names are auto-promoted to `library:NAME`.")
         if node[0] == 'NOT':
             inner_label, inner_fn = _compile(node[1])
@@ -53490,7 +53512,7 @@ def main():
         re.IGNORECASE
     )
     _CAT_B_TOKEN_RE = re.compile(
-        r'^(?P<field>bitrate|resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|country|countries|original_language|originallang|original_lang|type|layout|library)'
+        r'^(?P<field>bitrate|resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|writer|writers|actor|actors|country|countries|original_language|originallang|original_lang|type|layout|library)'
         r'(?P<op>[<>]=?|[:=!]=?)(?P<val>.+)$',
         re.IGNORECASE
     )
@@ -53529,7 +53551,7 @@ def main():
     # Negative Cat-A/B: -field:value or -field<value> filters AND hides the column
     # (e.g. -genre:comedy filters for comedy AND hides GENRE column from output)
     _NEG_CAT_B_RE = re.compile(
-        r'^-(?P<field>bitrate|resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|type)'
+        r'^-(?P<field>bitrate|resolution|codec|year|label|genre|size|duration|rating|stars|critics|added|watched|lang|language|subs|sub|subtitle|subtitles|director|directors|writer|writers|actor|actors|type)'
         r'(?P<op>[<>]=?|[:=!]=?)(?P<val>.+)$',
         re.IGNORECASE
     )
@@ -53693,9 +53715,14 @@ def main():
                           'series': 'series', 'show': 'series', 'shows': 'series'}
         if _bare_lc in _BARE_TYPE_MAP and arg == _bare_lc and _prev_arg != '--type':
             _type_val = _BARE_TYPE_MAP[_bare_lc]
-            _inject_flags += ['--type', _type_val]
-            _translations.append((arg, f"--type {_type_val}"))
-            if DBG: print(f" ~~~ Shortcut '{arg}' → --type {_type_val}", file=sys.stderr)
+            if _has_compound_ops:
+                _filter_exprs.append(f"type={_type_val}")
+                _translations.append((arg, f"--list filter: type={_type_val}"))
+                if DBG: print(f" ~~~ Shortcut '{arg}' → type={_type_val}", file=sys.stderr)
+            else:
+                _inject_flags += ['--type', _type_val]
+                _translations.append((arg, f"--type {_type_val}"))
+                if DBG: print(f" ~~~ Shortcut '{arg}' → --type {_type_val}", file=sys.stderr)
             _i += 1
             continue
         # sort:<field>[+|-] orders the listing, and shows its column as the
@@ -53769,7 +53796,7 @@ def main():
         _mb = _CAT_B_TOKEN_RE.match(arg)
         _mc = _CAT_C_TOKEN_RE.match(arg) if not _mb else None
         _mnb = _NEG_CAT_B_RE.match(arg)
-        if _ma and not arg.startswith('-'):
+        if _ma and not arg.startswith('-') and not _has_compound_ops:
             key = _ma.group('key').lower()
             val = _ma.group('val')
             if key == 'type':
@@ -53800,7 +53827,7 @@ def main():
             op    = _mnb.group('op')
             val   = _mnb.group('val')
             expr  = ''
-            if field == 'type' and op in (':', '=', '=='):
+            if field == 'type' and op in (':', '=', '==') and not _has_compound_ops:
                 # type is Cat-A: translate to --type flag, then mark column hidden
                 _inject_flags += ['--type', val]
                 _translations.append((arg, f"--type {val}  (and hide TYPE column)"))
@@ -53902,7 +53929,7 @@ def main():
             # v2.1: if any operator token is present, space-join (preserving
             # user-written structure).  Otherwise the legacy ` AND `-join
             # keeps every existing single-AND-chain test green.
-            _has_op = any(t in ('AND', 'OR', '(', ')') for t in _filter_exprs)
+            _has_op = any(t in ('AND', 'OR', 'NOT', '(', ')') for t in _filter_exprs)
             if _has_op:
                 combined = ' '.join(_filter_exprs)
             else:

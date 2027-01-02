@@ -1362,7 +1362,8 @@ class TestNotEqual(unittest.TestCase):
     CODECS = {'Movie:1': 'hevc', 'Movie:2': 'h264', 'Movie:3': 'av1', 'Movie:4': 'mpeg4', 'Movie:5': None}
     # every text field -> a value some items of the fixture have and others lack
     TEXT_VALUES = {'resolution': '720', 'codec': 'h264', 'label': 'keep', 'genre': 'comedy',
-                   'director': 'nobody', 'directors': 'nobody', 'country': 'france', 'countries': 'france',
+                   'director': 'nobody', 'directors': 'nobody', 'writer': 'nolan', 'writers': 'nolan',
+                   'actor': 'depp', 'actors': 'depp', 'country': 'france', 'countries': 'france',
                    'lang': 'de', 'language': 'german', 'subs': 'en', 'sub': 'en', 'subtitle': 'en',
                    'subtitles': 'en', 'original_language': 'fr', 'originallang': 'fr', 'original_lang': 'fr',
                    'watched': 'yes', 'library': 'library1', 'type': 'movie', 'layout': 'movie',
@@ -1381,8 +1382,10 @@ class TestNotEqual(unittest.TestCase):
         # Movie:2 has every value the fixture gives to nobody
         self.objects['Movie:2'].update({
             'resolution': '720p', 'resolution_full': '1280x720', 'labels': ['keep'], 'directors': ['Nobody'],
+            'writers': ['Jonathan Nolan'], 'actors': ['Johnny Depp'],
             'countries': ['France'], 'subtitle_languages': ['en'], 'original_language': 'fr',
             'addedAt': 1600000000})     # 2020; the others 2023
+        self.objects['Series:10'].update({'writers': ['Series Scribe'], 'actors': ['Series Star']})
         with open(path, 'wb') as f:
             pickle.dump(cache, f)
 
@@ -1406,8 +1409,7 @@ class TestNotEqual(unittest.TestCase):
         from unittest import mock
         m = _main_module()
         fields = {f for f in m._SCOPE_FILTER_FIELDS if f not in m._NUMBER_FILTER_FIELDS}
-        # writer and actor are display columns: no filter reads them, whatever the operator
-        self.assertEqual(fields - {'writer', 'writers', 'actor', 'actors'}, set(self.TEXT_VALUES) - {'ep', 'episode'})
+        self.assertEqual(fields, set(self.TEXT_VALUES) - {'ep', 'episode'})
 
         # not in the file: a listing leaves a watched movie out by itself
         self.objects['Movie:2']['viewCount'] = 1
@@ -1472,6 +1474,50 @@ class TestNotEqual(unittest.TestCase):
                               ('type!=movie',): set[str]()}.items():
             with self.subTest(typed=typed):
                 self.assertEqual(self._movies(*typed), wanted)
+
+    def test_actor_and_writer_filters_as_typed(self):
+        """`actor:depp` and `writer:nolan` work as filters (and inherit from
+        the parent series for episodes, like `director:`)."""
+        every = {f'Movie:{n}' for n in range(1, 7)}
+        for typed, wanted in {('actor:depp',): {'Movie:2'},
+                              ('actors:depp',): {'Movie:2'},
+                              ('-actor:depp',): {'Movie:2'},
+                              ('actor!=depp',): every - {'Movie:2'},
+                              ('writer:nolan',): {'Movie:2'},
+                              ('writers:nolan',): {'Movie:2'},
+                              ('-writer:nolan',): {'Movie:2'},
+                              ('writer!=nolan',): every - {'Movie:2'}}.items():
+            with self.subTest(typed=typed):
+                self.assertEqual(self._movies(*typed), wanted)
+        for typed in (('actor:"series star"',), ('writer:"series scribe"',)):
+            with self.subTest(typed=typed):
+                r = self._run(*typed)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn('Series:10', r.stdout)
+                self.assertNotIn('Movie:', r.stdout)
+
+    def test_type_after_compound_operator_without_list(self):
+        """`NOT codec:hevc AND type:movie` without `--list` must keep `type:movie`
+        inside the compound filter instead of yanking it out as `--type movie`."""
+        r = self._run('NOT', 'codec:hevc', 'AND', 'type:movie')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(re.findall(r'\b(?:Movie|Episode|Season|Series):\d+', r.stdout)),
+                         {f'Movie:{n}' for n in range(2, 7)}, r.stdout)
+
+        r_or = self._run('codec:hevc', 'OR', 'type:movie')
+        self.assertEqual(r_or.returncode, 0, r_or.stdout + r_or.stderr)
+        self.assertEqual(set(re.findall(r'\b(?:Movie|Episode|Season|Series):\d+', r_or.stdout)),
+                         {f'Movie:{n}' for n in range(1, 7)}, r_or.stdout)
+
+        r_ser = self._run('NOT', 'codec:hevc', 'AND', 'type:series')
+        self.assertEqual(r_ser.returncode, 0, r_ser.stdout + r_ser.stderr)
+        self.assertIn('Series:10', r_ser.stdout)
+        self.assertNotIn('Movie:', r_ser.stdout)
+
+        r_not = self._run('NOT', 'type:movie')
+        self.assertEqual(r_not.returncode, 0, r_not.stdout + r_not.stderr)
+        self.assertIn('Series:10', r_not.stdout)
+        self.assertNotIn('Movie:', r_not.stdout)
 
     def test_a_command_scope_leaves_the_same_items_out(self):
         """The scope of the commands that change files, resolved as they do."""

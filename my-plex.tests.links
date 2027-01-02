@@ -183,3 +183,5 @@ _mark_watched_in_plex	TestSyncCommands.test_disk2plex_dated_watched_push_changes
 _sort_new_requests	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
 _sort_new	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
 _sort_new_requests	TestSidecarsGoWithTheirVideo.test_sort_new_gives_no_number_to_a_repeat_or_special_beside_its_days_own_broadcast	skips repeat/special at another hour than its day's own broadcast
+main	TestNotEqual.test_actor_and_writer_filters_as_typed	actor: and writer: filter tokens work as typed without --list
+main	TestNotEqual.test_type_after_compound_operator_without_list	type:movie after AND/OR/NOT stays in the compound expression without --list
