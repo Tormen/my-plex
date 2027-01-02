@@ -6637,10 +6637,18 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  was, whatever other source would answer, and the next run asks again.")
             print()
             print("  fernsehserien.de is searched by the series' title, then by its original")
-            print("  title ('Daily News' in Plex is 'Tagesschau' there). A page of neither")
-            print("  title, or of another year (more than one off), is refused, and a list")
-            print("  that came from such a page is replaced however fresh it is: a WARNING")
-            print("  names it, and the old file stays beside it as episodes.tsv.<its date>.")
+            print("  title ('Daily News' in Plex is 'Tagesschau' there), including parts")
+            print("  around a prefix or subtitle ('Prefix - Show', 'Show: Subtitle'). A")
+            print("  saved slug in episodes.tsv wins over search. A page of neither title,")
+            print("  or of another year (more than one off), is refused, and a list that")
+            print("  came from such a page is replaced however fresh it is: a WARNING names")
+            print("  it, and the old file stays beside it as episodes.tsv.<its date>. When")
+            print("  two pages share a title across different years (remake vs original)")
+            print("  and the folder's files fit the other year strictly better, that page")
+            print("  is taken with a WARNING and records '# year_from_files: YYYY'.")
+            print("  Documentary guides without episode numbers keep their films by day")
+            print("  and title (season 0, episode 0). A seasonless list (season 0 only)")
+            print("  matches a single-season S01 library as well as S00.")
             print()
             print("  Format:")
             print("    # source: tvdb")
@@ -6680,7 +6688,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("  1 DAY OFF     it has one of the day before or after: mostly a broadcast after")
             print("                midnight, or a repeat")
             print("  NUMBER ONLY   the season and episode in the file's name, or in Plex, are in the")
-            print("                list, and the file's name or the list gives no day to check them")
+            print("                list (a seasonless season-0 list also matches S01), and the")
+            print("                file's name or the list gives no day to check them")
             print("  TITLE ONLY    the file's name has no day; the list has the title Plex shows,")
             print("                under another number. 'Folge 8' or 'Episode 8' is no such title.")
             print("  NOT AT ALL    none of these, or the list gives the number to quite another day")
@@ -25942,12 +25951,16 @@ _TSV_FAILED_SHOWS: list[TsvFailure] = []
 # Accumulates TSV stats across all libraries during --update-cache for summary
 _TSV_STATS: dict[str, int] = {'cached': 0, 'scraped': 0, 'fallback': 0, 'failed': 0, 'numbering_issues': 0, 'titles_filled': 0}
 
-def _classify_tsv_error(series_title: str, series_dir_name: str, source: str, external_ids: dict[str, str], series_key: str) -> tuple[str, str]:
+def _classify_tsv_error(series_title: str, series_dir_name: str, source: str, external_ids: dict[str, str],
+                        series_key: str, reason: str = '') -> tuple[str, str]:
     """Classify a TSV scraping failure into an error_type and message.
     Returns: (error_type, message)"""
     import os
-    # No external IDs at all
-    if not external_ids:
+    source_id_map: dict[str, str | None] = {'tmdb': 'tmdb', 'tvdb': 'tvdb', 'fernsehserien.de': None}
+    needed_id = source_id_map.get(source)
+
+    # No external IDs at all (only applies to ID-based sources, never fernsehserien.de)
+    if needed_id and not external_ids:
         return ('no_external_ids', 'No external IDs — use Plex > Fix Match to re-identify this series')
 
     # Suspicious title: very short title but long directory name
@@ -25970,20 +25983,18 @@ def _classify_tsv_error(series_title: str, series_dir_name: str, source: str, ex
                 if not ep_file and ep_keys:
                     ep = media_record(ep_keys[0])
                     ep_file = ep.get('file', '') if ep is not None else ''
-    if real_seasons <= 1 and total_episodes <= 1:
+    if needed_id and real_seasons <= 1 and total_episodes <= 1:
         msg = f'Single episode in series — please verify'
         if ep_file:
             msg += f'\n  file: {ep_file}'
         return ('misidentified_show', msg)
 
     # Source ID missing for the chosen source
-    source_id_map: dict[str, str | None] = {'tmdb': 'tmdb', 'tvdb': 'tvdb', 'fernsehserien.de': None}
-    needed_id = source_id_map.get(source)
     if needed_id and not external_ids.get(needed_id):
         return ('no_id_for_source', f'No {needed_id.upper()} ID found')
 
     # Generic: source returned no data
-    return ('source_not_found', f'{source}: no data returned')
+    return ('source_not_found', reason or f'{source}: no data returned')
 
 
 def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], library_name: str) -> None:
@@ -26078,7 +26089,8 @@ def _ensure_tsv_and_normalize_episodes(series_data_all: dict[str, DbSeries], lib
                 elif not tsv_episodes:
                     # Classify the failure
                     error_type, message = _classify_tsv_error(
-                        series_title, series_dir_server, source, external_ids, series_key)
+                        series_title, series_dir_server, source, external_ids, series_key,
+                        reason=(_meta or {}).get('_no_episodes_reason', ''))
                     failed_shows.append((series_title, error_type, message, library_name))
                     write_episodes_err(series_dir, error_type, source, message)
             except Exception as e:  # the scrapers parse third-party HTML and JSON: a page that changed shape raises anything
@@ -37010,7 +37022,7 @@ def read_episodes_tsv(tsv_path: str) -> tuple[dict[str, str], list[EpisodeTsvRow
                     key, _, val = line.partition(':')
                     key = key.strip().lower()
                     val = val.strip()
-                    if key in ('source', 'slug', 'series_id', 'updated', 'specials_pattern', 'series_title'):
+                    if key in ('source', 'slug', 'series_id', 'updated', 'specials_pattern', 'series_title', 'year_from_files'):
                         metadata[key] = val
                 continue
 
@@ -37162,13 +37174,15 @@ def write_episodes_tsv(tsv_path: str, metadata: dict[str, str], episodes: Sequen
         lines.append(f"# series_id: {metadata['series_id']}")
     if metadata.get('series_title'):
         lines.append(f"# series_title: {metadata['series_title']}")
+    if metadata.get('year_from_files'):
+        lines.append(f"# year_from_files: {metadata['year_from_files']}")
     if metadata.get('specials_pattern'):
         lines.append(f"# specials_pattern: {metadata['specials_pattern']}")
     lines.append(f"# updated: {metadata['updated']}")
     lines.append("# DO NOT edit or remove the header comments above")
     lines.append("season\tepisode\tdate\ttitle\toriginal_title\tdate_local\tsender_local\tdate_original\tsender_original")
 
-    for ep in sorted(episodes, key=lambda e: (e.get('season', 0), e.get('episode', 0))):
+    for ep in sorted(episodes, key=lambda e: (e.get('season', 0), e.get('episode', 0), e.get('date', ''), e.get('title', ''))):
         s = ep.get('season', 0)
         e = ep.get('episode', 0)
         d = ep.get('date', '')
@@ -37918,7 +37932,8 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
 
     if is_episodes_list_of_another_series(metadata, titles, year):
         metadata, existing_episodes = set_foreign_list_aside(metadata)
-    elif not force and not is_episodes_tsv_stale(tsv_path):
+    elif not force and not is_episodes_tsv_stale(tsv_path) and (
+            not source or not metadata.get('source') or metadata.get('source') == source):
         return metadata, existing_episodes      # no update needed
 
     # The passed-in source parameter takes priority (it's the current auto-detected or CLI choice).
@@ -37929,6 +37944,8 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     if source not in ('fernsehserien.de', 'tvdb', 'tmdb'):
         if VRB: print(f"  WARNING: Unknown scraper source '{source}' for '{series_title}'", file=sys.stderr)
         return metadata, existing_episodes
+
+    file_names = _video_filenames_in(series_dir)
 
     def ask(asked: str) -> tuple[dict[str, str], list[EpisodeTsvRow]] | None:
         """What this source has for the series; None when it has nothing."""
@@ -37941,11 +37958,11 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
                 return _scrape_tmdb(series_title, metadata, rows, external_ids)
             case _:
                 pass
-        found = _scrape_fernsehserien_de(titles, metadata, rows, year=year)
+        found = _scrape_fernsehserien_de(titles, metadata, rows, year=year, file_names=file_names)
         if found is None and is_episodes_list_of_another_series(metadata, titles, year):
             # the list's header named no series; the page it came from does
             metadata, existing_episodes = set_foreign_list_aside(metadata)
-            found = _scrape_fernsehserien_de(titles, metadata, [], year=year)
+            found = _scrape_fernsehserien_de(titles, metadata, [], year=year, file_names=file_names)
         return found
 
     # Fallback chain: a source without an episode of it is followed by those that know its ID
@@ -37954,6 +37971,7 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     fallback_sources = [other for other in ('tmdb', 'tvdb') if other != source and (external_ids or {}).get(other)]
     result: tuple[dict[str, str], list[EpisodeTsvRow]] | None = None
     request_failed = ''
+    no_episodes_reason = ''
     for asked in [original_source, *fallback_sources]:
         if VRB and asked != original_source: print(f"    Fallback: trying {asked} for '{series_title}'...")
         try:
@@ -37969,11 +37987,15 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
             if asked != original_source:
                 metadata['_fallback_from'] = original_source  # record original source that failed
             break
+        if asked == original_source and not no_episodes_reason:
+            no_episodes_reason = (result[0].get('_no_episodes_reason', '') if result is not None
+                                  else metadata.get('_no_episodes_reason', ''))
 
     if result is None and request_failed:
         return metadata | {'_request_failed': request_failed}, existing_episodes
-    if result is None:
-        return metadata, existing_episodes
+    if result is None or not result[1]:
+        extra = {'_no_episodes_reason': no_episodes_reason} if no_episodes_reason else {}
+        return metadata | extra, existing_episodes
 
     new_metadata, new_episodes = result
 
@@ -37983,7 +38005,11 @@ def scrape_episodes(series_title: str, series_dir: str, source: str | None = Non
     # Merge metadata; the name the old list gave is that of its own source
     if metadata.get('source') != source:
         metadata.pop('series_title', None)
+        metadata.pop('year_from_files', None)
+    if new_metadata.get('slug') != metadata.get('slug'):
+        metadata.pop('year_from_files', None)
     metadata.pop('_cut_line', None)     # the list is written whole below
+    metadata.pop('_no_episodes_reason', None)
     metadata.update(new_metadata)
     metadata['source'] = source
 
@@ -38261,18 +38287,41 @@ def _extract_fernsehserien_series_id(html: str) -> str | None:
 
     Seasonal shows link `/episodenguide/staffel-N/<id>` (or `/episodenguide/N/<id>`
     for season >= 1) and may also list `/episodenguide/0/<special_id>` for
-    Specials, so non-zero season links win over `/0/`.  Seasonless shows
-    (e.g. game shows) only have `/episodenguide/0/<id>`.
-    """
+    Specials, so non-zero season links win over `/0/`.  When a show has several
+    seasonal guides (e.g. a regional 3-season run before a 12-season national
+    one), the guide with the most seasons wins (first appearance breaks ties).
+    Seasonless shows only have `/episodenguide/0/<id>`; among non-Specials
+    guides, the one whose link text states the most episodes wins."""
     for pattern in (
-        r'/episodenguide/staffel-\d+/(\d+)',
-        r'/episodenguide/[1-9]\d*/(\d+)',
-        r'/episodenguide/0/(\d+)',
+        r'/episodenguide/staffel-(\d+)/(\d+)',
+        r'/episodenguide/([1-9]\d*)/(\d+)',
     ):
-        m = re.search(pattern, html)
-        if m:
-            return m.group(1)
-    return None
+        seasons_by_id: dict[str, set[str]] = {}
+        for season_num, guide_id in re.findall(pattern, html):
+            seasons_by_id.setdefault(guide_id, set()).add(season_num)
+        if seasons_by_id:
+            return max(seasons_by_id, key=lambda gid: len(seasons_by_id[gid]))
+
+    zero_links = re.findall(r'<a[^>]*href="/[^"/]+/episodenguide/0/(\d+)"[^>]*>(.*?)</a>', html, re.DOTALL)
+    if zero_links:
+        candidates: list[tuple[str, str]] = []
+        seen_ids: set[str] = set()
+        for guide_id, raw_label in zero_links:
+            if guide_id not in seen_ids:
+                seen_ids.add(guide_id)
+                label = _fernsehserien_text(re.sub(r'<[^>]+>', ' ', raw_label))
+                candidates.append((guide_id, label))
+        non_specials = [(gid, lbl) for gid, lbl in candidates if 'special' not in lbl.casefold()]
+        pool = non_specials or candidates
+
+        def _episode_count(entry: tuple[str, str]) -> int:
+            m = re.search(r'(\d+)\s+Folgen?\b', entry[1], re.IGNORECASE)
+            return int(m.group(1)) if m else 0
+
+        return max(pool, key=_episode_count)[0]
+
+    m = re.search(r'/episodenguide/0/(\d+)', html)
+    return m.group(1) if m else None
 
 
 FERNSEHSERIEN_SEARCH_HITS = 5  # how many of the pages the site's search names are looked at
@@ -38317,9 +38366,31 @@ def _split_title_year(title: str) -> tuple[str, int | None]:
     return (m.group(1), int(m.group(2))) if m else (title.strip(), None)
 
 
-def _fernsehserien_own_slugs(series_title: str, year: int | None) -> list[str]:
-    """The addresses the site may give a series of this title, the likeliest first;
-    none for a title without one Latin letter or digit."""
+def _page_year_of(page_name: str) -> int | None:
+    """The release year stated in parentheses in a fernsehserien.de page title
+    ('Tagesschau (1952)' or 'Tagesschau (1952) unsortiert' -> 1952; None without one)."""
+    _name, year = _split_title_year(page_name)
+    if year is not None:
+        return year
+    m = re.search(r'\((\d{4})\)', page_name)
+    return int(m.group(1)) if m else None
+
+
+def _title_parts(name: str) -> tuple[str, ...]:
+    """NAME and, when it carries a delimited prefix or subtitle ('Prefix - Show',
+    'Show – Subtitle', 'Show: Subtitle') with at least one multi-word half, its
+    parts too.  Two single words like 'Gefragt - Gejagt' are one title, not two."""
+    cleaned = name.strip()
+    if not cleaned:
+        return ()
+    parts = [p.strip() for p in re.split(r'\s+[-–—]\s+|:\s+', cleaned) if p.strip()]
+    if len(parts) < 2 or not any(len(p.split()) >= 2 for p in parts):
+        return (cleaned,)
+    return tuple(dict.fromkeys([cleaned, *parts]))
+
+
+def _fernsehserien_full_slugs(series_title: str, year: int | None) -> list[str]:
+    """The addresses the site may give SERIES_TITLE as a whole, the likeliest first."""
     name, title_year = _split_title_year(series_title)
     name_slug = _fernsehserien_slug(name)
     if not name_slug:
@@ -38331,20 +38402,48 @@ def _fernsehserien_own_slugs(series_title: str, year: int | None) -> list[str]:
     return list(dict.fromkeys(slugs))
 
 
+def _fernsehserien_own_slugs(series_title: str, year: int | None) -> list[str]:
+    """The addresses the site may give a series of this title, the likeliest first:
+    the whole title before any prefix/subtitle part; none for a title without one
+    Latin letter or digit."""
+    name, title_year = _split_title_year(series_title)
+    known_year = year if year and year > 0 else title_year
+    slugs = _fernsehserien_full_slugs(series_title, year)
+    for part in _title_parts(name)[1:]:
+        part_slug = _fernsehserien_slug(part)
+        if part_slug:
+            slugs.append(part_slug)
+            if known_year:
+                slugs.append(f"{part_slug}-{known_year}")
+    return list(dict.fromkeys(slugs))
+
+
 def series_titles(title: str, original_title: str | None) -> tuple[str, ...]:
     """The titles a series is known by, Plex's own first, each once."""
     return tuple(dict.fromkeys(t for t in (title, original_title) if t))
 
 
+def _effective_year(metadata: Mapping[str, str], year: int | None) -> int | None:
+    """The release year to match a list against: the one its files proved when
+    Plex's own year disagreed, else Plex's YEAR."""
+    saved = metadata.get('year_from_files', '')
+    return int(saved) if saved.isdigit() else year
+
+
 def _is_fernsehserien_page_titled(series_title: str, year: int | None, slug: str, page_title: str) -> bool:
     """Whether the page at SLUG, titled PAGE_TITLE, is about the series of this title.
 
-    The names must be the same, letter case and punctuation aside.  At the
-    series' own address the page may add to the name (a season's name, say) or
-    lack the year the name ends with, which reads like the site's own "2026
-    Episodenguide".  A year the page states in parentheses must be the series'
-    own, give or take one: it tells two series of one name apart."""
-    page_name, page_year = _split_title_year(_fernsehserien_series_name(page_title))
+    The names must be the same, letter case and punctuation aside, or one may
+    add a delimited prefix or subtitle ('Prefix - Show', 'Show – Subtitle',
+    'Show: Subtitle') to the other.  At the series' own address the page may
+    add to the name (a season's name, say) or lack the year the name ends with,
+    which reads like the site's own "2026 Episodenguide".  A year the page
+    states in parentheses must be the series' own, give or take one: it tells
+    two series of one name apart."""
+    raw_page_name = _fernsehserien_series_name(page_title)
+    page_name, page_year = _split_title_year(raw_page_name)
+    if page_year is None:
+        page_year = _page_year_of(raw_page_name)
     own_name, own_year = _split_title_year(series_title)
     if year and year > 0:
         own_year = year
@@ -38355,8 +38454,23 @@ def _is_fernsehserien_page_titled(series_title: str, year: int | None, slug: str
         return page_name.casefold() == own_name.casefold()
     if found == wanted:
         return True
-    return slug in _fernsehserien_own_slugs(series_title, year) and (
-        found.startswith(wanted + '-') or bool(re.fullmatch(re.escape(found) + r'-\d{4}', wanted)))
+    if slug in _fernsehserien_full_slugs(series_title, year) and (
+            found.startswith(wanted + '-') or bool(re.fullmatch(re.escape(found) + r'-\d{4}', wanted))):
+        return True
+    # Site added a delimited subtitle to Plex's title ('Show – Subtitle')
+    page_parts = _title_parts(page_name)
+    if len(page_parts) > 1 and _fernsehserien_slug(page_parts[1]) == wanted:
+        return True
+    # Plex added a delimited prefix or subtitle ('Prefix - Show' or 'Show - Subtitle')
+    for part in _title_parts(own_name)[1:]:
+        part_slug = _fernsehserien_slug(part)
+        if not part_slug:
+            continue
+        if found == part_slug:
+            return True
+        if slug in (part_slug, f"{part_slug}-{own_year}" if own_year else '') and found.startswith(part_slug + '-'):
+            return True
+    return False
 
 
 def _is_fernsehserien_page_of(titles: tuple[str, ...], year: int | None, slug: str, page_title: str) -> bool:
@@ -38376,7 +38490,7 @@ def is_episodes_list_of_another_series(metadata: Mapping[str, str], titles: tupl
     whose header names no series cannot be told, and counts as the series' own."""
     listed = metadata.get('series_title')
     return bool(listed and metadata.get('source', 'fernsehserien.de') == 'fernsehserien.de'
-                and not _is_fernsehserien_page_of(titles, year, metadata.get('slug', ''), listed))
+                and not _is_fernsehserien_page_of(titles, _effective_year(metadata, year), metadata.get('slug', ''), listed))
 
 
 def _fernsehserien_html(path: str) -> str:
@@ -38386,15 +38500,38 @@ def _fernsehserien_html(path: str) -> str:
                              {"User-Agent": "Mozilla/5.0"}, timeout=10)
 
 
+def _video_filenames_in(series_dir: str) -> list[str]:
+    """Video basenames present in SERIES_DIR locally, for disambiguating remakes
+    that share a title; [] when the folder is not local or holds no videos."""
+    if not series_dir or not os.path.isdir(series_dir):
+        return []
+    found: list[str] = []
+    for _root, _dirs, names in os.walk(series_dir):
+        for name in sorted(names):
+            if not name.startswith('.') and os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS:
+                found.append(name)
+    return found
+
+
+def _list_coverage_count(file_names: Sequence[str], episodes: Sequence[EpisodeTsvRow]) -> int:
+    """How many of FILE_NAMES are found in EPISODES (same rule as --coverage)."""
+    if not file_names or not episodes:
+        return 0
+    listed = index_episode_list(episodes)
+    return sum(1 for name in file_names if coverage_of_file(name, (), listed) != 'not at all')
+
+
 def _find_fernsehserien_pages(titles: tuple[str, ...], year: int | None = None) -> Iterator[tuple[str, str | None]]:
     """The pages that may be the series', each as (slug, series_id), the likeliest first:
-    the addresses its titles give (those with an episode guide before those with
-    broadcast dates only), then what the site's search for each title names.  Each is
-    fetched only when asked for.  Any of them can be another series': the caller checks
-    its title."""
+    the addresses its titles give (whole titles before prefix/subtitle parts,
+    and those with an episode guide before those with broadcast dates only),
+    then what the site's search (`/suche/<query>`) names.  Each is fetched only
+    when asked for.  Any of them can be another series': the caller checks its title."""
     import urllib.parse
     dates_only: list[str] = []
-    for slug in dict.fromkeys(slug for title in titles for slug in _fernsehserien_own_slugs(title, year)):
+    full_slugs = list(dict.fromkeys(slug for title in titles for slug in _fernsehserien_full_slugs(title, year)))
+    part_slugs = [slug for title in titles for slug in _fernsehserien_own_slugs(title, year) if slug not in full_slugs]
+    for slug in dict.fromkeys([*full_slugs, *part_slugs]):
         html = _fernsehserien_html(slug)
         if '/episodenguide' in html:
             yield slug, _extract_fernsehserien_series_id(html)
@@ -38403,9 +38540,10 @@ def _find_fernsehserien_pages(titles: tuple[str, ...], year: int | None = None) 
     for slug in dates_only:
         yield slug, None
 
-    for title in titles:
-        html = _fernsehserien_html(f"suche?q={urllib.parse.quote(title)}")
-        hits = re.findall(r'<a href="/([^"/]+)"[^>]*class="[^"]*"[^>]*>.*?</a>', html, re.DOTALL)
+    queries = list(dict.fromkeys([*titles, *(part for title in titles for part in _title_parts(_split_title_year(title)[0])[1:])]))
+    for query in queries:
+        html = _fernsehserien_html(f"suche/{urllib.parse.quote(query, safe='')}")
+        hits = re.findall(r'suchergebnisse-sendung[^>]*>\s*<a[^>]*href="/([^"/]+)"', html, re.DOTALL)
         for slug in list(dict.fromkeys(hits))[:FERNSEHSERIEN_SEARCH_HITS]:
             html = _fernsehserien_html(slug)
             if '/episodenguide' in html or '/sendetermine' in html:
@@ -38413,7 +38551,8 @@ def _find_fernsehserien_pages(titles: tuple[str, ...], year: int | None = None) 
 
 
 def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], existing_episodes: list[EpisodeTsvRow],
-                             year: int | None = None) -> tuple[dict[str, str], list[EpisodeTsvRow]] | None:
+                             year: int | None = None, file_names: Sequence[str] = ()
+                             ) -> tuple[dict[str, str], list[EpisodeTsvRow]] | None:
     """Scrape fernsehserien.de for episode data: from the page METADATA names
     (its slug), else from the first page found that is the series' and has
     episodes.  TITLES are those the series is known by; a page that fits none of
@@ -38423,11 +38562,17 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
     set as METADATA's series_title and nothing else is tried: the list's rows
     are that series' too, and the caller sets the list aside.
 
+    When FILE_NAMES are given and a page of the same title but another year
+    (e.g. an original show whose Plex match picked a remake) covers strictly more
+    of them than the year-matched page, that page wins and records
+    `year_from_files` in metadata, with a warning.
+
     Returns: (metadata_updates, episodes_list), or None when it has no page of the series.
     Raises EpisodeSourceFailed when the site does not answer.
     """
     named = "' or '".join(titles)
     known_slug = metadata.get('slug')
+    effective_year = _effective_year(metadata, year)
     known_page: list[tuple[str, str | None]] = []
     if known_slug:
         # an older list recorded the slug only
@@ -38438,30 +38583,90 @@ def _scrape_fernsehserien_de(titles: tuple[str, ...], metadata: dict[str, str], 
 
     tried: set[str] = set()
     refused: list[str] = []
+    year_mismatched: list[tuple[str, str | None, str, int]] = []
     without_episodes: tuple[dict[str, str], list[EpisodeTsvRow]] | None = None
-    for slug, series_id in itertools.chain(known_page, _find_fernsehserien_pages(titles, year)):
+    best: tuple[dict[str, str], list[EpisodeTsvRow]] | None = None
+
+    for slug, series_id in itertools.chain(known_page, _find_fernsehserien_pages(titles, effective_year)):
         if slug in tried:
             continue
         tried.add(slug)
         try:
-            result = _scrape_fernsehserien_page(titles, slug, series_id, existing_episodes, year)
+            result = _scrape_fernsehserien_page(titles, slug, series_id, existing_episodes if slug == known_slug else [], effective_year)
         except _PageOfAnotherSeries as other:
+            other_name = str(other)
             if slug == known_slug and metadata.get('source', 'fernsehserien.de') == 'fernsehserien.de':
-                metadata['series_title'] = str(other)
+                metadata['series_title'] = other_name
                 return None
-            refused.append(f"'{other}' ({slug})")
+            refused.append(f"'{other_name}' ({slug})")
+            alt_year = _page_year_of(other_name)
+            if alt_year and _is_fernsehserien_page_of(titles, None, slug, other_name):
+                year_mismatched.append((slug, series_id, other_name, alt_year))
             continue
         if result[1]:
-            return result
+            best = result
+            break
         without_episodes = without_episodes or result
 
-    if without_episodes is None:
-        if refused:
-            print(f"  WARNING: fernsehserien.de has no page of '{named}';"
-                  f" refused, of another series: {', '.join(refused)}", file=sys.stderr)
-        elif VRB:
-            print(f"  WARNING: Could not find '{named}' on fernsehserien.de", file=sys.stderr)
-    return without_episodes
+    # If the series' own files are not all covered by BEST (or none matched Plex's year),
+    # check same-name pages of another year (e.g. original vs remake when Plex matched wrong).
+    if file_names and not metadata.get('year_from_files'):
+        orig_hits = _list_coverage_count(file_names, best[1]) if best else 0
+        if orig_hits < len(file_names):
+            # Also check any untried own slug (e.g. base slug when known_slug was '<name>-2020')
+            for own_slug in dict.fromkeys(s for t in titles for s in _fernsehserien_own_slugs(t, effective_year)):
+                if own_slug in tried:
+                    continue
+                tried.add(own_slug)
+                html = _fernsehserien_html(own_slug)
+                if '/episodenguide' not in html and '/sendetermine' not in html:
+                    continue
+                m_t = re.search(r'<title>([^<]+)', html)
+                if not m_t:
+                    continue
+                page_title = m_t.group(1).rpartition('–')[0] if '–' in m_t.group(1) else m_t.group(1)
+                page_name = _fernsehserien_series_name(page_title)
+                alt_year = _page_year_of(page_name)
+                if alt_year and _is_fernsehserien_page_of(titles, None, own_slug, page_name) and not _is_fernsehserien_page_of(titles, effective_year, own_slug, page_name):
+                    year_mismatched.append((own_slug, _extract_fernsehserien_series_id(html), page_name, alt_year))
+
+            best_hits = orig_hits
+            winner: tuple[str, str, int] | None = None
+            for alt_slug, alt_id, alt_name, alt_year in year_mismatched:
+                try:
+                    alt_res = _scrape_fernsehserien_page(titles, alt_slug, alt_id, [], alt_year)
+                except _PageOfAnotherSeries:
+                    continue
+                if not alt_res[1]:
+                    continue
+                alt_hits = _list_coverage_count(file_names, alt_res[1])
+                if alt_hits > best_hits:
+                    best_hits = alt_hits
+                    best = (alt_res[0] | {'year_from_files': str(alt_year)}, alt_res[1])
+                    winner = (alt_slug, alt_name, alt_year)
+            if winner is not None:
+                alt_slug, alt_name, _alt_year = winner
+                print(f"  WARNING: '{titles[0]}' (Plex year {year or '?'}) fits '{alt_name}' (fernsehserien.de/{alt_slug})"
+                      f" better ({best_hits}/{len(file_names)} files vs {orig_hits}/{len(file_names)}) — check Fix Match in Plex",
+                      file=sys.stderr)
+
+    if best is not None:
+        return best
+
+    if without_episodes is not None:
+        slug_found = without_episodes[0].get('slug', '?')
+        title_found = without_episodes[0].get('series_title') or named
+        reason = f"fernsehserien.de/{slug_found} ('{title_found}') has no episode list"
+        print(f"  WARNING: {reason}", file=sys.stderr)
+        return without_episodes[0] | {'_no_episodes_reason': reason}, []
+
+    if refused:
+        reason = f"fernsehserien.de has no page of '{named}'; refused, of another series: {', '.join(refused)}"
+    else:
+        reason = f"fernsehserien.de has no page of '{named}'"
+    print(f"  WARNING: {reason}", file=sys.stderr)
+    metadata['_no_episodes_reason'] = reason
+    return None
 
 
 def _first_day(days: Sequence[tuple[str, str, str, str]], kind: str) -> tuple[str, str]:
@@ -38534,11 +38739,15 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
             raise _PageOfAnotherSeries(name)
         new_metadata['series_title'] = name
 
-    # Build existing episodes lookup: (season, episode) -> {'date': ..., 'title': ...}
+    # Build existing episodes lookup: numbered rows by (season, episode),
+    # unnumbered films (season=0, episode=0) by (date, title).
     existing_by_key: dict[tuple[int, int], EpisodeTsvRow] = {}
+    unnumbered: dict[tuple[str, str], EpisodeTsvRow] = {}
     for ep in existing_episodes:
-        key = (ep['season'], ep['episode'])
-        existing_by_key[key] = ep.copy()
+        if ep['episode'] > 0:
+            existing_by_key[(ep['season'], ep['episode'])] = ep.copy()
+        elif not FORCE_TSV and (ep['date'] or ep['title']):
+            unnumbered[(ep['date'], ep['title'])] = ep.copy()
 
     new_count = 0
     seconds: list[EpisodeTsvRow] = []       # under a number that another entry has
@@ -38574,6 +38783,17 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                 for specials_id in dict.fromkeys(re.findall(
                         rf'href="/{re.escape(own.group(1) if own else slug)}/episodenguide/0/(\d+)"[^>]*>\s*Specials\s*<', html)):
                     yield 0, specials_id
+            elif unnumbered and not read:
+                # A documentary / film series whose episodes carry no numbers (e.g.
+                # /0/<id> guides for main films, Specials, short formats): read all
+                # own /0/<other_id> guides linked on the show's page too; with no
+                # episode numbers, rows are kept by (date, title) and cannot collide.
+                html = _fernsehserien_html(slug)
+                own = re.search(rf'href="/([^/"]+)/episodenguide/[^/"]+/{series_id}\b', html)
+                for other_id in dict.fromkeys(re.findall(
+                        rf'href="/{re.escape(own.group(1) if own else slug)}/episodenguide/0/(\d+)"', html)):
+                    if other_id != series_id:
+                        yield 0, other_id
 
         for s, guide_id in guides():
             # Paginate within each season: page 1 = no suffix, page 2+ = /2, /3, ...
@@ -38590,7 +38810,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
 
                 note_series_title(html)
                 last_linked = max([last_linked, *(int(linked) for linked in re.findall(
-                    rf'href="/[^/"]+/episodenguide/staffel-(\d+)/{series_id}"', html))])
+                    rf'href="/[^/"]+/episodenguide/(?:staffel-)?(\d+)/{series_id}(?:"|/)', html))])
 
                 # Split by episode sections — first split chunk is before any episode
                 ep_sections = re.split(r'itemprop="episode"', html)[1:]
@@ -38600,19 +38820,24 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                 season_had_episodes = True
 
                 for section in ep_sections:
+                    # German title (itemprop="name")
+                    m_title = re.search(r'itemprop="name">([^<]*)<', section)
+                    title = _fernsehserien_text(m_title.group(1)) if m_title else ''
+
                     m_num = re.search(r'itemprop="episodeNumber" content="(\d+)"', section)
                     if m_num:
                         ep_num = int(m_num.group(1))
                     else:
                         # fernsehserien.de omits itemprop="episodeNumber" when the
-                        # episode title is literally "Folge N"; the /folgen/ URL
-                        # still starts with the episode number.
-                        m_href = re.search(r'href="/[^/"]+/folgen/(?:\d+x)?(\d+)-', section)
+                        # episode title is literally "Folge N" (href="/.../folgen/N-...")
+                        # or on lettered seasonal entries (href="/.../folgen/SxE-...").
+                        # Never read a leading year/count out of an unnumbered film title.
+                        m_href = re.search(r'href="/[^/"]+/folgen/\d+x(\d+)-', section)
+                        if not m_href:
+                            m_folge = re.fullmatch(r'Folge\s+(\d+)', title, re.IGNORECASE)
+                            if m_folge and re.search(rf'href="/[^/"]+/folgen/{m_folge.group(1)}-', section):
+                                m_href = m_folge
                         ep_num = int(m_href.group(1)) if m_href else None
-
-                    # German title (itemprop="name")
-                    m_title = re.search(r'itemprop="name">([^<]*)<', section)
-                    title = _fernsehserien_text(m_title.group(1)) if m_title else ''
 
                     # Original title (in parentheses after originaltitel class)
                     m_orig = re.search(r'episode-output-originaltitel[^>]*>\(([^)]+)\)', section)
@@ -38639,7 +38864,11 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
                         'date_original': date_original, 'sender_original': sender_original,
                     }
                     if ep_num is None:
-                        left_out.append(ep_data)
+                        if s == 0 and (date or title):
+                            unnumbered[(date, title)] = ep_data
+                            new_count += 1
+                        else:
+                            left_out.append(ep_data)
                         continue
                     key = (s, ep_num)
                     known = existing_by_key.get(key)
@@ -38673,7 +38902,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
             time.sleep(0.3)
         left_out += _add_second_entries(existing_by_key, read, seconds)
 
-    if not series_id or not existing_by_key:
+    if not series_id or (not existing_by_key and not unnumbered):
         # Strategy 2: sendetermine pages (broadcast schedule)
         # Also used as fallback when Strategy 1 returned 0 episodes (e.g. 404 on staffel URLs)
         for offset in [0, -1, -2, -3]:
@@ -38716,7 +38945,7 @@ def _scrape_fernsehserien_page(titles: tuple[str, ...], slug: str, series_id: st
         # Derive missing seasons from known season start dates
         _derive_missing_seasons(existing_by_key)
 
-    episodes = list(existing_by_key.values())
+    episodes = list(existing_by_key.values()) + list(unnumbered.values())
 
     # Detect latest season
     max_s = max((ep['season'] for ep in episodes if ep['season'] > 0), default=0)
@@ -39026,8 +39255,10 @@ def _guide_state(guide: Sequence[EpisodeTsvRow]) -> tuple[GuideState, str]:
     in a season's episode numbers says nothing: the sites leave numbers out."""
     if not guide:
         return 'missing', 'the series has no episode list'
-    regular = [row for row in guide if row['season'] > 0]
+    regular = [row for row in guide if row['season'] > 0 and row['episode'] > 0]
     if not regular:
+        if all(row['episode'] == 0 for row in guide):
+            return 'partial', 'the episode list holds unnumbered films only'
         return 'partial', 'the episode list holds specials only'
     for row in regular:
         if not _is_iso_date(row['date']):
@@ -39090,9 +39321,10 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
     by_number: dict[tuple[int, int], list[EpisodeTsvRow]] = {}
     days_of: dict[tuple[int, int], set[str]] = {}     # number -> the days of what has it, '' unknown
     for row in guide:
-        number = (row['season'], row['episode'])
-        by_number.setdefault(number, []).append(row)
-        days_of.setdefault(number, set()).add(row['date'])
+        if row['episode'] > 0:
+            number = (row['season'], row['episode'])
+            by_number.setdefault(number, []).append(row)
+            days_of.setdefault(number, set()).add(row['date'])
     for file in held:
         for number in file.numbers:
             days_of.setdefault(number, set()).add(file.date)
@@ -39134,12 +39366,16 @@ def assign_episodes(guide: Sequence[EpisodeTsvRow], held: Sequence[HeldFile],
         if request.confirmed:
             settle(index, request.confirmed)
         elif rows := by_date.get(request.date):
-            spans = _episode_spans((row['season'], row['episode']) for row in rows)
-            if len(spans) == 1 and spans[0].first == spans[0].last:
-                settle(index, spans[0])
+            numbered_rows = [row for row in rows if row['episode'] > 0]
+            if not numbered_rows:
+                refuse(index, f"the list has no episode number for {request.date}")
             else:
-                answers[index] = EpisodeAnswer(request.key, 'ambiguous', tuple(spans), _folge_of(rows),
-                                               f"the list has {' and '.join(map(str, spans))} on {request.date}")
+                spans = _episode_spans((row['season'], row['episode']) for row in numbered_rows)
+                if len(spans) == 1 and spans[0].first == spans[0].last:
+                    settle(index, spans[0])
+                else:
+                    answers[index] = EpisodeAnswer(request.key, 'ambiguous', tuple(spans), _folge_of(numbered_rows),
+                                                   f"the list has {' and '.join(map(str, spans))} on {request.date}")
 
     in_order = sorted((index for index in range(len(requests)) if index not in answers),
                       key=lambda index: _request_order(requests[index]))
@@ -39421,7 +39657,9 @@ def cmd_get_episode_infos(name: str, request_text: str) -> None:
     def line(*fields: str) -> str:
         return '\t'.join(re.sub(r'[\t\r\n]', ' ', field).strip() or '-' for field in fields)
 
-    rows = [line(row['date'], str(EpisodeSpan(row['season'], row['episode'], row['episode'])), row['title'], '')
+    rows = [line(row['date'],
+                 str(EpisodeSpan(row['season'], row['episode'], row['episode'])) if row['episode'] > 0 else '',
+                 row['title'], '')
             for row in guide or []]
     rows += [line(file.date, str(span or ''), file.title, file.path)
              for file in held for span in _episode_spans(file.numbers) or [None]]
@@ -39481,27 +39719,46 @@ class AiredVsDisk:
     undated: tuple[EpisodeTsvRow, ...]      # not on disk, and the list has no date
 
 
+def _is_seasonless_list(rows: Iterable[EpisodeTsvRow]) -> bool:
+    """Whether a list has numbered episodes and no seasons (all numbered rows
+    have season 0, as fernsehserien.de writes seasonless shows)."""
+    numbered = [row for row in rows if row['episode'] > 0]
+    return bool(numbered) and all(row['season'] == 0 for row in numbered)
+
+
+def _seasonless_on_disk_as_s0(episodes: Iterable[EpisodeTsvRow], on_disk: AbstractSet[tuple[int, int]]) -> set[tuple[int, int]]:
+    """ON_DISK mapped to the list's numbering: when the list has no seasons
+    (season 0 only) and the library keeps the show's single season in S01,
+    (1, episode) stands for (0, episode)."""
+    if _is_seasonless_list(episodes) and any(s == 1 for s, _ in on_disk) and not any(s > 1 for s, _ in on_disk):
+        return {(0, e) for s, e in on_disk if s == 1}
+    return set(on_disk)
+
+
 def _aired_vs_disk(episodes: list[EpisodeTsvRow], on_disk: set[tuple[int, int]], today: str) -> AiredVsDisk:
     """What of EPISODES is missing as of TODAY (YYYY-MM-DD), by season and number."""
-    listed = {(ep['season'], ep['episode']): ep for ep in episodes}
+    listed = {(ep['season'], ep['episode']): ep for ep in episodes if ep['episode'] > 0}
+    matched_disk = _seasonless_on_disk_as_s0(episodes, on_disk)
     aired = {key: ep for key, ep in sorted(listed.items()) if ep['date'] and ep['date'] <= today}
     return AiredVsDisk(
         aired=len(aired),
-        missing=tuple(ep for key, ep in aired.items() if key not in on_disk),
-        undated=tuple(ep for key, ep in sorted(listed.items()) if not ep['date'] and key not in on_disk))
+        missing=tuple(ep for key, ep in aired.items() if key not in matched_disk),
+        undated=tuple(ep for key, ep in sorted(listed.items()) if not ep['date'] and key not in matched_disk))
 
 
 def _missing_episode_lines(missing: tuple[EpisodeTsvRow, ...], episodes: list[EpisodeTsvRow],
                            on_disk: set[tuple[int, int]]) -> list[str]:
     """A line per missing episode; a season with no episode of the list on disk
     is one line, which says how many of its episodes have aired."""
+    matched_disk = _seasonless_on_disk_as_s0(episodes, on_disk)
     of_season: dict[int, set[tuple[int, int]]] = {}
     for ep in episodes:
-        of_season.setdefault(ep['season'], set()).add((ep['season'], ep['episode']))
+        if ep['episode'] > 0:
+            of_season.setdefault(ep['season'], set()).add((ep['season'], ep['episode']))
     lines: list[str] = []
     for season, group in itertools.groupby(missing, key=lambda ep: ep['season']):
         rows = list(group)
-        if of_season[season].isdisjoint(on_disk):
+        if of_season[season].isdisjoint(matched_disk):
             total = len(of_season[season])
             count = f"{total} episodes" if len(rows) == total else f"{len(rows)} aired of {total} episodes"
             lines.append(f"S{season:02d}        {min(ep['date'] for ep in rows)}  (entire season — {count})")
@@ -39565,9 +39822,15 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
             metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source,
                                                      external_ids=external_ids, year=year,
                                                      original_title=original_title)
-        elif is_episodes_tsv_stale(tsv_path):
-            print(f"  >> Updating episodes.tsv (stale)...")
+        elif FORCE_TSV:
+            print("  >> Re-scraping episodes.tsv (--force-tsv)...")
+            metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source, force=True,
+                                                     external_ids=external_ids, year=year,
+                                                     original_title=original_title)
+        elif not all_episodes or is_episodes_tsv_stale(tsv_path):
+            print(f"  >> Updating episodes.tsv ({'empty' if not all_episodes else 'stale'})...")
             metadata, all_episodes = scrape_episodes(series_title, series_dir, source=source,
+                                                     force=not all_episodes,
                                                      external_ids=external_ids, year=year,
                                                      original_title=original_title)
     else:
@@ -39592,7 +39855,10 @@ def cmd_missing(series_ref: str, source_override: str | None = None) -> None:
     print(f"  >> Cache:     {len(on_disk)} episodes on disk")
 
     found = _aired_vs_disk(all_episodes, on_disk, datetime.now().strftime('%Y-%m-%d'))
-    extras = on_disk - {(ep['season'], ep['episode']) for ep in all_episodes}
+    listed_numbers = {(ep['season'], ep['episode']) for ep in all_episodes if ep['episode'] > 0}
+    if _is_seasonless_list(all_episodes) and any(s == 1 for s, _ in on_disk) and not any(s > 1 for s, _ in on_disk):
+        listed_numbers |= {(1, ep['episode']) for ep in all_episodes if ep['episode'] > 0}
+    extras = on_disk - listed_numbers
 
     # Build extras lines — map (season, ep) back to Plex episode info
     extras_lines: list[str] = []
@@ -39672,12 +39938,20 @@ def _comparable_title(title: str | None) -> str:
 
 
 def index_episode_list(rows: Iterable[EpisodeTsvRow]) -> EpisodeListIndex:
-    """The list's rows by day, by number and by title."""
+    """The list's rows by day, by number and by title.
+
+    Unnumbered films (episode == 0) are indexed by day and title only, never by
+    number.  A seasonless list (all numbered rows in season 0) also answers for
+    season 1, where libraries keep a single-season show's files."""
     rows = list(rows)
     days_by_number: dict[tuple[int, int], list[str]] = {}
+    seasonless = _is_seasonless_list(rows)
     for row in rows:
-        days_by_number.setdefault((row['season'], row['episode']), []).append(
-            row['date'] if _is_iso_date(row['date']) else '')
+        if row['episode'] > 0:
+            day = row['date'] if _is_iso_date(row['date']) else ''
+            days_by_number.setdefault((row['season'], row['episode']), []).append(day)
+            if seasonless:
+                days_by_number.setdefault((1, row['episode']), []).append(day)
     return EpisodeListIndex(_guide_rows_by_date(rows).keys(), days_by_number,
                             {_comparable_title(row['title']) for row in rows} - {''})
 
@@ -47828,8 +48102,9 @@ def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], gui
             if is_special_episode(name, specials_pattern):
                 continue
             if rows := by_date.get(day_before):
-                episodes = _episode_spans((row['season'], row['episode']) for row in rows)
-                repeats[path] = f"{', '.join(map(str, episodes))} of {day_before}"
+                episodes = _episode_spans((row['season'], row['episode']) for row in rows if row['episode'] > 0)
+                named = ', '.join(map(str, episodes)) or ', '.join(row['title'] for row in rows if row['title']) or 'a broadcast'
+                repeats[path] = f"{named} of {day_before}"
                 continue
             twin = next((os.path.basename(file.path) for file in held
                          if file.date == date and os.path.basename(file.path) != name), None)

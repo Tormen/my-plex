@@ -94,9 +94,15 @@ The swiss-army knife for PLEX - a comprehensive Plex media management tool with 
 - **Multi-source episode data** with automatic fallback chain:
   - **TVDB** (API, most complete for TV, free key)
   - **TMDB** (API, good fallback, free key)
-  - **fernsehserien.de** (web scraping, German TV, no key needed) -- searched by Plex's title, then by
-    its original title: a page of neither, or of another year, is refused, and a list that came from one
-    is replaced, its file kept beside
+  - **fernsehserien.de** (web scraping, German TV, no key needed) -- a saved `# slug:` wins over search;
+    otherwise searched by Plex's title, then by its original title, including delimited prefix/subtitle
+    parts (`Prefix - Show`, `Show: Subtitle`). A page of neither, or of another year, is refused, and a
+    list that came from one is replaced, its file kept beside. When two pages share a title across years
+    (remake vs original) and the folder's files fit the other year strictly better, that page is taken
+    with a warning (`# year_from_files: YYYY`). Documentary guides whose films carry no episode number
+    keep every film by day and title (`season=0`, `episode=0`) across all own `/0/<id>` guides; a
+    seasonless list (`season=0` only) matches a single-season `S01` library as well as `S00`. A page
+    without episodes never writes an empty `episodes.tsv`, and a run always names why a series has no list
   - An episode's day is its first on TV, the day a recording names; a streaming service's, often some
     days before it, stands only where fernsehserien.de names no other
   - A show's Specials are season 0 of its list, read again each time. TVDB's are left out, as are
@@ -1111,6 +1117,13 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 ### 2026-12-29 10:57  #FROM:the codec names in the Plex library, as `--update-cache` read them
 
 - H.265 video is `hevc` (1855 films and episodes), H.264 is `h264` (11,511): never `h265` or `avc`. `codec:` takes those names too and looks for Plex's.
+
+### 2027-01-02 03:05  #FROM:https://www.fernsehserien.de/suche/<query> and 12 series pages and their `/episodenguide/` pages
+
+- Search lives at `/suche/<URL-encoded query>` (each result is `<li class="... suchergebnisse-sendung"><a ... href="/<slug>">`). `/suche?q=<query>` renders the empty search form with no results.
+- Some documentary series have only `/episodenguide/0/<id>` guides (main list, Specials, short formats) whose `itemprop="episode"` entries carry no `itemprop="episodeNumber"` and whose `/folgen/<slug>-<id>` URLs begin with the title itself (e.g. a year like `2057-...`), not an episode number. Only `/folgen/<S>x<E>-` or `/folgen/<N>-` with title `Folge <N>` carries a real episode number.
+- A show with several seasonal guides (e.g. a 3-season regional run before a 12-season national run) lists both `/episodenguide/staffel-<N>/<id>` blocks on `/<slug>`; a seasonless show can list both a shorter original cut and a longer revised cut under `/episodenguide/0/<id>` with `<N> Folgen` in the link text.
+- Some series pages have `/sendetermine` only and neither `/episodenguide` nor `/folgen/` links (0 episodes).
 
 ### 2026-12-27 12:00  #FROM:https://developer.plex.tv/pms/ (API 1.2.5, "Supported in PMS >= 1.43.6")
 

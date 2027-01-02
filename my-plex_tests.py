@@ -9881,6 +9881,45 @@ class TestFernsehserienSeasonless(unittest.TestCase):
         )
         self.assertEqual(_extract_fernsehserien_series_id(html), '23209')
 
+    def test_extract_series_id_picks_guide_with_most_seasons_or_episodes(self):
+        """A regional 3-season run listed before a 12-season national run must
+        not beat the 12-season guide; and a longer revised cut (14 Folgen)
+        must beat a shorter original cut (6 Folgen) and ignore Specials."""
+        seasonal_html = (
+            ''.join(f'<a href="/quiz/episodenguide/staffel-{s}/18602">Regional Staffel {s}</a>' for s in range(1, 4))
+            + ''.join(f'<a href="/quiz/episodenguide/staffel-{s}/30080">National Staffel {s}</a>' for s in range(1, 13))
+            + '<a href="/quiz/episodenguide/0/26305">Specials</a>'
+        )
+        self.assertEqual(_extract_fernsehserien_series_id(seasonal_html), '30080')
+
+        seasonless_html = (
+            '<a href="/sketches/episodenguide/0/7338">6 Folgen (Originalfassung)</a>'
+            '<a href="/sketches/episodenguide/0/1334">14 Folgen (überarbeitete Fassung)</a>'
+            '<a href="/sketches/episodenguide/0/19032">Specials</a>'
+        )
+        self.assertEqual(_extract_fernsehserien_series_id(seasonless_html), '1334')
+
+    def test_seasonless_list_covers_s01_files_and_missing(self):
+        """A seasonless fernsehserien.de list (all rows season 0) matches S01
+        files in --coverage and --missing without reporting them missing or extra."""
+        mp = _main_module()
+        rows: list[EpisodeTsvRow] = [
+            {'season': 0, 'episode': i, 'date': f'1980-10-{10 + i:02d}', 'title': f'Abenteuer {i}'}
+            for i in range(1, 5)
+        ]
+        listed = index_episode_list(rows)
+        for i in range(1, 5):
+            in_plex: Any = {'S_idx': 1, 'E_idx': i, 'title': f'Abenteuer {i}'}
+            self.assertEqual(coverage_of_file(f'Zeitreise.S01E{i:02d}.mkv', [in_plex], listed), 'number only')
+        on_disk_all = {(1, 1), (1, 2), (1, 3), (1, 4)}
+        found_all = mp._aired_vs_disk(rows, on_disk_all, '2026-01-01')
+        self.assertEqual(found_all.missing, ())
+        on_disk_three = {(1, 1), (1, 2), (1, 3)}
+        found_three = mp._aired_vs_disk(rows, on_disk_three, '2026-01-01')
+        self.assertEqual([e['episode'] for e in found_three.missing], [4])
+        lines = mp._missing_episode_lines(found_three.missing, rows, on_disk_three)
+        self.assertEqual(lines, ['S00E04    1980-10-14  Abenteuer 4'])
+
     def test_scrape_backfills_series_id_and_extracts_folge_from_href(self):
         """An existing TSV with slug only (no series_id) must discover
         series_id and extract episodes lacking itemprop=episodeNumber via href."""
@@ -10110,6 +10149,65 @@ class TestFernsehserienGuide(unittest.TestCase):
                            '0/8': self._episode(0, 1, ('2015-01-01', 'TV-Premiere', 'ZDF'))
                                   + self._episode(0, 2, ('2015-01-02', 'TV-Premiere', 'ZDF'))}, [])
         self.assertEqual({at: row['date'] for at, row in rows.items()}, {'S00E01': '2016-02-13'})
+
+    def test_unnumbered_multi_guide_documentary_keeps_films_by_day_and_title(self):
+        """Documentary guides whose films carry no episode number (and whose
+        title may start with a year like '2057 - ...') keep every film across
+        all own /0/<id> guides as (0, 0), never invent episode 2057 or S00E00,
+        and cover files by day without matching (0, 0) by number."""
+        from unittest import mock
+        mp = _main_module()
+
+        def film(slug_tail: str, title: str, day: str) -> str:
+            return (f'<div itemprop="episode"><a itemprop="url" href="/weltspiegel/folgen/{slug_tail}-99">'
+                    f'<span itemprop="name">{title}</span></a>'
+                    f'<ea-angabe data-sort="0-{day}"><ea-angabe-titel>Deutsche TV-Premiere</ea-angabe-titel> '
+                    f'<ea-angabe-datum>x</ea-angabe-datum> <ea-angabe-sender>ZDF</ea-angabe-sender></ea-angabe></div>')
+
+        show_page = (
+            '<title>Weltspiegel – fernsehserien.de</title>'
+            '<a href="/weltspiegel/episodenguide/0/20120">1577 Folgen erfasst</a>'
+            '<a href="/weltspiegel/episodenguide/0/20121">Specials</a>'
+            '<a href="/weltspiegel/episodenguide/0/67223">Weltspiegel kurz</a>'
+        )
+        pages = {
+            f'{self.SITE}weltspiegel': show_page,
+            f'{self.SITE}weltspiegel/episodenguide/0/20120':
+                '<title>Weltspiegel Episodenguide – fernsehserien.de</title>'
+                + film('2057-welt-von-morgen', '2057 – Welt von morgen', '2007-03-17')
+                + film('cold-cases-geschichte', 'Cold Cases der Geschichte', '2023-05-07'),
+            f'{self.SITE}weltspiegel/episodenguide/0/20121':
+                '<title>Weltspiegel Specials Episodenguide – fernsehserien.de</title>'
+                + film('25-jahre-weltspiegel', '25 Jahre Weltspiegel', '2008-01-13'),
+            f'{self.SITE}weltspiegel/episodenguide/0/67223':
+                '<title>Weltspiegel kurz Episodenguide – fernsehserien.de</title>'
+                + film('75-jahre-verfassung', '75 Jahre Verfassung', '2024-05-23'),
+        }
+        with mock.patch('urllib.request.urlopen', side_effect=_web_answering(pages)), \
+             mock.patch('time.sleep'), contextlib.redirect_stdout(io.StringIO()):
+            res = _scrape_fernsehserien_de(('Weltspiegel - Rätsel alter Weltkulturen',), {}, [])
+        assert res is not None
+        meta, episodes = res
+        self.assertEqual(meta['slug'], 'weltspiegel')
+        self.assertEqual(meta['series_id'], '20120')
+        self.assertTrue(all(e['season'] == 0 and e['episode'] == 0 for e in episodes),
+                        f"titles starting with years must never become episode numbers: {episodes}")
+        by_day = {e['date']: e['title'] for e in episodes}
+        self.assertEqual(by_day, {
+            '2007-03-17': '2057 – Welt von morgen',
+            '2023-05-07': 'Cold Cases der Geschichte',
+            '2008-01-13': '25 Jahre Weltspiegel',
+            '2024-05-23': '75 Jahre Verfassung',
+        })
+        # Coverage matches dated files by day, and NEVER matches (0, 0) by number
+        listed = index_episode_list(episodes)
+        self.assertEqual(coverage_of_file('Weltspiegel_23.05.07_19-30_zdf_45.avi', [], listed), 'by day')
+        self.assertEqual(coverage_of_file('Weltspiegel_S00E00.avi', [], listed), 'not at all')
+        # Missing & assign_episodes never invent S00E00
+        self.assertEqual(mp._aired_vs_disk(episodes, set(), '2026-01-01').missing, ())
+        reply = mp.assign_episodes(episodes, [], [mp.EpisodeRequest('k1', '2023-05-07')])
+        self.assertEqual(reply.answers[0].state, 'unavailable')
+        self.assertIn('no episode number', reply.answers[0].why)
 
 
 class TestEpisodesListOutlivesAFailedRequest(unittest.TestCase):
@@ -10344,7 +10442,7 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
 
     @staticmethod
     def _hits(*slugs: str) -> str:
-        return ''.join(f'<a href="/{slug}" class="suchergebnis">x</a>' for slug in slugs)
+        return ''.join(f'<li class="ep-hover suchergebnisse-sendung"><a title="x" href="/{slug}">x</a></li>' for slug in slugs)
 
     def _list_on_disk(self, title_line: str = FOREIGN) -> str:
         text = self.HEAD.format(title_line) + self.ROWS
@@ -10355,7 +10453,7 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
     @contextlib.contextmanager
     def _site(self, pages: Mapping[str, str], offline: bool = False) -> Generator[io.StringIO, None, None]:
         """The site holds PAGES, by their path ('suche' is the search for anything,
-        'suche?q=...' for that alone), and the
+        'suche/<query>' for that alone), and the
         library lies on this machine; yields what is written to stdout and stderr."""
         from unittest import mock
         site = 'https://www.fernsehserien.de/'
@@ -10363,6 +10461,9 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
 
         def urlopen(req: Any, timeout: int = 10) -> io.BytesIO:
             path = str(req.full_url).removeprefix(site)
+            if path.startswith('suche/') and path not in pages and 'suche' in pages:
+                self.asked.append('suche')
+                return io.BytesIO(pages['suche'].encode('utf-8'))
             self.asked.append(path if path in pages else path.partition('?')[0])
             return web(req, timeout)
 
@@ -10563,12 +10664,119 @@ class TestFernsehserienOtherSeries(unittest.TestCase):
 
     def test_the_search_is_asked_for_the_original_title(self):
         """No address fits either title, the site's search does."""
-        pages = {'suche?q=Die%20Quizshow': self._hits('quizshow-die'),
+        pages = {'suche/Die%20Quizshow': self._hits('quizshow-die'),
                  **self._guide('quizshow-die', '7', 'Die Quizshow Staffel 1 Episodenguide', 'Folge 1')}
         with self._site(pages):
             self._missing()
         with open(self.tsv) as f:
             self.assertIn('# slug: quizshow-die\n', f.read())
+
+    def test_prefix_and_subtitle_pages_are_found_and_accepted(self):
+        """Plex titles carrying an umbrella prefix ('Vorabendreihe - Nordkrimi')
+        or subtitle ('Weltspiegel - Große Fragen') find their own page, and a
+        site page with a delimited subtitle ('Arztserie – Beste Medizin') fits
+        Plex's shorter title; unrelated shows sharing a subtitle or two-word
+        hyphenated names never match."""
+        # Umbrella prefix in Plex
+        pages_prefix = self._guide('nordkrimi', '11', 'Nordkrimi Staffel 1 Episodenguide', 'Der Fall')
+        with self._site(pages_prefix) as out:
+            self.assertEqual(self._titles('Heiter am Abend - Nordkrimi', 2012), ['Der Fall'])
+        self.assertNotIn('WARNING', out.getvalue())
+
+        # Subtitle in site title found via /suche/<query>
+        os.remove(self.tsv)
+        pages_sub = {
+            'suche/Arztserie': self._hits('arztserie-beste-medizin'),
+            **self._guide('arztserie-beste-medizin', '22', 'Arztserie – Beste Medizin Staffel 1 Episodenguide', 'Pilot'),
+        }
+        with self._site(pages_sub) as out:
+            self.assertEqual(self._titles('Arztserie', 2008), ['Pilot'])
+        self.assertNotIn('WARNING', out.getvalue())
+
+        # Negative controls: two single words ('Gefragt - Gejagt'), shared subtitle, middle year '(2007) unsortiert'
+        self.assertTrue(is_episodes_list_of_another_series(
+            {'source': 'fernsehserien.de', 'slug': 'gejagt', 'series_title': 'Gejagt'}, ('Gefragt - Gejagt',), 2012))
+        self.assertTrue(is_episodes_list_of_another_series(
+            {'source': 'fernsehserien.de', 'slug': 'show-b-das-grosse-quiz', 'series_title': 'Show B – Das große Quiz'},
+            ('Show A - Das große Quiz',), 2020))
+        self.assertTrue(is_episodes_list_of_another_series(
+            {'source': 'fernsehserien.de', 'slug': 'einstein', 'series_title': 'Einstein (2007) unsortiert'},
+            ('Einstein',), 2017))
+
+    def test_saved_slug_wins_over_search(self):
+        """A list already carrying a valid slug refreshes from that slug and
+        never jumps to a search hit (such as a '-spezial' page)."""
+        with open(self.tsv, 'w') as f:
+            f.write('# source: fernsehserien.de\n# slug: tagesschau\n# series_id: 5\n'
+                    '# series_title: Tagesschau\n# updated: 2020-01-02\n'
+                    'season\tepisode\tdate\ttitle\toriginal_title\n1\t1\t2001-02-03\tAlt\t\n')
+        pages = {
+            'suche': self._hits('tagesschau-spezial'),
+            **self._guide('tagesschau-spezial', '9', 'Tagesschau Spezial Staffel 1 Episodenguide', 'Spezial'),
+            **self._guide('tagesschau', '5', 'Tagesschau Staffel 1 Episodenguide', 'Neu'),
+        }
+        with self._site(pages) as out:
+            self.assertEqual(self._titles('Tagesschau', 2001, force=True), ['Neu'])
+        self.assertNotIn('WARNING', out.getvalue())
+        self.assertNotIn('suche', self.asked)
+
+    def test_remake_year_overridden_when_files_fit_original_better(self):
+        """Plex matched a 1977 series to its 2020 remake (year=2020), which has
+        only 2 episodes while the folder holds 4 files (S01E01..E04): scraping
+        switches to the 1977 page, records year_from_files, and coverage accepts it."""
+        def ep_html(n: int, day: str, title: str) -> str:
+            return (f'<div itemprop="episode"><div itemprop="episodeNumber" content="{n}"></div>'
+                    f'<span itemprop="name">{title}</span>'
+                    f'<ea-angabe data-sort="0-{day}"><ea-angabe-titel>P</ea-angabe-titel>'
+                    f'<ea-angabe-datum>x</ea-angabe-datum><ea-angabe-sender>ARD</ea-angabe-sender></ea-angabe></div>')
+
+        for n in range(1, 5):
+            with open(os.path.join(self.dir, f'Der Landarzt S01E{n:02d}.mkv'), 'wb') as f:
+                f.write(b'x')
+        with open(self.tsv, 'w') as f:
+            f.write('# source: fernsehserien.de\n# slug: der-landarzt-2020\n# series_id: 2\n'
+                    '# series_title: Der Landarzt (2020)\n# updated: 2020-01-02\n'
+                    'season\tepisode\tdate\ttitle\toriginal_title\n1\t1\t2020-12-24\tNeu 1\t\n')
+        pages = {
+            'der-landarzt-2020': '<title>Der Landarzt (2020) – fernsehserien.de</title>'
+                                 '<a href="/der-landarzt-2020/episodenguide/staffel-1/2">Staffel 1</a>',
+            'der-landarzt-2020/episodenguide/staffel-1/2':
+                '<title>Der Landarzt (2020) Staffel 1 Episodenguide – fernsehserien.de</title>'
+                + ep_html(1, '2020-12-24', 'Neu 1') + ep_html(2, '2020-12-25', 'Neu 2'),
+            'der-landarzt': '<title>Der Landarzt (1977) – fernsehserien.de</title>'
+                            '<a href="/der-landarzt/episodenguide/staffel-1/1">Staffel 1</a>',
+            'der-landarzt/episodenguide/staffel-1/1':
+                '<title>Der Landarzt (1977) Staffel 1 Episodenguide – fernsehserien.de</title>'
+                + ''.join(ep_html(n, f'1979-02-{n:02d}', f'Alt {n}') for n in range(1, 5)),
+        }
+        with self._site(pages) as out:
+            titles = self._titles('Der Landarzt', 2020, force=True)
+        self.assertEqual(titles, ['Alt 1', 'Alt 2', 'Alt 3', 'Alt 4'])
+        self.assertIn('check Fix Match in Plex', out.getvalue())
+        meta, rows = read_episodes_tsv(self.tsv)
+        assert meta is not None and rows is not None
+        self.assertEqual(meta.get('slug'), 'der-landarzt')
+        self.assertEqual(meta.get('year_from_files'), '1977')
+        self.assertFalse(is_episodes_list_of_another_series(meta, ('Der Landarzt',), 2020))
+
+    def test_page_without_episodes_writes_no_empty_tsv_and_names_why(self):
+        """A page with /sendetermine only and 0 episodes must never write an
+        empty episodes.tsv, must warn why, and _classify_tsv_error must not
+        blame missing external IDs when source is fernsehserien.de."""
+        pages = {
+            'abendprogramm': '<title>Abendprogramm – fernsehserien.de</title><a href="/abendprogramm/sendetermine">S</a>',
+            'abendprogramm/sendetermine/0': '<title>Abendprogramm – fernsehserien.de</title>',
+        }
+        with self._site(pages) as out:
+            meta, episodes = scrape_episodes('Abendprogramm', self.dir, source='fernsehserien.de', force=True)
+        self.assertEqual(episodes, [])
+        self.assertFalse(os.path.exists(self.tsv))
+        self.assertIn('has no episode list', out.getvalue())
+        err_type, msg = self.mp._classify_tsv_error(
+            'Abendprogramm', self.dir, 'fernsehserien.de', {}, 'Series:999',
+            reason=meta.get('_no_episodes_reason', ''))
+        self.assertEqual(err_type, 'source_not_found')
+        self.assertIn('has no episode list', msg)
 
     def test_a_page_of_neither_title_is_refused(self):
         pages = {'suche': self._hits('heimatfilme'),
