@@ -5832,6 +5832,9 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("              Cover-art files (cover.jpg, folder.jpg, poster.jpg,")
             print("              fanart.jpg, banner.jpg) are kept when ANY video lives")
             print("              in the same directory.")
+            print("              A series' own episode-list files (episodes.tsv,")
+            print("              episodes.tsv.*, episodes.err) are kept while any video")
+            print("              lives in or under that folder.")
             print()
             print("  --dirs      Empty directories anywhere under the library roots")
             print("              (a library root itself never).  Found via `find -type d")
@@ -32059,6 +32062,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
           files    — non-video files in a library wrapper whose matching
                      video sibling no longer exists.  Stem match: strip
                      extension + optional 2-char language code (.en/.de/…).
+                     Cover-art files stay when a video lives in the same dir;
+                     a series' own episode-list files (episodes.tsv*,
+                     episodes.err) stay while any video lives in or under
+                     that folder (never at a library root).
           dirs     — directories under library roots that are empty.
           my_plex  — ~/.my-plex/state-preservation/<rk>-*.json files whose
                      ratingKey no longer exists in OBJ_BY_ID.
@@ -32080,6 +32087,9 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
         if not roots:
             print("  No library roots known — run --update-cache first.")
             return 0
+
+        lib_roots = {os.path.normpath(p) for paths in lib_locations.values()
+                     for p in (paths or []) if p}
 
         def _scan_files() -> list[tuple[str, str]]:
             if not do_files:
@@ -32104,6 +32114,10 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                         continue
                     parent, _, fname = fp.rpartition('/')
                     per_dir.setdefault(parent, []).append(fname)
+                root_clean = os.path.normpath(d)
+                dirs_with_videos: set[str] = set()
+                dir_video_stems: dict[str, set[str]] = {}
+                dir_non_video: dict[str, list[tuple[str, str]]] = {}
                 for parent, fnames in per_dir.items():
                     video_stems: set[str] = set()
                     non_video: list[tuple[str, str]] = []
@@ -32119,12 +32133,35 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                                 video_stems.add(stem[:-3])
                         else:
                             non_video.append((fn, stem))
+                    dir_video_stems[parent] = video_stems
+                    dir_non_video[parent] = non_video
+                    if video_stems:
+                        cur = os.path.normpath(parent)
+                        while cur and cur not in dirs_with_videos:
+                            dirs_with_videos.add(cur)
+                            if cur == root_clean:
+                                break
+                            up = os.path.dirname(cur)
+                            if up == cur:
+                                break
+                            cur = up
+                for parent, non_video in dir_non_video.items():
+                    video_stems = dir_video_stems[parent]
+                    parent_clean = os.path.normpath(parent)
                     for fn, stem in non_video:
                         # Try direct + lang-code-stripped stem.
                         if stem in video_stems:
                             continue
                         if len(stem) >= 3 and stem[-3] == '.' and stem[-2:].isalpha() \
                                 and stem[:-3] in video_stems:
+                            continue
+                        # Series' own episode-list files (episodes.tsv*, episodes.err)
+                        # sit in the series folder while episodes sit in season subdirs;
+                        # spare them while any video lives in or under this folder
+                        # (a library root itself never owns a series' episode list).
+                        if is_series_episode_file(fn) \
+                                and parent_clean in dirs_with_videos \
+                                and parent_clean not in lib_roots:
                             continue
                         # Common cover/poster art — leave alone unless dir
                         # is otherwise empty of video (covered by next round).
@@ -32141,8 +32178,6 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                 return []
             # An empty folder under a library root is an orphan -- the scanned
             # folder too, when SCOPE names one -- but a library root never is.
-            lib_roots = {p.rstrip('/') for paths in lib_locations.values()
-                         for p in (paths or []) if p}
             found: list[str] = []
             for d in roots:
                 escaped = shlex.quote(d)
@@ -32157,7 +32192,7 @@ class PLEX_Media(PLEX_OBJ_TYPE_ABC):
                     continue
                 for line in r.stdout.splitlines():
                     dp = line.strip()
-                    if dp and dp.startswith('/') and dp.rstrip('/') not in lib_roots:
+                    if dp and dp.startswith('/') and os.path.normpath(dp) not in lib_roots:
                         found.append(dp)
             # Deepest first so parents get caught next round once their
             # last child is rmdir'd.
@@ -37248,6 +37283,15 @@ def get_episodes_tsv_path(series_dir: str) -> str:
 
 
 EPISODES_ERR_FILENAME = 'episodes.err'
+
+
+def is_series_episode_file(filename: str) -> bool:
+    """Whether FILENAME is a series' own episode-list file: episodes.tsv, a
+    backup of it (episodes.tsv.*), or episodes.err."""
+    return (filename == EPISODES_TSV_FILENAME
+            or filename.startswith(EPISODES_TSV_FILENAME + '.')
+            or filename == EPISODES_ERR_FILENAME)
+
 
 def get_episodes_err_path(series_dir: str) -> str:
     """Return path to episodes.err for a given series directory (local path)."""
@@ -47764,8 +47808,7 @@ def _sort_new_consolidate_season_wrappers(all_series_list: Sequence[tuple[str, M
             relative = os.path.relpath(src_path, wrapper_dir)
             parts = relative.split(os.sep)
             basename = parts[-1]
-            if len(parts) == 1 and (basename.startswith('episodes.tsv')
-                                    or basename == EPISODES_ERR_FILENAME):
+            if len(parts) == 1 and is_series_episode_file(basename):
                 trashes.append(src_path)   # stale fake-series artifact
                 continue
             if re.fullmatch(r's\d{1,2}', parts[0], re.IGNORECASE) \

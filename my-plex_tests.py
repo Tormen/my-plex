@@ -12192,6 +12192,28 @@ class TestPipelines(unittest.TestCase):
                 self.assertIn('Gone Movie (1990)', r.stdout)
                 self.assertIn('1 empty dir(s)', r.stdout)
 
+    def test_orphaned_files_e2e_spares_series_episodes_tsv(self):
+        """A series folder with an episode in s01/ and episodes.tsv* beside s01/:
+        `my-plex --orphaned SERIES --files` must spare episodes.tsv, its backups
+        and episodes.err while still listing a stray non-video file."""
+        conf = self._library()
+        series = os.path.join(self.d, 'lib', 'library1', 'Tagesschau')
+        os.makedirs(os.path.join(series, 's01'))
+        for rel in ('s01/S01E01 - Pilot.mkv', 'episodes.tsv', 'episodes.tsv.prev',
+                    'episodes.tsv.2026-12-30', 'episodes.err', 'stray.nfo'):
+            open(os.path.join(series, rel), 'w').close()
+        for words, only_series in ((['--orphaned', series, '--files'], True),
+                                   (['--orphaned', 'library1', '--files'], False)):
+            with self.subTest(words=words):
+                r = self._run(conf, *words)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, out)
+                for kept in ('episodes.tsv', 'episodes.tsv.prev', 'episodes.tsv.2026-12-30', 'episodes.err'):
+                    self.assertNotIn(kept, out)
+                self.assertIn('stray.nfo', out)
+                if only_series:
+                    self.assertNotIn('Thumbs.db', out)
+
     def test_cleanup_yes_removes_the_empty_folder_unasked(self):
         """--yes reaches --orphaned too: with no terminal to ask at, the phase
         stopped at its question."""
@@ -34165,6 +34187,52 @@ class TestStrictTypingBugs(unittest.TestCase):
                  contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     self._orphaned_dirs(*scope)
+
+    def test_orphaned_files_spares_series_episode_lists(self):
+        """A series' episodes.tsv, its backups (episodes.tsv.*) and episodes.err
+        sit in the series folder while episodes sit in season subfolders;
+        --orphaned --files must spare them while any video lives in or under
+        that folder, and still list them when no video remains or at a library root."""
+        empty = self._orphan_libraries()
+        lib1_root = os.path.dirname(empty['library1'])
+        series = os.path.join(lib1_root, 'Tagesschau')
+        os.makedirs(os.path.join(series, 's01'))
+        for rel in ('s01/S01E01 - Pilot.mkv', 'episodes.tsv', 'episodes.tsv.prev',
+                    'episodes.tsv.2026-12-30', 'episodes.tsv.2026-12-30.2',
+                    'episodes.err', 'stray.nfo'):
+            open(os.path.join(series, rel), 'w').close()
+        flat = os.path.join(lib1_root, 'Flat')
+        os.makedirs(flat)
+        for rel in ('S01E01.mkv', 'episodes.tsv'):
+            open(os.path.join(flat, rel), 'w').close()
+        gone = os.path.join(lib1_root, 'Gone')
+        os.makedirs(gone)
+        for rel in ('episodes.tsv', 'episodes.tsv.prev', 'episodes.err'):
+            open(os.path.join(gone, rel), 'w').close()
+        root_stray = os.path.join(lib1_root, 'episodes.tsv')
+        open(root_stray, 'w').close()
+
+        def scan(*scope: str) -> str:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.mp.PLEX_Media._list_orphaned(do_files=True, do_dirs=False, do_my_plex=False,
+                                                  scope=list(scope))
+            return out.getvalue()
+
+        series_out = scan(series)
+        for kept in ('episodes.tsv', 'episodes.tsv.prev', 'episodes.tsv.2026-12-30',
+                     'episodes.tsv.2026-12-30.2', 'episodes.err'):
+            self.assertNotIn(kept, series_out)
+        self.assertIn(os.path.join(series, 'stray.nfo'), series_out)
+
+        lib_out = scan('library1')
+        for kept in (os.path.join(series, 'episodes.tsv'), os.path.join(series, 'episodes.tsv.prev'),
+                     os.path.join(series, 'episodes.err'), os.path.join(flat, 'episodes.tsv')):
+            self.assertNotIn(kept, lib_out)
+        for orphan in (os.path.join(series, 'stray.nfo'), os.path.join(gone, 'episodes.tsv'),
+                       os.path.join(gone, 'episodes.tsv.prev'), os.path.join(gone, 'episodes.err'),
+                       root_stray):
+            self.assertIn(orphan, lib_out)
 
     def _run_renames(self, rename_queue: list[tuple[object, ...]]) -> tuple[object, str]:
         """_run_unmatched_renames() over RENAME_QUEUE, with ssh answering

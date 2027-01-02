@@ -177,3 +177,5 @@ _locations_of_series_libraries	TestSortNewCreatesASeries.test_with_several_libra
 _series_of_folder	TestSortNewCreatesASeries.test_asked_once_yes_gives_folder_season_and_episode	the new folder is sorted at once
 _nobody_answers	TestSortNewCreatesASeries.test_without_an_answer_each_series_is_named_and_none_created	no terminal, no question
 _sort_new	TestSortNewCreatesASeries.test_asked_once_yes_gives_folder_season_and_episode	a series that has no folder yet
+is_series_episode_file	TestStrictTypingBugs.test_orphaned_files_spares_series_episode_lists	--orphaned --files spares episodes.tsv*, episodes.err of a series
+_list_orphaned	TestPipelines.test_orphaned_files_e2e_spares_series_episodes_tsv	--orphaned --files spares a series' episode lists over CLI
