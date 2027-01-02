@@ -185,3 +185,5 @@ _sort_new	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxE
 _sort_new_requests	TestSidecarsGoWithTheirVideo.test_sort_new_gives_no_number_to_a_repeat_or_special_beside_its_days_own_broadcast	skips repeat/special at another hour than its day's own broadcast
 main	TestNotEqual.test_actor_and_writer_filters_as_typed	actor: and writer: filter tokens work as typed without --list
 main	TestNotEqual.test_type_after_compound_operator_without_list	type:movie after AND/OR/NOT stays in the compound expression without --list
+has_other_video_files_in_dir	TestSyncCommands.test_multi_version_subdir_cleanup_keeps_non_sidecars_and_library_root	multi-version subdir cleanup excludes kept file, spares episodes.tsv, guards library root
+_is_library_root	TestSyncCommands.test_multi_version_subdir_cleanup_keeps_non_sidecars_and_library_root	never cleans or unwraps into a library root

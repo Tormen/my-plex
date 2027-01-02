@@ -17716,6 +17716,105 @@ class TestSyncCommands(unittest.TestCase):
                     self.assertEqual(list(m.PLEX_Media.OBJ_BY_ID), [] if moved else [keys[kept]])
                     self.assertEqual([op['result'] for op in log['operations']], ['success'])
 
+    def test_multi_version_subdir_cleanup_keeps_non_sidecars_and_library_root(self):
+        """Resolving a multi-version pair where kept [1] is in a subfolder of [2]:
+        must not count kept [1] as 'other video files in parent', must trash only
+        sidecars of [2] in [2]'s own folder (keeping episodes.tsv), must never
+        clean up or unwrap into a library root, and local LIST_DIR must honour maxdepth."""
+        import shutil
+        from unittest import mock
+        m = _main_module()
+
+        def run_case(d: str, *, lib_root_pair: bool = False, extra_video: bool = False) -> tuple[str, dict[str, str]]:
+            lib = os.path.join(d, 'library1')
+            trash_dir = os.path.join(d, 'trash')
+            os.makedirs(trash_dir, exist_ok=True)
+            if lib_root_pair:
+                file2_dir = lib
+                file1_dir = os.path.join(lib, 'Film')
+            else:
+                file2_dir = os.path.join(lib, 'Film')
+                file1_dir = os.path.join(file2_dir, 'cut')
+            os.makedirs(file1_dir, exist_ok=True)
+            file2 = os.path.join(file2_dir, 'Film.mkv')
+            file1 = os.path.join(file1_dir, 'Film.mkv')
+            srt2 = os.path.join(file2_dir, 'Film.srt')
+            tsv = os.path.join(file2_dir, 'episodes.tsv')
+            for path, content in ((file2, b'old'), (file1, b'kept'), (srt2, b'srt'), (tsv, b'tsv')):
+                with open(path, 'wb') as f:
+                    f.write(content)
+            extra = os.path.join(file2_dir, 'Other.mkv')
+            if extra_video:
+                with open(extra, 'wb') as f:
+                    f.write(b'other')
+
+            def trash(path: str, _host: 'str | None' = None, into: str = trash_dir) -> tuple[bool, str]:
+                dst = os.path.join(into, os.path.basename(path))
+                if os.path.exists(dst):
+                    dst = os.path.join(into, f'2_{os.path.basename(path)}')
+                return True, shutil.move(path, dst)
+
+            records: dict[str, Any] = {
+                'Movie:1': {'type': 'Movie', 'type_str': 'Movie', 'title': 'Film', 'year': 2020,
+                            'id': 1, 'item_id': 1, 'library': 'library1', 'file': file1,
+                            'files': {'v1': {'filepath': file1}, 'v2': {'filepath': file2}}, 'version': 'v1'}}
+            log: dict[str, Any] = {'operations': []}
+            with mock.patch.multiple(
+                    m, DISK_MAP_FILE=os.path.join(d, 'disk_map.json'), VRB=False, OFFLINE=True,
+                    CACHE={'library_stats': {'locations': {'library1': [lib]}}}, move_to_trash=trash), \
+                    mock.patch.multiple(m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}}), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=records,
+                        OBJ_BY_FILEPATH={file1: ['Movie:1'], file2: ['Movie:1']},
+                        OBJ_BY_MOVIE={'Movie:1': {'v1': file1, 'v2': file2}},
+                        OBJ_BY_LIBRARY={'library1': {'Movie': ['Movie:1']}}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                ok = m.execute_resolution_action('4', file1, file2, None, [file1, file2], ['Movie:1'],
+                                                 log, 1, is_multi_version=True)
+                self.assertTrue(ok, out.getvalue())
+            return out.getvalue(), {'lib': lib, 'file1': file1, 'file2': file2, 'srt2': srt2,
+                                    'tsv': tsv, 'file1_dir': file1_dir, 'extra': extra, 'trash': trash_dir}
+
+        # 1. Local LIST_DIR honours maxdepth=1 (never descends into subfolders).
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, 'sub'))
+            top_f, sub_f = os.path.join(d, 'a.txt'), os.path.join(d, 'sub', 'b.txt')
+            open(top_f, 'wb').close()
+            open(sub_f, 'wb').close()
+            ok1, listing1 = m.my_plex_file_operation('LIST_DIR', d, None, maxdepth=1)
+            ok2, listing2 = m.my_plex_file_operation('LIST_DIR', d, None, maxdepth=2)
+            self.assertTrue(ok1 and ok2)
+            self.assertEqual(listing1, [top_f])
+            self.assertEqual(sorted(listing2 or []), sorted([top_f, sub_f]))
+
+        # 2. Pair in movie folder: library1/Film/Film.mkv [2] + library1/Film/cut/Film.mkv [1] + episodes.tsv.
+        with tempfile.TemporaryDirectory() as d:
+            out, paths = run_case(d)
+            self.assertNotIn('Other video files exist in parent', out)
+            with open(paths['file2'], 'rb') as f:
+                self.assertEqual(f.read(), b'kept', out)
+            self.assertFalse(os.path.exists(paths['file1_dir']), out)
+            self.assertFalse(os.path.exists(paths['srt2']), out)
+            self.assertTrue(os.path.isfile(paths['tsv']), "episodes.tsv must not be trashed")
+            self.assertEqual(sorted(os.listdir(paths['trash'])), ['Film.mkv', 'Film.srt'], out)
+
+        # 3. Bare [2] in library root: must neither clean library root nor unwrap library1/Film/.
+        with tempfile.TemporaryDirectory() as d:
+            out, paths = run_case(d, lib_root_pair=True)
+            self.assertFalse(os.path.exists(paths['file2']), out)
+            self.assertTrue(os.path.isfile(paths['file1']), out)
+            self.assertTrue(os.path.isfile(paths['srt2']), out)
+            self.assertTrue(os.path.isfile(paths['tsv']), out)
+            self.assertEqual(os.listdir(paths['trash']), ['Film.mkv'], out)
+
+        # 4. Real third video in parent: keeps parent sidecars and reports other videos.
+        with tempfile.TemporaryDirectory() as d:
+            out, paths = run_case(d, extra_video=True)
+            self.assertIn('Other video files exist in parent - keeping existing files', out)
+            self.assertTrue(os.path.isfile(paths['extra']), out)
+            self.assertTrue(os.path.isfile(paths['srt2']), out)
+            self.assertTrue(os.path.isfile(paths['tsv']), out)
+
     def test_identity_is_the_same_after_a_rename_and_over_ssh(self):
         """Local os.stat and remote stat agree to the nanosecond; renaming a
         file changes its ctime (and therefore IDENTITY), while renaming a

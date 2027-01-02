@@ -12496,7 +12496,9 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                 return (False, None)
 
         elif operation == 'LIST_DIR':
-            # List all files in directory recursively
+            # List files in directory up to maxdepth (matching `find -maxdepth N -type f`:
+            # maxdepth=1 lists direct files in filepath, maxdepth=2 includes 1 subdir level).
+            maxdepth = int(kwargs.get('maxdepth', 10))
             def _folder_itself(error: OSError) -> None:
                 # os.walk skips what it cannot read: right for a folder below,
                 # but FILEPATH itself unread is not FILEPATH empty.
@@ -12504,7 +12506,15 @@ def my_plex_file_operation(operation: Literal['CHECK', 'TRASH', 'REMOVE_REPLACED
                     raise error
             try:
                 files: list[str] = []
-                for root, _dirs, filenames in os.walk(filepath, onerror=_folder_itself):
+                base = os.path.normpath(filepath)
+                for root, dirs, filenames in os.walk(filepath, onerror=_folder_itself):
+                    rel = os.path.relpath(os.path.normpath(root), base)
+                    depth = 0 if rel == '.' else rel.count(os.sep) + 1
+                    if depth >= maxdepth:
+                        dirs[:] = []
+                        continue
+                    if depth + 1 >= maxdepth:
+                        dirs[:] = []
                     for filename in filenames:
                         files.append(os.path.join(root, filename))
                 if kwargs.get('skip_empty', False):
@@ -13459,35 +13469,36 @@ def check_file_exists_with_path(filepath: str, remote_host: str | None = None) -
     return (exists, resolved_path if exists else None)
 
 
-def has_other_video_files_in_dir(directory: str, exclude_file: str, remote_host: str | None = None) -> bool:
-    """Check if a directory contains other video files besides the excluded one
+def has_other_video_files_in_dir(directory: str, exclude_file: str | Iterable[str],
+                                 remote_host: str | None = None) -> bool:
+    """Check if a directory contains other video files besides EXCLUDE_FILE
+    (a single path or an iterable of paths).
 
-    ⚠️  NOTE: This function demonstrates proper use of the centralized my_plex_file_operation()
     Uses my_plex_file_operation('LIST_DIR', ...) instead of direct SSH calls.
-    This is the CORRECT way to implement file system operations in my-plex.
 
     Args:
         directory: Directory path to check
-        exclude_file: File to exclude from the check (the one we're about to trash)
+        exclude_file: File path (or iterable of paths) to exclude from the check
         remote_host: SSH host for remote operations, None for local
 
     Returns:
-        bool: True if there are other video files, False if this is the only one
+        bool: True if there are other video files, False if none besides excluded
     """
+    excluded = ({os.path.normpath(exclude_file)} if isinstance(exclude_file, str)
+                else {os.path.normpath(p) for p in exclude_file})
     # Common video extensions
     video_extensions = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v', '.mpg', '.mpeg', '.m2ts', '.ts'}
 
     # Use the global file operation function to list directory contents
     success, files = my_plex_file_operation('LIST_DIR', directory, remote_host, maxdepth=10)
 
-    if not success:
+    if not success or files is None:
         # If we can't list the directory, assume there might be other files (safer)
         return True
 
-    # Check each file to see if it's a video file (and not the excluded file)
+    # Check each file to see if it's a video file (and not an excluded file)
     for file in files:
-        # Skip the file we're about to trash
-        if file == exclude_file:
+        if os.path.normpath(file) in excluded:
             continue
         # Check if it's a video file
         _, ext = os.path.splitext(file)
@@ -21570,6 +21581,24 @@ def get_movie_dir_from_path(filepath: str, library_name: str | None) -> str:
     # Ultimate fallback: return the parent directory of the file
     return os.path.dirname(filepath)
 
+
+def _is_library_root(directory: str, library_name: str | None = None) -> bool:
+    """True when DIRECTORY is a root folder of a Plex library (under its
+    canonical path or any ALTERNATIVE_ROOTPATHS alias)."""
+    norm_dir = os.path.normpath(directory)
+    dir_variants = {os.path.normpath(p) for p in get_alternative_paths(norm_dir, including_path=True)}
+    locations: Mapping[str, Sequence[str]] = CACHE.get('library_stats', {}).get('locations', {}) or {}
+    roots = (list(locations[library_name]) if library_name and library_name in locations
+             else [r for rs in locations.values() for r in rs])
+    if roots:
+        return any(os.path.normpath(alias) in dir_variants
+                   for root in roots
+                   for alias in get_alternative_paths(os.path.normpath(root), including_path=True))
+    return bool(
+        (library_name and os.path.basename(norm_dir) == library_name)
+        or (hasattr(PLEX_Library, 'OBJ_DICT') and os.path.basename(norm_dir) in PLEX_Library.OBJ_DICT)
+    )
+
 def get_episode_dir(obj: Mapping[str, Any]) -> str:
     """Get the directory containing an episode file, from the cache object's 'file' field.
 
@@ -23541,7 +23570,12 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
                 file2_dir = os.path.dirname(file2)
 
                 # Check if file1 is in a subdirectory of file2's directory
-                file1_is_in_subdir = file1_dir.startswith(file2_dir + os.sep) and file1_dir != file2_dir
+                # (never treat a library root as a wrapper to clean up or unwrap into)
+                file1_is_in_subdir = (
+                    file1_dir.startswith(file2_dir + os.sep)
+                    and file1_dir != file2_dir
+                    and not _is_library_root(file2_dir, lib2)
+                )
 
                 # First, trash file [2]
                 remote_note = " (remote via SSH)" if file2.startswith("/Volumes/") else ""
@@ -23556,30 +23590,33 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
                         print(f"File [1] is in subdirectory '{subdir_name}' - moving up to parent directory...")
 
                         # Check if there are other video files in parent directory
-                        # (excluding file [2] which was just trashed)
-                        has_other_videos = has_other_video_files_in_dir(file2_dir, file2, remote_host)
+                        # (excluding file [2] which was just trashed and file [1] which is being kept)
+                        has_other_videos = has_other_video_files_in_dir(file2_dir, (file2, file1), remote_host)
 
                         if not has_other_videos:
-                            # No other video files - clean parent directory before moving subdirectory contents
-                            print(f"No other video files in parent - cleaning orphaned files before moving subdirectory contents...")
+                            # No other video files - trash only file [2]'s own sidecars in file [2]'s folder
+                            print(f"No other video files in parent - cleaning sidecars of file [2] before moving subdirectory contents...")
                             list_success, parent_files = my_plex_file_operation('LIST_DIR', file2_dir, remote_host, maxdepth=1)
+                            names_of_parent = {
+                                os.path.normpath(p) for p in get_alternative_paths(file2_dir, including_path=True)
+                            }
+                            direct_parent_files = [
+                                os.path.join(file2_dir, os.path.basename(f))
+                                for f in cast(list[str], parent_files or [])
+                                if os.path.normpath(os.path.dirname(f)) in names_of_parent
+                            ]
+                            sidecars_to_trash = [
+                                sib for sib, _ in siblings_that_follow(file2, file2, direct_parent_files)
+                            ]
 
-                            if list_success and parent_files:
+                            if list_success and sidecars_to_trash:
                                 orphaned_count = 0
-                                for parent_file in parent_files:
-                                    # Skip if it's file2 (already trashed)
-                                    if parent_file == file2:
-                                        continue
-
-                                    # LIST_DIR with maxdepth=1 returns files only (uses find -type f)
-                                    # So we only get files, not directories - no need to check
-
+                                for parent_file in sidecars_to_trash:
                                     basename = os.path.basename(parent_file)
-                                    # Trash orphaned file
                                     orphan_success, orphan_trash = move_to_trash(parent_file, remote_host)
                                     if orphan_success:
                                         orphaned_count += 1
-                                        if VRB: print(f"{VRBPFX}Removed orphaned file: {basename}")
+                                        if VRB: print(f"{VRBPFX}Removed sidecar: {basename}")
                                         if operation_log:
                                             operation_log["actions"].append({
                                                 "action": "trash_orphaned_file",
@@ -23589,12 +23626,12 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
                                                 "status": "success"
                                             })
                                     else:
-                                        print(f"⚠ Warning: Could not trash orphaned file: {basename}")
+                                        print(f"⚠ Warning: Could not trash sidecar: {basename}")
 
                                 if orphaned_count > 0:
-                                    print(f"✓ Cleaned {orphaned_count} orphaned file(s) from parent directory")
+                                    print(f"✓ Cleaned {orphaned_count} sidecar(s) from parent directory")
                             else:
-                                if VRB: print(f"{VRBPFX}No additional files to clean in parent directory")
+                                if VRB: print(f"{VRBPFX}No sidecars of file [2] to clean in parent directory")
                         else:
                             print(f"Other video files exist in parent - keeping existing files")
 
@@ -23604,10 +23641,15 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
 
                         dir_ok, new_movie_dir, _ = transfer_disk_map_markers_dir(file1_dir, movie_dir1, remote_host)
                         if dir_ok and new_movie_dir != movie_dir1:
+                            old_movie_dir = movie_dir1
                             movie_dir1 = new_movie_dir
-                            file2_dir = new_movie_dir
+                            if os.path.normpath(file2_dir) == os.path.normpath(old_movie_dir):
+                                file2_dir = new_movie_dir
+                            if file1_dir.startswith(old_movie_dir + os.sep):
+                                file1_dir = new_movie_dir + file1_dir[len(old_movie_dir):]
+                                file1 = new_movie_dir + file1[len(old_movie_dir):]
                             if operation_log:
-                                operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "parent_directory", "old_path": movie_dir1, "new_path": new_movie_dir, "status": "success"})
+                                operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "parent_directory", "old_path": old_movie_dir, "new_path": new_movie_dir, "status": "success"})
 
                         # List all files in the subdirectory to move them all up
                         list_success, subdir_files = my_plex_file_operation('LIST_DIR', file1_dir, remote_host, maxdepth=1)
