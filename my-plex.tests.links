@@ -179,3 +179,4 @@ _nobody_answers	TestSortNewCreatesASeries.test_without_an_answer_each_series_is_
 _sort_new	TestSortNewCreatesASeries.test_asked_once_yes_gives_folder_season_and_episode	a series that has no folder yet
 is_series_episode_file	TestStrictTypingBugs.test_orphaned_files_spares_series_episode_lists	--orphaned --files spares episodes.tsv*, episodes.err of a series
 _list_orphaned	TestPipelines.test_orphaned_files_e2e_spares_series_episodes_tsv	--orphaned --files spares a series' episode lists over CLI
+_mark_watched_in_plex	TestSyncCommands.test_disk2plex_dated_watched_push_changes_only_account_1	--disk2plex with [vu@DATE] against a SQLite DB with two accounts

@@ -42108,8 +42108,9 @@ def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
     if not date:
         return True
     # Plex's API has no call for a date of our own: markWatched() stamps NOW.
-    # So the date goes into metadata_item_settings itself, whose rows are
-    # keyed by guid, not by item id (a re-import keeps the watch state).
+    # So the date goes into metadata_item_settings itself, for the server's
+    # owner (account 1) alone; its rows are keyed by guid, not by item id
+    # (a re-import keeps the watch state).
     try:
         unix_ts = int(datetime.strptime(str(date), '%Y-%m-%d').timestamp())
     except ValueError:
@@ -42117,7 +42118,7 @@ def _mark_watched_in_plex(video: Any, item_id: int, record: MediaRecord | None,
     if not query_plex_database_write(
             "UPDATE metadata_item_settings "
             f"SET last_viewed_at = {unix_ts} "
-            f"WHERE guid = (SELECT guid FROM metadata_items WHERE id = {int(item_id)})"):
+            f"WHERE account_id = 1 AND guid = (SELECT guid FROM metadata_items WHERE id = {int(item_id)})"):
         return False
     if record is not None:
         record['lastViewedAt'] = unix_ts

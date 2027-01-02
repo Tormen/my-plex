@@ -17873,6 +17873,54 @@ class TestSyncCommands(unittest.TestCase):
                 self.assertEqual(len(media.mock_calls), 1, "the second run pushed it again")
                 self.assertIn('Nothing to push', out.getvalue())
 
+    def test_disk2plex_dated_watched_push_changes_only_account_1(self):
+        """Two accounts watched Movie; `my-plex --disk2plex` of
+        `Movie [vu@2026-01-02].mkv` updates `last_viewed_at` only on account 1,
+        leaving account 2's watch date untouched."""
+        import sqlite3
+        from datetime import datetime
+        from unittest import mock
+        m = _main_module()
+        dated = {True: {'plex2disk': '[vu@{{WATCHED_DATE}}]',
+                        'disk2plex': [r'\[vu@(?P<WATCHED_DATE>\d{4}-\d{2}-\d{2})\]', r'\[vu\]']}}
+        pushed_ts = int(datetime(2026, 1, 2).timestamp())
+        owner_before = int(datetime(2025, 3, 4).timestamp())
+        other_before = int(datetime(2025, 5, 6).timestamp())
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, 'plex.db')
+            with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+                TestPlexSave.create_tables(db)
+                db.execute("INSERT INTO metadata_items (id, guid, metadata_type)"
+                           " VALUES (7, 'plex://movie/7', 1)")
+                db.execute("INSERT INTO metadata_item_settings (account_id, guid, view_count, last_viewed_at)"
+                           " VALUES (1, 'plex://movie/7', 1, ?), (2, 'plex://movie/7', 1, ?)",
+                           (owner_before, other_before))
+            path = '/x/Movie (2020)/Movie [vu@2026-01-02].mkv'
+            record: dict[str, Any] = {
+                'type': 'Movie', 'type_str': 'Movie', 'title': 'Movie', 'item_id': 7, 'library': 'library1',
+                'file': path, 'files': {}, 'viewCount': 0, 'lastViewedAt': None}
+            records = {'Movie:7': record}
+            cache_file = os.path.join(d, 'cache.pkl')
+            media = mock.Mock(viewCount=0)
+            plex = mock.Mock(fetchItem=mock.Mock(return_value=media))
+            out = io.StringIO()
+            with mock.patch.multiple(
+                    m, DISK_PLEX_MAP={'WATCHED': {'scope': ['file'], 'values': dated}}, DPM_LIBRARY_SUPPRESS={},
+                    OFFLINE=False, READ_ONLY_MODE=False, FORCE_CACHE_UPDATE=False, PLEX_DB_PATH=db_path,
+                    CACHE={'obj_by_id': records}, CACHE_FILE=cache_file, LOCK_FILE=cache_file + '.lock',
+                    load_disk_map_sidecar=mock.Mock(return_value={}), save_disk_map_sidecar=mock.Mock(),
+                    ensure_plex_api=mock.Mock(return_value=plex)), \
+                    mock.patch.multiple(m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_SERIES={},
+                                        OBJ_BY_SERIES_EPISODES={}), \
+                    contextlib.redirect_stdout(out):
+                m.cmd_disk2plex(None, yes=True)
+            self.assertEqual(media.mock_calls, [mock.call.markWatched()], out.getvalue())
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
+                rows = db.execute(
+                    "SELECT account_id, last_viewed_at FROM metadata_item_settings"
+                    " WHERE guid = 'plex://movie/7' ORDER BY account_id").fetchall()
+            self.assertEqual(rows, [(1, pushed_ts), (2, other_before)], out.getvalue())
+
     MARKED_DAY, EARLIER_DAY = '2026-04-29', '2025-01-02'
 
     @contextlib.contextmanager
@@ -18670,7 +18718,7 @@ class TestV269RetroactiveCoverage(unittest.TestCase):
         # metadata_item_settings.last_viewed_at joined by GUID.
         self.assertIn('UPDATE metadata_item_settings', src)
         self.assertIn('last_viewed_at = {unix_ts}', src)
-        self.assertIn('WHERE guid = (SELECT guid FROM metadata_items WHERE id =', src)
+        self.assertIn('WHERE account_id = 1 AND guid = (SELECT guid FROM metadata_items WHERE id =', src)
 
     def test_query_plex_database_write_helper_exists(self):
         """The narrow DB-write helper must exist and document its safety
