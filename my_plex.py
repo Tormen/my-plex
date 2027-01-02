@@ -23267,10 +23267,11 @@ def _execute_trash_and_move(choice: str, file1: str, file2: str, keys: list[str]
     # Transfer directory-level markers from trashed dir to kept dir
     dir_transfer_ok, new_dir_path, _ = transfer_disk_map_markers_dir(movie_dir_trash, new_location, remote_host)
     if dir_transfer_ok and new_dir_path != new_location:
+        old_location = new_location
         dst_file = os.path.join(new_dir_path, os.path.basename(dst_file))
         new_location = new_dir_path
         if operation_log:
-            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": f"movie_directory_{keep_idx+1}", "old_path": new_location, "new_path": new_dir_path, "status": "success"})
+            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": f"movie_directory_{keep_idx+1}", "old_path": old_location, "new_path": new_dir_path, "status": "success"})
 
     # Transfer file-level markers from trashed file to kept file
     moved_dst = os.path.join(new_location, os.path.basename(dst_file))
@@ -23433,18 +23434,20 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
                     # Transfer directory-level markers from dir [1] to dir [2]
                     dir_ok, new_dir2, _ = transfer_disk_map_markers_dir(target_to_trash, movie_dir2, remote_host)
                     if dir_ok and new_dir2 != movie_dir2:
+                        old_dir2 = movie_dir2
                         file2 = os.path.join(new_dir2, os.path.basename(file2))
                         movie_dir2 = new_dir2
                         if operation_log:
-                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "movie_directory_2", "old_path": movie_dir2, "new_path": new_dir2, "status": "success"})
+                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "movie_directory_2", "old_path": old_dir2, "new_path": new_dir2, "status": "success"})
 
                     # Transfer file-level markers from file [1] to file [2]
                     transfer_ok, new_file2_path, _ = transfer_disk_map_markers(file1, file2, remote_host)
                     if transfer_ok and new_file2_path != file2:
                         print(f"✓ File [2] markers transferred")
+                        old_file2 = file2
                         file2 = new_file2_path
                         if operation_log:
-                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "file2", "old_path": file2, "new_path": new_file2_path, "status": "success"})
+                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "file2", "old_path": old_file2, "new_path": new_file2_path, "status": "success"})
 
             # Handle success/failure for both multi-version and regular items
             if success:
@@ -23700,18 +23703,20 @@ def execute_resolution_action(choice: str, file1: str, file2: str, remote_host: 
                     # Transfer directory-level markers from dir [2] to dir [1]
                     dir_ok, new_dir1, _ = transfer_disk_map_markers_dir(target_to_trash, movie_dir1, remote_host)
                     if dir_ok and new_dir1 != movie_dir1:
+                        old_dir1 = movie_dir1
                         file1 = os.path.join(new_dir1, os.path.basename(file1))
                         movie_dir1 = new_dir1
                         if operation_log:
-                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "movie_directory_1", "old_path": movie_dir1, "new_path": new_dir1, "status": "success"})
+                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "movie_directory_1", "old_path": old_dir1, "new_path": new_dir1, "status": "success"})
 
                     # Transfer file-level markers from file [2] to file [1]
                     transfer_ok, new_file1_path, _ = transfer_disk_map_markers(file2, file1, remote_host)
                     if transfer_ok and new_file1_path != file1:
                         print(f"✓ File [1] markers transferred")
+                        old_file1 = file1
                         file1 = new_file1_path
                         if operation_log:
-                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "file1", "old_path": file1, "new_path": new_file1_path, "status": "success"})
+                            operation_log["actions"].append({"action": "transfer_disk_map_markers", "target": "file1", "old_path": old_file1, "new_path": new_file1_path, "status": "success"})
 
             # Handle success/failure for both multi-version and regular items
             if success:

@@ -187,3 +187,5 @@ main	TestNotEqual.test_actor_and_writer_filters_as_typed	actor: and writer: filt
 main	TestNotEqual.test_type_after_compound_operator_without_list	type:movie after AND/OR/NOT stays in the compound expression without --list
 has_other_video_files_in_dir	TestSyncCommands.test_multi_version_subdir_cleanup_keeps_non_sidecars_and_library_root	multi-version subdir cleanup excludes kept file, spares episodes.tsv, guards library root
 _is_library_root	TestSyncCommands.test_multi_version_subdir_cleanup_keeps_non_sidecars_and_library_root	never cleans or unwraps into a library root
+_execute_trash_and_move	TestSyncCommands.test_duplicate_marker_transfer_logs_old_path_before_rename	transfer_disk_map_markers logs old_path before rename for choices 5 and 6
+execute_resolution_action	TestSyncCommands.test_duplicate_marker_transfer_logs_old_path_before_rename	transfer_disk_map_markers logs old_path before rename for choices 3 and 4

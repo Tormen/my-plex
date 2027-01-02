@@ -17815,6 +17815,97 @@ class TestSyncCommands(unittest.TestCase):
             self.assertTrue(os.path.isfile(paths['srt2']), out)
             self.assertTrue(os.path.isfile(paths['tsv']), out)
 
+    def test_duplicate_marker_transfer_logs_old_path_before_rename(self):
+        """Every transfer_disk_map_markers action in the duplicate-resolution log
+        must record the kept file's or folder's name BEFORE the rename as old_path
+        and AFTER the rename as new_path (old_path != new_path)."""
+        import shutil
+        from unittest import mock
+        m = _main_module()
+
+        for choice, trashed, kept, kept_library in (('3', 0, 1, 'library2'), ('4', 1, 0, 'library1'),
+                                                    ('5', 0, 1, 'library1'), ('6', 1, 0, 'library2')):
+            with self.subTest(choice=choice), tempfile.TemporaryDirectory() as d:
+                names = ['Some Movie (2020)', 'Some Movie 2020']
+                files = [os.path.join(d, f'library{i + 1}', name, f'{name}.mkv') for i, name in enumerate(names)]
+                keys = ['Movie:1', 'Movie:2']
+                for file in files:
+                    os.makedirs(os.path.dirname(file))
+                    open(file, 'wb').close()
+                os.mkdir(os.path.join(d, 'trash'))
+
+                def trash(path: str, _host: 'str | None' = None, into: str = os.path.join(d, 'trash')) -> tuple[bool, str]:
+                    return True, shutil.move(path, into)
+
+                records: dict[str, Any] = {
+                    key: {'type': 'Movie', 'type_str': 'Movie', 'title': 'Some Movie', 'year': 2020, 'id': i + 1, 'item_id': i + 1,
+                          'library': f'library{i + 1}', 'file': files[i], 'files': {}, 'version': 'v1'}
+                    for i, key in enumerate(keys)}
+                sidecar = {
+                    os.path.dirname(files[trashed]): {'clean_name': names[trashed], 'markers': {'WATCHED': 'vu@2026-01-02'}},
+                    files[trashed]: {'clean_name': f'{names[trashed]}.mkv', 'markers': {'WATCHED': 'vu@2026-01-02'}},
+                }
+                log: dict[str, Any] = {'operations': []}
+                with mock.patch.multiple(
+                        m, DISK_MAP_FILE=os.path.join(d, 'disk_map.json'), VRB=False, OFFLINE=True, move_to_trash=trash,
+                        merge_metadata_from_duplicates=mock.Mock(return_value={'success': True})), \
+                        mock.patch.multiple(m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}, 'library2': {'type': 'movie'}}), \
+                        mock.patch.multiple(
+                            m.PLEX_Media, OBJ_BY_ID=records, OBJ_BY_FILEPATH={files[i]: [keys[i]] for i in (0, 1)},
+                            OBJ_BY_MOVIE={keys[i]: {'v1': files[i]} for i in (0, 1)},
+                            OBJ_BY_LIBRARY={f'library{i + 1}': {'Movie': [keys[i]]} for i in (0, 1)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    m.save_disk_map_sidecar(sidecar)
+                    self.assertTrue(m.execute_resolution_action(choice, files[0], files[1], None, files, keys, log, 1), out.getvalue())
+
+                transfers = [a for a in log['operations'][0]['actions'] if a['action'] == 'transfer_disk_map_markers']
+                self.assertEqual(len(transfers), 2, transfers)
+                expected_dir_old = os.path.join(d, kept_library, names[kept])
+                expected_dir_new = os.path.join(d, kept_library, f'{names[kept]} [vu@2026-01-02]')
+                expected_file_old = os.path.join(expected_dir_new, f'{names[kept]}.mkv')
+                expected_file_new = os.path.join(expected_dir_new, f'{names[kept]} [vu@2026-01-02].mkv')
+                self.assertEqual((transfers[0]['old_path'], transfers[0]['new_path']),
+                                 (expected_dir_old, expected_dir_new), transfers)
+                self.assertEqual((transfers[1]['old_path'], transfers[1]['new_path']),
+                                 (expected_file_old, expected_file_new), transfers)
+
+        # Multi-version choice 4 with kept [1] in subdir carrying a directory marker:
+        with self.subTest(choice='4-mv-parent'), tempfile.TemporaryDirectory() as d:
+            lib = os.path.join(d, 'library1')
+            file2_dir = os.path.join(lib, 'Film')
+            file1_dir = os.path.join(file2_dir, 'cut')
+            os.makedirs(file1_dir)
+            os.mkdir(os.path.join(d, 'trash'))
+            file2 = os.path.join(file2_dir, 'Film.mkv')
+            file1 = os.path.join(file1_dir, 'Film.mkv')
+            for p in (file1, file2):
+                open(p, 'wb').close()
+
+            def mv_trash(path: str, _host: 'str | None' = None, into: str = os.path.join(d, 'trash')) -> tuple[bool, str]:
+                return True, shutil.move(path, into)
+
+            records = {'Movie:1': {'type': 'Movie', 'type_str': 'Movie', 'title': 'Film', 'year': 2020, 'id': 1, 'item_id': 1,
+                                   'library': 'library1', 'file': file1,
+                                   'files': {'v1': {'filepath': file1}, 'v2': {'filepath': file2}}, 'version': 'v1'}}
+            log = {'operations': []}
+            with mock.patch.multiple(
+                    m, DISK_MAP_FILE=os.path.join(d, 'disk_map.json'), VRB=False, OFFLINE=True,
+                    CACHE={'library_stats': {'locations': {'library1': [lib]}}}, move_to_trash=mv_trash), \
+                    mock.patch.multiple(m.PLEX_Library, OBJ_DICT={'library1': {'type': 'movie'}}), \
+                    mock.patch.multiple(
+                        m.PLEX_Media, OBJ_BY_ID=records,
+                        OBJ_BY_FILEPATH={file1: ['Movie:1'], file2: ['Movie:1']},
+                        OBJ_BY_MOVIE={'Movie:1': {'v1': file1, 'v2': file2}},
+                        OBJ_BY_LIBRARY={'library1': {'Movie': ['Movie:1']}}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                m.save_disk_map_sidecar({file1_dir: {'clean_name': 'cut', 'markers': {'WATCHED': 'vu@2026-01-02'}}})
+                self.assertTrue(m.execute_resolution_action('4', file1, file2, None, [file1, file2], ['Movie:1'],
+                                                            log, 1, is_multi_version=True), out.getvalue())
+            transfers = [a for a in log['operations'][0]['actions'] if a['action'] == 'transfer_disk_map_markers']
+            self.assertEqual(len(transfers), 1, transfers)
+            self.assertEqual((transfers[0]['old_path'], transfers[0]['new_path']),
+                             (file2_dir, os.path.join(lib, 'Film [vu@2026-01-02]')), transfers)
+
     def test_identity_is_the_same_after_a_rename_and_over_ssh(self):
         """Local os.stat and remote stat agree to the nanosecond; renaming a
         file changes its ctime (and therefore IDENTITY), while renaming a
