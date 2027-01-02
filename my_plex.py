@@ -6868,7 +6868,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       In a location for new recordings (any but '.') a name may begin with it:")
             print("         S18E41 - ... and S18E46-E47 - ...  keep their name and number, unless a file")
             print("                                            of another day has that number")
-            print("         SxxExx - ...                       the one after the last, put in for SxxExx")
+            print("         SxxExx - ...                       the list's number for its date, else the")
+            print("                                            one after the last, put in for SxxExx")
             print("                                            (S01E01, S01E02, ... in a series no source")
             print("                                            has a list of)")
             print("       One that cannot be placed stays, an ERROR says why, and the run ends with 1.")
@@ -48116,7 +48117,7 @@ def _with_labels(old: str, new: str) -> str:
 
 
 # What the name of a sorted file begins with: its episode, S18E41 or S18E46-E47.
-# A new recording's may begin with it too, or with SxxExx for "the next one".
+# A new recording's may begin with it too, or with SxxExx for a number to fill in.
 _LEADING_EPISODE = re.compile(r'S\d{1,4}E\d{1,4}(?:-?E\d{1,4})*|SxxExx')
 
 
@@ -48132,29 +48133,29 @@ def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], gui
                        held: Sequence[HeldFile], specials_pattern: str | None,
                        ) -> tuple[list[EpisodeRequest], dict[str, str]]:
     """The UNSORTED files whose episode assign_episodes is to say, each under
-    its path: those whose name begins with SxxExx, for the next one (nothing
-    else in it counts), those whose name states it (so that no other gets that
-    number) and the dated ones.  And those that may only repeat a broadcast --
-    not in the list, but the day before is, or another file has the same day --
-    with what they may repeat: a new number would be wrong, and only a person
-    knows.  A dated special the list does not name goes its own way and is in
-    neither."""
+    its path: those whose name begins with SxxExx (by its air date when it has
+    one, else for the next one), those whose name states it (so that no other
+    gets that number) and the dated ones.  And those that may only repeat a
+    broadcast -- not in the list, but the day before is, or another file has
+    the same day -- with what they may repeat: a new number would be wrong,
+    and only a person knows.  A dated special the list does not name goes its
+    own way and is in neither."""
     by_date = _guide_rows_by_date(guide)
     requests: list[EpisodeRequest] = []
     repeats: dict[str, str] = {}
     for name, path, _touch_mode, _location in unsorted:
-        if name.startswith('SxxExx'):
-            requests.append(EpisodeRequest(path, ''))
-            continue
-        if stated := _episode_in_name(name):
+        is_placeholder = name.startswith('SxxExx')
+        if not is_placeholder and (stated := _episode_in_name(name)):
             requests.append(EpisodeRequest(path, '', confirmed=stated[1]))
             continue
         day = extract_episode_date(name)
         if day is None:
+            if is_placeholder:
+                requests.append(EpisodeRequest(path, ''))
             continue
         date, day_before = (d.strftime('%Y-%m-%d') for d in (day, day - timedelta(days=1)))
         if date not in by_date:
-            if is_special_episode(name, specials_pattern):
+            if not is_placeholder and is_special_episode(name, specials_pattern):
                 continue
             if rows := by_date.get(day_before):
                 episodes = _episode_spans((row['season'], row['episode']) for row in rows if row['episode'] > 0)
@@ -48176,7 +48177,7 @@ def _has_unmatched_dated_unsorted(unsorted: Iterable[tuple[str, str, str | None,
     and no episode in its name."""
     by_date = _guide_rows_by_date(guide)
     days = (extract_episode_date(name) for name, _path, _touch_mode, _location in unsorted
-            if not name.startswith('SxxExx') and not _episode_in_name(name))
+            if name.startswith('SxxExx') or not _episode_in_name(name))
     return any(day.strftime('%Y-%m-%d') not in by_date for day in days if day)
 
 
@@ -48814,19 +48815,24 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
         for fn, fp, _touch_mode, _loc_path in unsorted:
             _current_touch_mode = _touch_mode  # read by _sort_move closure
             answer = answers.get(fp)
-            # 0. A name that begins with its episode, or with SxxExx for the next
-            #    one: whoever made it knows.  It is kept, the number put in for SxxExx.
+            # 0. A name that begins with its episode, or with SxxExx (the list's
+            #    number for its date, else the next one): whoever made it knows.
+            #    It is kept, the number put in for SxxExx.
             if leading := _LEADING_EPISODE.match(fn):
-                is_next = leading[0] == 'SxxExx'
-                span = answer.spans[0] if answer and answer.spans else None
-                other = _held_on_another_day(fn, span, held) if span and not is_next else None
+                is_placeholder = leading[0] == 'SxxExx'
+                span = answer.spans[0] if answer and answer.state in ('list', 'next') else None
+                other = _held_on_another_day(fn, span, held) if span else None
                 if span is None or other:
+                    day = extract_episode_date(fn)
                     why = (f"{span} is held by a file of another day, {other.date}:\n      {other.path}" if other
-                           else answer.why if answer else '')
+                           else answer.why if answer
+                           else f"{day:%Y-%m-%d} is not in the episode list; it may repeat {repeats[fp]}"
+                           if day and fp in repeats else '')
                     print(f"    ERROR: {fp} is not sorted:\n      {why}", file=sys.stderr)
                     failed_count += 1
                     continue
-                tag, new_name = ('next', f"{span}{fn[leading.end():]}") if is_next else ('filename', fn)
+                tag = ('tsv' if answer and answer.state == 'list' else 'next') if is_placeholder else 'filename'
+                new_name = f"{span}{fn[leading.end():]}" if is_placeholder else fn
                 if dry_run:
                     dry_run_lines.append((span.season, span.first, f"    [dry-run] [{tag}] {span}: {fn}"))
                 elif _sort_move(fp, os.path.join(series_dir, f"s{span.season:02d}"), new_name):

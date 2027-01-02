@@ -7204,6 +7204,45 @@ class TestGetEpisodeInfos(unittest.TestCase):
                       ' the series has no episode list\n', r.stderr)
         self.assertIn('s26/S26E019 - 2025-02-17 [D-600.2] Quiz Night.mkv', self._films())
 
+    def test_sxxexx_with_a_date_uses_the_episode_list(self):
+        """A film named `SxxExx - 2025-11-15 ...` was refused as 'the broadcast
+        has no date' though episodes.tsv had 2025-11-15 as S01E01 alone."""
+        shutil.rmtree(os.path.join(self.series, 's26'))
+        self._write('episodes.tsv',
+                    '# source: tmdb\n# updated: 2025-12-20\nseason\tepisode\tdate\ttitle\toriginal_title\n'
+                    '1\t1\t2025-11-15\tOne\t\n'
+                    '1\t2\t2025-12-06\tTwo\t\n'
+                    '1\t3\t2025-12-06\tThree\t\n')
+        matched = 'SxxExx - 2025-11-15 [MI-531.1] Quiz Night.mkv'
+        r = self._sort_new_films(matched)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._films(), {'s01/S01E01 - 2025-11-15 [MI-531.1] Quiz Night.mkv': matched}, r.stdout)
+        self.assertIn(f'[tsv] {matched} -> s01/S01E01 - 2025-11-15 [MI-531.1] Quiz Night.mkv', r.stdout)
+
+        # Without a unique date in the list, each refusal says what is true.
+        missing = 'SxxExx - 2025-11-29 [MI-531.2] Quiz Night.mkv'
+        ambiguous = 'SxxExx - 2025-12-06 [MI-531.3] Quiz Night.mkv'
+        repeat = 'SxxExx - 2025-11-16 [MI-531.4] Quiz Night.mkv'
+        undated = 'SxxExx - [MI-531.5] Quiz Night.mkv'
+        shutil.rmtree(os.path.join(self.dir, 'bin'))
+        r = self._sort_new_films(missing, ambiguous, repeat, undated)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.series, ',new'))),
+                         sorted([missing, ambiguous, repeat, undated]))
+        self.assertIn(f'{missing} is not sorted:\n      2025-11-29 is not in the episode list,'
+                      " and no finished season has files past the list's last number: name the season\n", r.stderr)
+        self.assertIn(f'{ambiguous} is not sorted:\n      the list has S01E02-E03 on 2025-12-06\n', r.stderr)
+        self.assertIn(f'{repeat} is not sorted:\n      2025-11-16 is not in the episode list;'
+                      ' it may repeat S01E01 of 2025-11-15\n', r.stderr)
+        self.assertIn(f'{undated} is not sorted:\n      the broadcast has no date,'
+                      " and no finished season has files past the list's last number: name the season\n", r.stderr)
+
+        mp = _main_module()
+        guide = [{'season': 1, 'episode': 1, 'date': '2025-11-15', 'title': 'One', 'original_title': ''}]
+        self.assertTrue(mp._has_unmatched_dated_unsorted([(missing, f'/x/{missing}', None, ',new')], guide))
+        self.assertFalse(mp._has_unmatched_dated_unsorted([(matched, f'/x/{matched}', None, ',new')], guide))
+        self.assertFalse(mp._has_unmatched_dated_unsorted([(undated, f'/x/{undated}', None, ',new')], guide))
+
     def test_no_number_from_a_list_with_a_cut_line(self):
         """The line of 2017-01-23 cut behind its day: the day looked like one the
         list does not have, and its film got the next number."""

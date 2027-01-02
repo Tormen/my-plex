@@ -180,3 +180,5 @@ _sort_new	TestSortNewCreatesASeries.test_asked_once_yes_gives_folder_season_and_
 is_series_episode_file	TestStrictTypingBugs.test_orphaned_files_spares_series_episode_lists	--orphaned --files spares episodes.tsv*, episodes.err of a series
 _list_orphaned	TestPipelines.test_orphaned_files_e2e_spares_series_episodes_tsv	--orphaned --files spares a series' episode lists over CLI
 _mark_watched_in_plex	TestSyncCommands.test_disk2plex_dated_watched_push_changes_only_account_1	--disk2plex with [vu@DATE] against a SQLite DB with two accounts
+_sort_new_requests	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
+_sort_new	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
