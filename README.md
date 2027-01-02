@@ -1108,7 +1108,7 @@ my-plex --stamp-version go     # record HEAD in SCRIPT_COMMIT, amend HEAD
 ### 2027-01-02 20:25  #FROM:the Plex database (`devices`, `media_items`, `media_streams`; Plex Media Server v1.43.6.11212-fa660d0cd), read only
 
 - A replacement player hardly needs 4K or HDR for this library: 9 of 42,274 files are 3000 pixels wide or more, 6 video streams are marked HDR.
-- The sound is mostly AAC and MP3; AC3, E-AC3 and DTS (`dca`) are in about 1,500 files, AV1 video in about 60.
+- The sound is mostly AAC and MP3; AC3, E-AC3 and DTS (`dca`) are in over 1,300 files, AV1 video in about 60.
 - `devices` names each player by the name it gives itself and its platform (`Android`, `iOS`, `macos`), never its model.
 
 ### 2027-01-02 20:12  #FROM:https://github.com/croneter/PlexKodiConnect (README, branch python3-beta)
