@@ -6880,7 +6880,8 @@ def main_print_help(args: argparse.Namespace, remaining_args: list[str], main_pa
             print("       → a date with two episodes: skipped, put the one it is in its name.")
             print("       → a date not in the list: the episode after the last one, listed or held,")
             print("         when the list is complete and one finished season goes on past it;")
-            print("         else skipped.  So is a file that may repeat the day before's episode.")
+            print("         else skipped.  So is a file that may repeat the day before's episode,")
+            print("         or a repeat or special recorded more than 90 minutes from its day's own.")
             print("       → no source has a list of the series, and all it has is in season 1: the")
             print("         episode after the last one, when the file is more than a day later than")
             print("         every one there (a show of one broadcast a year); else skipped.")
@@ -48137,13 +48138,19 @@ def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], gui
     one, else for the next one), those whose name states it (so that no other
     gets that number) and the dated ones.  And those that may only repeat a
     broadcast -- not in the list, but the day before is, or another file has
-    the same day -- with what they may repeat: a new number would be wrong,
-    and only a person knows.  A dated special the list does not name goes its
-    own way and is in neither."""
+    the same day; or recorded at another hour than their day's own broadcast
+    (EpisodeList.is_another_broadcast) -- with the reason: a new number would
+    be wrong, and only a person knows.  A dated special the list does not name
+    goes its own way and is in neither."""
     by_date = _guide_rows_by_date(guide)
+    items = list(unsorted)
+    listed = EpisodeList({}, {}, hours_by_day({
+        *(os.path.basename(file.path) for file in held),
+        *(name for name, *_ in items),
+    }))
     requests: list[EpisodeRequest] = []
     repeats: dict[str, str] = {}
-    for name, path, _touch_mode, _location in unsorted:
+    for name, path, _touch_mode, _location in items:
         is_placeholder = name.startswith('SxxExx')
         if not is_placeholder and (stated := _episode_in_name(name)):
             requests.append(EpisodeRequest(path, '', confirmed=stated[1]))
@@ -48160,13 +48167,20 @@ def _sort_new_requests(unsorted: Iterable[tuple[str, str, str | None, str]], gui
             if rows := by_date.get(day_before):
                 episodes = _episode_spans((row['season'], row['episode']) for row in rows if row['episode'] > 0)
                 named = ', '.join(map(str, episodes)) or ', '.join(row['title'] for row in rows if row['title']) or 'a broadcast'
-                repeats[path] = f"{named} of {day_before}"
+                repeats[path] = f"{date} is not in the episode list; it may repeat {named} of {day_before}"
                 continue
             twin = next((os.path.basename(file.path) for file in held
                          if file.date == date and os.path.basename(file.path) != name), None)
             if twin:
-                repeats[path] = twin
+                repeats[path] = f"{date} is not in the episode list; it may repeat {twin}"
                 continue
+        elif listed.is_another_broadcast(name):
+            recorded = _day_and_minute(name)
+            own = listed.hours[date]
+            at = f"{recorded[1] // 60:02d}:{recorded[1] % 60:02d}" if recorded else '?'
+            repeats[path] = (f"may be a repeat or a special: recorded at {at}, more than {SAME_BROADCAST_MINUTES}"
+                             f" minutes from its day's own broadcast ({own // 60:02d}:{own % 60:02d})")
+            continue
         requests.append(EpisodeRequest(path, date))
     return requests, repeats
 
@@ -48823,11 +48837,9 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                 span = answer.spans[0] if answer and answer.state in ('list', 'next') else None
                 other = _held_on_another_day(fn, span, held) if span else None
                 if span is None or other:
-                    day = extract_episode_date(fn)
                     why = (f"{span} is held by a file of another day, {other.date}:\n      {other.path}" if other
                            else answer.why if answer
-                           else f"{day:%Y-%m-%d} is not in the episode list; it may repeat {repeats[fp]}"
-                           if day and fp in repeats else '')
+                           else repeats[fp] if fp in repeats else '')
                     print(f"    ERROR: {fp} is not sorted:\n      {why}", file=sys.stderr)
                     failed_count += 1
                     continue
@@ -48908,7 +48920,7 @@ def _sort_new(args: object, dry_run: bool, target: str | None) -> int:
                 # in the file's name and hides the right one.
                 print(f"    [skip] {fn}")
                 if answer is None:
-                    print(f"           {file_date:%Y-%m-%d} is not in the episode list; it may repeat {repeats[fp]}")
+                    print(f"           {repeats[fp]}")
                     print("           — put its number in its name, S01E02")
                 elif answer.state == 'ambiguous':
                     print(f"           {answer.why}")

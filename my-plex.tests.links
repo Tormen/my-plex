@@ -182,3 +182,4 @@ _list_orphaned	TestPipelines.test_orphaned_files_e2e_spares_series_episodes_tsv	
 _mark_watched_in_plex	TestSyncCommands.test_disk2plex_dated_watched_push_changes_only_account_1	--disk2plex with [vu@DATE] against a SQLite DB with two accounts
 _sort_new_requests	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
 _sort_new	TestGetEpisodeInfos.test_sxxexx_with_a_date_uses_the_episode_list	SxxExx with a date looks up episodes.tsv and reports truthful errors
+_sort_new_requests	TestSidecarsGoWithTheirVideo.test_sort_new_gives_no_number_to_a_repeat_or_special_beside_its_days_own_broadcast	skips repeat/special at another hour than its day's own broadcast

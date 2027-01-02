@@ -32480,6 +32480,45 @@ class TestSidecarsGoWithTheirVideo(unittest.TestCase):
         self.assertIn('0 file(s) to un-sort.', said)
         self.assertEqual(self._recordings(), before, said)
 
+    def test_sort_new_gives_no_number_to_a_repeat_or_special_beside_its_days_own_broadcast(self):
+        """A series whose other films are 18:00, two unsorted films of one
+        listed day (11:15 repeat and 18:00 own broadcast) plus a 20:15 special
+        on that same day: only 18:00 gets S01E02; 11:15 and 20:15 are skipped
+        as repeats/specials, and stay skipped on a second run once 18:00 is sorted."""
+        self._series('s01/S01E01 - Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv',
+                     'Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv',
+                     'Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv',
+                     'Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv')
+        self._episodes((1, 1, '2021-01-11'), (1, 2, '2021-01-12'))
+        before = self._recordings()
+        said = self._sort_new('Series:1', dry_run=True)
+        self.assertEqual(self._recordings(), before, said)
+        self.assertIn('[dry-run] [tsv] 2021-01-12 -> S01E02: Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv', said)
+        self.assertNotIn('S01E02: Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv', said)
+        self.assertNotIn('S01E02: Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv', said)
+        self.assertIn('[skip] Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv\n'
+                      '           may be a repeat or a special: recorded at 11:15, more than 90 minutes'
+                      " from its day's own broadcast (18:00)", said)
+        self.assertIn('[skip] Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv\n'
+                      '           may be a repeat or a special: recorded at 20:15, more than 90 minutes'
+                      " from its day's own broadcast (18:00)", said)
+        said_real = self._sort_new('Series:1', dry_run=False)
+        after = {
+            'tagesschau/s01/S01E01 - Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv':
+                'tagesschau/s01/S01E01 - Quiz_Night_21.01.11_18-00_ard_50_TVOON.mkv',
+            'tagesschau/s01/S01E02 - Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv':
+                'tagesschau/Quiz_Night_21.01.12_18-00_ard_50_TVOON.mkv',
+            'tagesschau/Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv':
+                'tagesschau/Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv',
+            'tagesschau/Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv':
+                'tagesschau/Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv',
+        }
+        self.assertEqual(self._recordings(), after, said_real)
+        said_second = self._sort_new('Series:1', dry_run=True)
+        self.assertNotIn('S01E02:', said_second)
+        self.assertIn('[skip] Quiz_Night_21.01.12_11-15_ard_45_TVOON.mkv', said_second)
+        self.assertIn('[skip] Quiz_Night_Promi-Special_21.01.12_20-15_ard_90_TVOON.mkv', said_second)
+
     def test_redo_un_sorts_nothing_by_a_list_that_is_cut_off(self):
         self._series('s18/S18E19 - 2017-01-23 Quiz Night.mkv')
         self._episodes((18, 1, '2016-09-05'), (18, 41, '2017-01-23'))
