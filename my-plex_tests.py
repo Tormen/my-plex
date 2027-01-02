@@ -7408,31 +7408,23 @@ class TestSortNewCreatesASeries(unittest.TestCase):
         """The command as at a terminal, where KEYS are typed: its input tells
         my-plex that it is one, and my_term, which reads the keys, that it is
         none, as a sandbox refuses a real one.  \\x03 is typed at the question."""
+        # Ctrl-C at the read itself: a SIGINT sent from here on stdout can land in CPython's
+        # readline() before read(0) blocks, leaving the pending signal stuck behind a pipe read
+        # (and resending it after a timer triggers the second-SIGINT os._exit path under load).
+        ctrl_c = ('import os, signal, time\n'
+                  'def _ctrl_c(*_a):\n'
+                  '    os.kill(os.getpid(), signal.SIGINT)\n'
+                  '    for _ in range(200): time.sleep(0.01)\n'
+                  '    return ""\n'
+                  'sys.stdin.readline = _ctrl_c\n') if keys == '\x03' else ''
         driver = ('import runpy, sys\n'
                   'sys.stdin.isatty = lambda: sys._getframe(1).f_globals["__name__"] != "my_term"\n'
+                  f'{ctrl_c}'
                   'sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name="__main__")\n')
-        said = b''
-        with subprocess.Popen([sys.executable, '-c', driver, *self._command(*command)[1:]], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.env, cwd=self.dir) as run:
-            assert run.stdin and run.stdout
-            overdue = threading.Timer(E2E_TIMEOUT, run.kill)
-            overdue.start()
-            if keys != '\x03':
-                run.stdin.write(f'{keys}\n'.encode() if keys else b'')
-                run.stdin.close()
-            pressed = False
-            while True:
-                if came := select.select([run.stdout], [], [], 5 if pressed else None)[0]:
-                    if not (read := os.read(run.stdout.fileno(), 65536)):
-                        break
-                    said += read
-                # One that lands after the question is printed and before its answer is read
-                # leaves the read waiting: pressed again, as a person would, when nothing comes.
-                if keys == '\x03' and b'Create its folder' in said and not (pressed and came):
-                    run.send_signal(signal.SIGINT)
-                    pressed = True
-            overdue.cancel()
-        return run.returncode, said.decode()
+        r = subprocess.run([sys.executable, '-c', driver, *self._command(*command)[1:]],
+                           input='' if keys in ('', '\x03') else f'{keys}\n',
+                           capture_output=True, text=True, timeout=E2E_TIMEOUT, env=self.env, cwd=self.dir)
+        return r.returncode, r.stdout + r.stderr
 
     def _shows(self) -> list[str]:
         return sorted(os.listdir(self.root))
